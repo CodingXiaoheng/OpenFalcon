@@ -1188,7 +1188,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     } else if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext" ||
                node->tag == "input" || node->tag == "textarea") {
         const std::string *txtPtr = nullptr;
-        ColorRGBA col = st.color;
+        ColorRGBA col = node->resolvedColor();
         if (node->tag == "input" || node->tag == "textarea") {
             auto itVal = node->attrs.find("value");
             if (itVal != node->attrs.end() && !itVal->second.empty()) {
@@ -1327,11 +1327,31 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         if (node->isScrollable()) {
             cairo_translate(cr, -node->scrollX, -node->scrollY);
         }
+        bool hasNonZeroZ = false;
         for (DomNode *ch : node->children) {
-            if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
-                continue;
+            if (ch && ch->style.zIndex != 0) {
+                hasNonZeroZ = true;
+                break;
             }
-            paintNode(cr, ch);
+        }
+        if (hasNonZeroZ) {
+            std::vector<DomNode *> ordered = node->children;
+            std::stable_sort(ordered.begin(), ordered.end(), [](const DomNode *a, const DomNode *b) {
+                return (a ? a->style.zIndex : 0) < (b ? b->style.zIndex : 0);
+            });
+            for (DomNode *ch : ordered) {
+                if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
+                    continue;
+                }
+                paintNode(cr, ch);
+            }
+        } else {
+            for (DomNode *ch : node->children) {
+                if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
+                    continue;
+                }
+                paintNode(cr, ch);
+            }
         }
         cairo_restore(cr);
 

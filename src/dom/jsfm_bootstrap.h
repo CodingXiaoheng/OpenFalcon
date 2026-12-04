@@ -791,10 +791,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
       this._comp = this.vueOptions || null;
       this.options = compOrOpts || {};
     }
+    this.loadOptions = this.options;
+    this.$options = this.options;
     this.pageName = "";
     this.$pageName = "";
     this.$vm = null;
     this.$root = {};
+    this.$npage = { setSupportTopPanel: function() {} };
+    this.$dom = domModuleApi;
     this._rootContainer = null;
     this._listeners = {};
   }
@@ -823,7 +827,52 @@ static const char *const kPostVueBootstrapJs = R"JS(
   FalconPage.prototype.onShow = function() {};
   FalconPage.prototype.onHide = function() {};
   FalconPage.prototype.onUnload = function() {};
-  FalconPage.prototype.finish = function(res) { $falcon.finish(res); };
+  FalconPage.prototype.finish = function(res) {
+    if (pageStack.length && pageStack[pageStack.length - 1] === this) {
+      $falcon.finish(res);
+      return;
+    }
+    var idx = pageStack.indexOf(this);
+    if (idx >= 0) {
+      pageStack.splice(idx, 1);
+      callPageHide(this);
+      callPageUnload(this);
+      try { if (this.$vm) this.$vm.$destroy(); } catch (_) {}
+    }
+  };
+
+  function unwrapDomRef(refOrEl) {
+    var r = refOrEl;
+    if (Array.isArray(r)) r = r.length ? r[0] : null;
+    if (r && r.$el) r = r.$el;
+    return (r && typeof r._nid === "number") ? r : null;
+  }
+
+  var domModuleApi = {
+    getComponentRect: function(ref, cb) {
+      var rect;
+      if (ref === "viewport") {
+        rect = { x: 0, y: 0, left: 0, top: 0, width: 800, height: 254, right: 800, bottom: 254 };
+      } else {
+        var el = unwrapDomRef(ref);
+        if (!el) {
+          var failRes = { result: false, size: { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 } };
+          if (typeof cb === "function") cb(failRes);
+          return failRes;
+        }
+        rect = __of_get_rect(el._nid);
+      }
+      var okRes = { result: true, size: rect };
+      if (typeof cb === "function") cb(okRes);
+      return okRes;
+    },
+    scrollToElement: function(ref, opts) {
+      var el = unwrapDomRef(ref);
+      if (!el) return;
+      var off = (opts && typeof opts === "object" && opts.offset != null) ? (Number(opts.offset) || 0) : 0;
+      __of_scroll_to_node(el._nid, off);
+    }
+  };
 
   var pageStack = [];
   var appInstance = null;
@@ -869,25 +918,41 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
   });
 
+  function resolveVmHook(vm, name) {
+    if (!vm) return null;
+    if (typeof vm[name] === "function") return vm[name];
+    if (vm.$options && typeof vm.$options[name] === "function") return vm.$options[name];
+    return null;
+  }
+
   function callPageShow(p, arg) {
     if (!p) return;
     try { p.onShow(arg); } catch (e) { g.console.error("page.onShow err:", e); }
-    if (p.onShow === FalconPage.prototype.onShow && p.$vm && typeof p.$vm.onShow === "function") {
-      try { p.$vm.onShow(arg); } catch (e) { g.console.error("vm.onShow err:", e); }
+    if (p.onShow === FalconPage.prototype.onShow && p.$vm) {
+      var fn = resolveVmHook(p.$vm, "onShow");
+      if (fn) {
+        try { fn.call(p.$vm, arg); } catch (e) { g.console.error("vm.onShow err:", e); }
+      }
     }
   }
   function callPageHide(p) {
     if (!p) return;
     try { p.onHide(); } catch (_) {}
-    if (p.onHide === FalconPage.prototype.onHide && p.$vm && typeof p.$vm.onHide === "function") {
-      try { p.$vm.onHide(); } catch (_) {}
+    if (p.onHide === FalconPage.prototype.onHide && p.$vm) {
+      var fn = resolveVmHook(p.$vm, "onHide");
+      if (fn) {
+        try { fn.call(p.$vm); } catch (_) {}
+      }
     }
   }
   function callPageUnload(p) {
     if (!p) return;
     try { p.onUnload(); } catch (_) {}
-    if (p.onUnload === FalconPage.prototype.onUnload && p.$vm && typeof p.$vm.onUnload === "function") {
-      try { p.$vm.onUnload(); } catch (_) {}
+    if (p.onUnload === FalconPage.prototype.onUnload && p.$vm) {
+      var fn = resolveVmHook(p.$vm, "onUnload");
+      if (fn) {
+        try { fn.call(p.$vm); } catch (_) {}
+      }
     }
   }
 
@@ -934,6 +999,10 @@ static const char *const kPostVueBootstrapJs = R"JS(
     pageInst.pageName = pageKey;
     pageInst.$pageName = pageKey;
     pageInst.options = pageOpts;
+    pageInst.loadOptions = pageOpts;
+    pageInst.$options = pageOpts;
+    if (!pageInst.$npage) pageInst.$npage = { setSupportTopPanel: function() {} };
+    if (!pageInst.$dom) pageInst.$dom = domModuleApi;
     pageInst.$app = appInstance;
 
     try { pageInst.beforeVueInstantiate(Vue); } catch (e) { g.console.error("beforeVueInstantiate err:", e); }
@@ -950,17 +1019,31 @@ static const char *const kPostVueBootstrapJs = R"JS(
     pageStack.push(pageInst);
 
     if (vueComp) {
+      var hasPageDataProp = false;
+      if (vueComp.props) {
+        hasPageDataProp = Array.isArray(vueComp.props)
+          ? (vueComp.props.indexOf("pageData") >= 0)
+          : Object.prototype.hasOwnProperty.call(vueComp.props, "pageData");
+      }
       var vmOpts = Object.assign({}, vueComp, {
         $page: pageInst,
         $app: appInstance
       });
+      if (hasPageDataProp) {
+        vmOpts.propsData = Object.assign({}, vmOpts.propsData || {}, { pageData: pageOpts });
+      }
       var vm = new Vue(vmOpts);
       pageInst.$vm = vm;
       pageInst.$root = vm;
-      if (typeof vm.onLoad === "function") {
-        try { vm.onLoad(pageOpts); } catch (e) { g.console.error("vm.onLoad err:", e); }
+      var loadFn = resolveVmHook(vm, "onLoad");
+      if (loadFn) {
+        try { loadFn.call(vm, pageOpts); } catch (e) { g.console.error("vm.onLoad err:", e); }
       }
       vm.$mount(mountEl);
+      var newOptsFn = resolveVmHook(vm, "onNewOptions");
+      if (newOptsFn) {
+        try { newOptsFn.call(vm, pageOpts); } catch (e) { g.console.error("vm.onNewOptions err:", e); }
+      }
     }
 
     callPageShow(pageInst);
@@ -968,7 +1051,13 @@ static const char *const kPostVueBootstrapJs = R"JS(
   }
 
   var eventMap = {};
-  var jsapiProxy = new Proxy({ storage: storageApi }, {
+  var jsapiBase = {
+    storage: storageApi,
+    "storage.getGlobalStorage": function(opts, cb) { return storageApi.getStorage(opts, cb); },
+    "storage.setGlobalStorage": function(opts, cb) { return storageApi.setStorage(opts, cb); },
+    "storage.removeGlobalStorage": function(opts, cb) { return storageApi.removeStorage(opts, cb); }
+  };
+  var jsapiProxy = new Proxy(jsapiBase, {
     get: function(target, prop) {
       if (prop in target) return target[prop];
       if (typeof prop === "string") {
@@ -1095,6 +1184,20 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
   };
   g.$falcon = $falcon;
+  g.$fs = {
+    env: $falcon.env,
+    storage: storageApi,
+    jsapi: jsapiProxy
+  };
+  g.weex = {
+    config: { env: $falcon.env },
+    requireModule: function(name) {
+      var n = String(name || "");
+      if (n === "dom") return domModuleApi;
+      if (n === "storage") return storageApi;
+      return g.require(n) || {};
+    }
+  };
 
   if (typeof g.fetch !== "function") {
     g.fetch = function(input, init) {
@@ -1156,7 +1259,8 @@ static const char *const kPostVueBootstrapJs = R"JS(
     var top = pageStack.length ? pageStack[pageStack.length - 1] : null;
     if (top) {
       if (typeof top.onBackPress === "function" && top.onBackPress() === true) return true;
-      if (top.$vm && typeof top.$vm.onBackPress === "function" && top.$vm.onBackPress() === true) return true;
+      var vmBack = resolveVmHook(top.$vm, "onBackPress");
+      if (vmBack && vmBack.call(top.$vm) === true) return true;
       if (top.$vm && typeof top.$vm.back === "function" && pageStack.length > 1) {
         top.$vm.back();
         return true;

@@ -517,9 +517,16 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         }
     } else if (key == "color") {
         ColorRGBA c = parseCssColor(val);
-        if (c.isVisible()) st.color = c;
+        if (c.isVisible()) {
+            st.color = c;
+            st.hasExplicitColor = true;
+        }
     } else if (key == "opacity") {
         st.opacity = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.0f);
+    } else if (key == "zIndex") {
+        st.zIndex = std::atoi(val.c_str());
+    } else if (key == "pointerEvents") {
+        st.pointerEventsNone = (toLowerCopy(val) == "none");
     } else if (key == "overflow" || key == "overflowY" || key == "overflowX") {
         st.overflowHidden = (toLowerCopy(val) == "hidden");
     } else if (key == "fontSize") {
@@ -616,6 +623,11 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
 
     float explicitW = st.width.resolve(availW, vw, vh);
     float explicitH = st.height.resolve(vh, vw, vh);
+    float maxW = st.maxWidth.resolve(availW, vw, vh);
+    float minW = st.minWidth.resolve(availW, vw, vh);
+    float boundW = !std::isnan(explicitW) ? explicitW : availW;
+    if (!std::isnan(maxW)) boundW = std::isnan(boundW) ? maxW : std::min(boundW, maxW);
+    if (!std::isnan(minW) && !std::isnan(boundW)) boundW = std::max(boundW, minW);
 
     if (!std::isnan(explicitW) && !std::isnan(explicitH)) {
         float w = clampDim(explicitW, st.minWidth, st.maxWidth, availW, vw, vh);
@@ -626,8 +638,7 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
 
     if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext") {
         const std::string &txt = node->resolvedText();
-        float maxTextW = !std::isnan(explicitW) ? std::max(0.0f, explicitW - padL - padR)
-                       : (!std::isnan(availW) ? std::max(0.0f, availW - padL - padR) : NAN);
+        float maxTextW = !std::isnan(boundW) ? std::max(0.0f, boundW - padL - padR) : NAN;
         TextMetrics tm = measureTextBlock(txt, st, maxTextW, cr);
         float w = !std::isnan(explicitW) ? explicitW : (tm.width + padL + padR);
         float h = !std::isnan(explicitH) ? explicitH : (tm.height + padT + padB);
@@ -681,30 +692,86 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
     }
 
     // Generic flex container intrinsic measurement
-    float innerAvailW = !std::isnan(explicitW) ? std::max(0.0f, explicitW - padL - padR)
-                      : (!std::isnan(availW) ? std::max(0.0f, availW - padL - padR) : NAN);
+    float innerAvailW = !std::isnan(boundW) ? std::max(0.0f, boundW - padL - padR) : NAN;
     float sumMain = 0.0f;
     float maxCross = 0.0f;
     bool isRow = (st.flexDirection == FlexDir::Row) || node->isHorizontalScroller();
-    float childHintW = (isRow && !st.flexWrap) ? NAN : innerAvailW;
+
+    struct RowMeasItem {
+        DomNode *ch;
+        float cw;
+        float chH;
+        float mh;
+        float mv;
+    };
+    std::vector<RowMeasItem> rowItems;
+    if (isRow) rowItems.reserve(node->children.size());
 
     for (DomNode *ch : node->children) {
         if (ch->style.displayNone || ch->tag == "#comment") continue;
         if (ch->style.position == PositionType::Absolute || ch->style.position == PositionType::Fixed) continue;
         if (ch->tag == "#text" && ch->isWhitespaceOnlyText()) continue;
 
-        float cw = 0.0f, chH = 0.0f;
-        measureIntrinsic(ch, childHintW, vw, vh, cr, cw, chH);
         float ml = resolveOrZero(ch->style.marginLeft, innerAvailW, vw, vh);
         float mr = resolveOrZero(ch->style.marginRight, innerAvailW, vw, vh);
         float mt = resolveOrZero(ch->style.marginTop, innerAvailW, vw, vh);
         float mb = resolveOrZero(ch->style.marginBottom, innerAvailW, vw, vh);
+        float childHintW = NAN;
+        if (!isRow || st.flexWrap) {
+            if (!std::isnan(innerAvailW)) {
+                childHintW = clampDim(std::max(0.0f, innerAvailW - ml - mr),
+                                      ch->style.minWidth, ch->style.maxWidth, innerAvailW, vw, vh);
+            } else {
+                childHintW = ch->style.maxWidth.resolve(innerAvailW, vw, vh);
+            }
+        } else {
+            childHintW = ch->style.width.resolve(innerAvailW, vw, vh);
+            if (std::isnan(childHintW)) {
+                childHintW = ch->style.maxWidth.resolve(innerAvailW, vw, vh);
+            } else {
+                childHintW = clampDim(childHintW, ch->style.minWidth, ch->style.maxWidth, innerAvailW, vw, vh);
+            }
+        }
+
+        float cw = 0.0f, chH = 0.0f;
+        measureIntrinsic(ch, childHintW, vw, vh, cr, cw, chH);
         if (isRow) {
             sumMain += cw + ml + mr;
             maxCross = std::max(maxCross, chH + mt + mb);
+            rowItems.push_back(RowMeasItem{ch, cw, chH, ml + mr, mt + mb});
         } else {
             sumMain += chH + mt + mb;
             maxCross = std::max(maxCross, cw + ml + mr);
+        }
+    }
+
+    // If a non-scrolling single-line row overflows innerAvailW, flexShrink narrows children and wraps text taller!
+    if (isRow && !st.flexWrap && !node->isHorizontalScroller() &&
+        !std::isnan(innerAvailW) && sumMain > innerAvailW + 0.5f) {
+        float freeMain = innerAvailW - sumMain;
+        float sumWeightedShrink = 0.0f;
+        for (const auto &ri : rowItems) {
+            sumWeightedShrink += ri.ch->style.flexShrink * std::max(1.0f, ri.cw);
+        }
+        if (sumWeightedShrink > 0.0f) {
+            maxCross = 0.0f;
+            float newSumMain = 0.0f;
+            for (auto &ri : rowItems) {
+                if (ri.ch->style.flexShrink > 0.0f) {
+                    float ratio = (ri.ch->style.flexShrink * std::max(1.0f, ri.cw)) / sumWeightedShrink;
+                    float shrunkW = std::max(0.0f, ri.cw + freeMain * ratio);
+                    shrunkW = clampDim(shrunkW, ri.ch->style.minWidth, ri.ch->style.maxWidth, innerAvailW, vw, vh);
+                    if (ri.ch->style.height.isAuto() && std::fabs(shrunkW - ri.cw) > 0.5f) {
+                        float dummyW = 0.0f, newH = 0.0f;
+                        measureIntrinsic(ri.ch, shrunkW, vw, vh, cr, dummyW, newH);
+                        ri.chH = clampDim(newH, ri.ch->style.minHeight, ri.ch->style.maxHeight, vh, vw, vh);
+                    }
+                    ri.cw = shrunkW;
+                }
+                newSumMain += ri.cw + ri.mh;
+                maxCross = std::max(maxCross, ri.chH + ri.mv);
+            }
+            sumMain = newSumMain;
         }
     }
 
@@ -837,9 +904,12 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
             float hintW = !std::isnan(cw) ? cw
                         : (isRow
                            ? (st.flexWrap && !unboundedMain ? innerW : NAN)
-                           : ((cs.alignSelf == Align::Stretch || (cs.alignSelf == Align::Auto && st.alignItems == Align::Stretch))
-                              ? std::max(0.0f, innerW - ml - mr)
-                              : innerW));
+                           : std::max(0.0f, innerW - ml - mr));
+            if (!std::isnan(hintW)) {
+                hintW = clampDim(hintW, cs.minWidth, cs.maxWidth, innerW, vw, vh);
+            } else {
+                hintW = cs.maxWidth.resolve(innerW, vw, vh);
+            }
             measureIntrinsic(ch, hintW, vw, vh, cr, intrW, intrH);
         }
 

@@ -484,6 +484,15 @@ JSValue js_of_set_active_root(JSContext *ctx, JSValueConst, int, JSValueConst *a
     return JS_UNDEFINED;
 }
 
+JSValue js_of_scroll_to_node(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_activeBridge || argc < 1) return JS_FALSE;
+    int32_t id = 0;
+    double offset = 0.0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    if (argc > 1) JS_ToFloat64(ctx, &offset, argv[1]);
+    return JS_NewBool(ctx, g_activeBridge->scrollToNode(id, static_cast<float>(offset)));
+}
+
 struct CanvasDrawState {
     ColorRGBA fill{1, 1, 1, 1};
     ColorRGBA stroke{1, 1, 1, 1};
@@ -847,6 +856,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_set_event_flag", js_of_set_event_flag, 3);
     regFn("__of_get_rect", js_of_get_rect, 1);
     regFn("__of_set_active_root", js_of_set_active_root, 1);
+    regFn("__of_scroll_to_node", js_of_scroll_to_node, 2);
     regFn("__of_canvas_cmd", js_of_canvas_cmd, 8);
     regFn("__of_storage_get", js_of_storage_get, 1);
     regFn("__of_storage_set", js_of_storage_set, 2);
@@ -933,6 +943,46 @@ void DomBridge::registerAppearNode(int nodeId, bool enabled) {
     }
 }
 
+bool DomBridge::scrollToNode(int nodeId, float offsetPx) {
+    ensureLayout();
+    DomNode *n = getNode(nodeId);
+    if (!n) return false;
+
+    DomNode *sc = nullptr;
+    float relX = 0.0f;
+    float relY = 0.0f;
+    for (DomNode *cur = n; cur && cur->parent; cur = cur->parent) {
+        relX += cur->layout.x;
+        relY += cur->layout.y;
+        if (cur->parent->isScrollable()) {
+            sc = cur->parent;
+            break;
+        }
+    }
+    if (!sc) return false;
+
+    float maxY = std::max(0.0f, sc->layout.contentH - sc->layout.h);
+    float maxX = std::max(0.0f, sc->layout.contentW - sc->layout.w);
+    float nextX = sc->scrollX;
+    float nextY = sc->scrollY;
+    if (sc->isHorizontalScroller()) {
+        nextX = std::clamp(relX + offsetPx, 0.0f, maxX);
+    } else {
+        nextY = std::clamp(relY + offsetPx, 0.0f, maxY);
+    }
+    if (std::fabs(nextX - sc->scrollX) > 0.01f || std::fabs(nextY - sc->scrollY) > 0.01f) {
+        sc->scrollX = nextX;
+        sc->scrollY = nextY;
+        if (mWindow) mWindow->markDirty();
+        if (sc->hasEventScroll || sc->hasEventLoadmore) {
+            mPendingScrollNodeId = sc->id;
+            mPendingScrollLx = 0.0f;
+            mPendingScrollLy = 0.0f;
+        }
+    }
+    return true;
+}
+
 bool DomBridge::applyCachedStyle(int nodeId, const std::string &cacheKey) {
     auto it = mStyleCache.find(cacheKey);
     if (it == mStyleCache.end()) return false;
@@ -967,7 +1017,11 @@ void DomBridge::ensureLayout() {
 }
 
 DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, float offsetY) {
-    if (!node || node->style.displayNone || node->tag == "#comment" || node->tag == "#text") {
+    if (!node || node->style.displayNone || node->style.pointerEventsNone ||
+        node->tag == "#comment" || node->tag == "#text") {
+        return nullptr;
+    }
+    if (node->style.opacity <= 0.002f && !node->hasEventClick && !node->hasEventTouch) {
         return nullptr;
     }
     float nx = (node->style.position == PositionType::Fixed) ? node->layout.x : (offsetX + node->layout.x);
@@ -991,9 +1045,27 @@ DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, fl
     float childOffX = nx - (node->isScrollable() ? node->scrollX : 0.0f);
     float childOffY = ny - (node->isScrollable() ? node->scrollY : 0.0f);
 
-    for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
-        DomNode *hit = hitTest(*it, px, py, childOffX, childOffY);
-        if (hit) return hit;
+    bool hasNonZeroZ = false;
+    for (DomNode *ch : node->children) {
+        if (ch && ch->style.zIndex != 0) {
+            hasNonZeroZ = true;
+            break;
+        }
+    }
+    if (hasNonZeroZ) {
+        std::vector<DomNode *> ordered = node->children;
+        std::stable_sort(ordered.begin(), ordered.end(), [](const DomNode *a, const DomNode *b) {
+            return (a ? a->style.zIndex : 0) < (b ? b->style.zIndex : 0);
+        });
+        for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) {
+            DomNode *hit = hitTest(*it, px, py, childOffX, childOffY);
+            if (hit) return hit;
+        }
+    } else {
+        for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
+            DomNode *hit = hitTest(*it, px, py, childOffX, childOffY);
+            if (hit) return hit;
+        }
     }
     return insideSelf ? node : nullptr;
 }

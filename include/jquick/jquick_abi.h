@@ -177,8 +177,10 @@ public:
     uint64_t getThreadId() const;
     int getWakeFd() const { return mWakeEventFd; }
     void enqueueAt(Task *task, int64_t due_ms, int what);
+    bool enqueueIfRunning(Task *task, int64_t due_ms, int what);
     int64_t drainDueTasks(); // executes due tasks and returns ms until next timer (-1 if empty)
     void clearPendingTasks();
+    void stop();
 };
 
 class Handler : public REF_BASE {

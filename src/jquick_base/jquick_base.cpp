@@ -2,8 +2,11 @@
 #include "jquick/jquick_abi.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <ctime>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/eventfd.h>
@@ -243,6 +246,28 @@ void Looper::enqueueAt(Task *task, int64_t due_ms, int what) {
     }
 }
 
+bool Looper::enqueueIfRunning(Task *task, int64_t due_ms, int what) {
+    if (!task) return false;
+    jquick_mutex_lock(mQueueMutex);
+    if (__atomic_load_n(&mRunning, __ATOMIC_RELAXED) == 0) {
+        jquick_mutex_unlock(mQueueMutex);
+        return false;
+    }
+    auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
+    auto it = std::upper_bound(q->tasks.begin(), q->tasks.end(), due_ms,
+                               [](int64_t ms, const ScheduledTask &item) {
+                                   return ms < item.due_ms;
+                               });
+    q->tasks.insert(it, ScheduledTask{due_ms, what, task});
+    jquick_condition_signal(mQueueCond);
+    jquick_mutex_unlock(mQueueMutex);
+    if (mWakeEventFd >= 0) {
+        uint64_t one = 1;
+        (void)write(mWakeEventFd, &one, sizeof(one));
+    }
+    return true;
+}
+
 int64_t Looper::drainDueTasks() {
     if (mWakeEventFd >= 0) {
         uint64_t val = 0;
@@ -293,6 +318,14 @@ void Looper::clearPendingTasks() {
     }
 }
 
+void Looper::stop() {
+    jquick_mutex_lock(mQueueMutex);
+    __atomic_store_n(&mRunning, 0, __ATOMIC_RELEASE);
+    jquick_condition_broadcast(mQueueCond);
+    jquick_mutex_unlock(mQueueMutex);
+    clearPendingTasks();
+}
+
 Handler::Handler()
     : mLooper(tls_looper),
       mMutex(jquick_mutex_create()),
@@ -325,27 +358,56 @@ bool Handler::postDelayed(Task *task, long long delayMillis, int what) {
 }
 
 namespace {
+struct SyncBarrierState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done = false;
+};
+
 class SyncBarrierTask : public Task {
 public:
     Task *mInner;
-    void *mMutex;
-    void *mCond;
-    bool mDone = false;
+    std::shared_ptr<SyncBarrierState> mState;
 
-    SyncBarrierTask(Task *inner, void *mutex, void *cond)
-        : mInner(inner), mMutex(mutex), mCond(cond) {
-        mAutoCleanup = false;
+    SyncBarrierTask(Task *inner, std::shared_ptr<SyncBarrierState> state)
+        : mInner(inner), mState(std::move(state)) {
+        mAutoCleanup = true;
     }
 
     void run() override {
-        if (mInner) {
-            mInner->run();
-            mInner->tryCleanup();
+        Task *inner = mInner;
+        mInner = nullptr;
+        if (inner) {
+            inner->run();
+            inner->tryCleanup();
         }
-        jquick_mutex_lock(mMutex);
-        mDone = true;
-        jquick_condition_broadcast(mCond);
-        jquick_mutex_unlock(mMutex);
+        if (mState) {
+            auto st = std::move(mState);
+            {
+                std::lock_guard<std::mutex> lk(st->mtx);
+                st->done = true;
+            }
+            st->cv.notify_all();
+        }
+    }
+
+    void tryCleanup() override {
+        if (mInner) {
+            Task *inner = mInner;
+            mInner = nullptr;
+            inner->tryCleanup();
+        }
+        if (mState) {
+            auto st = std::move(mState);
+            {
+                std::lock_guard<std::mutex> lk(st->mtx);
+                st->done = true;
+            }
+            st->cv.notify_all();
+        }
+        if (mAutoCleanup) {
+            delete this;
+        }
     }
 };
 } // namespace
@@ -353,17 +415,25 @@ public:
 bool Handler::run(Task *task) {
     if (!mLooper || !task) return false;
     if (jquick_thread_get_current() == mLooper->getThreadId()) {
+        if (__atomic_load_n(&mLooper->mRunning, __ATOMIC_ACQUIRE) == 0) {
+            task->tryCleanup();
+            return false;
+        }
         task->run();
         task->tryCleanup();
         return true;
     }
-    SyncBarrierTask barrier(task, mMutex, mCond);
-    mLooper->enqueueAt(&barrier, jquick_get_current_time(), 0);
-    jquick_mutex_lock(mMutex);
-    while (!barrier.mDone) {
-        jquick_condition_wait(mCond, mMutex);
+    auto state = std::make_shared<SyncBarrierState>();
+    auto *barrier = new SyncBarrierTask(task, state);
+    if (!mLooper->enqueueIfRunning(barrier, jquick_get_current_time(), 0)) {
+        barrier->mInner = nullptr;
+        barrier->mState.reset();
+        delete barrier;
+        mLooper->enqueueAt(task, 0, 0);
+        return false;
     }
-    jquick_mutex_unlock(mMutex);
+    std::unique_lock<std::mutex> lk(state->mtx);
+    state->cv.wait(lk, [&]() { return state->done; });
     return true;
 }
 

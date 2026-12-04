@@ -79,7 +79,10 @@ struct ComputedStyle {
 
     ColorRGBA backgroundColor{0, 0, 0, 0};
     ColorRGBA color{0.96f, 0.96f, 0.97f, 1.0f}; // high-contrast light text default on pure-black UI
+    bool hasExplicitColor = false;
     float opacity = 1.0f;
+    int zIndex = 0;
+    bool pointerEventsNone = false;
     bool overflowHidden = false;
 
     float fontSize = 24.0f;
@@ -245,6 +248,25 @@ struct DomNode {
         auto it2 = attrs.find("scroll-direction");
         if (it2 != attrs.end() && it2->second == "horizontal") return true;
         return style.flexDirection == FlexDir::Row;
+    }
+
+    ColorRGBA resolvedColor() const {
+        for (const DomNode *cur = this; cur; cur = cur->parent) {
+            if (cur->style.hasExplicitColor) {
+                return cur->style.color;
+            }
+        }
+        for (const DomNode *cur = this; cur; cur = cur->parent) {
+            const ColorRGBA &bg = cur->style.backgroundColor;
+            if (bg.a >= 0.25f) {
+                float lum = 0.299f * bg.r + 0.587f * bg.g + 0.114f * bg.b;
+                if (lum > 0.55f) {
+                    return ColorRGBA{0.09f, 0.10f, 0.13f, 1.0f};
+                }
+                return style.color;
+            }
+        }
+        return style.color;
     }
 };
 

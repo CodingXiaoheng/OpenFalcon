@@ -1070,7 +1070,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     } else if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext" ||
                node->tag == "input" || node->tag == "textarea") {
         const std::string *txtPtr = nullptr;
-        ColorRGBA col = st.color;
+        ColorRGBA col = node->resolvedColor();
         if (node->tag == "input" || node->tag == "textarea") {
             auto itVal = node->attrs.find("value");
             if (itVal != node->attrs.end() && !itVal->second.empty()) {
@@ -1110,11 +1110,31 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     if (node->tag != "text") {
         float childX = node->isScrollable() ? (nx - node->scrollX) : nx;
         float childY = node->isScrollable() ? (ny - node->scrollY) : ny;
+        bool hasNonZeroZ = false;
         for (DomNode *ch : node->children) {
-            if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
-                continue;
+            if (ch && ch->style.zIndex != 0) {
+                hasNonZeroZ = true;
+                break;
             }
-            paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH, imgResolver);
+        }
+        if (hasNonZeroZ) {
+            std::vector<DomNode *> ordered = node->children;
+            std::stable_sort(ordered.begin(), ordered.end(), [](const DomNode *a, const DomNode *b) {
+                return (a ? a->style.zIndex : 0) < (b ? b->style.zIndex : 0);
+            });
+            for (DomNode *ch : ordered) {
+                if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
+                    continue;
+                }
+                paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH, imgResolver);
+            }
+        } else {
+            for (DomNode *ch : node->children) {
+                if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
+                    continue;
+                }
+                paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH, imgResolver);
+            }
         }
 
         if (node->isScrollable() && node->layout.contentH > box.h + 4.0f) {

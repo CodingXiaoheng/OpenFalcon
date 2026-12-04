@@ -21,10 +21,12 @@
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <pthread.h>
 #include <set>
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <vector>
 
@@ -42,20 +44,57 @@ void onSignal(int) {
     }
 }
 
-void onCrashSignal(int sig) {
+void printSymAddr(const char *prefix, const void *addr) {
+    Dl_info info{};
+    if (addr && dladdr(addr, &info) && info.dli_fname) {
+        uintptr_t off = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+        fprintf(stderr, "  %s %p (%s + 0x%lx) [%s]\n",
+                prefix, addr, info.dli_fname, static_cast<unsigned long>(off),
+                info.dli_sname ? info.dli_sname : "?");
+    } else {
+        fprintf(stderr, "  %s %p\n", prefix, addr);
+    }
+}
+
+void onCrashSignal(int sig, siginfo_t *si, void *ucontext) {
+    char tname[32] = {0};
+    pthread_getname_np(pthread_self(), tname, sizeof(tname));
+    fprintf(stderr, "\n[OpenFalcon] CRASH signal %d code=%d addr=%p thread='%s':\n",
+            sig, si ? si->si_code : 0, si ? si->si_addr : nullptr, tname);
+#if defined(__aarch64__)
+    if (ucontext) {
+        auto *uc = static_cast<ucontext_t *>(ucontext);
+        uintptr_t pc = uc->uc_mcontext.pc;
+        uintptr_t lr = uc->uc_mcontext.regs[30];
+        uintptr_t fp = uc->uc_mcontext.regs[29];
+        uintptr_t sp = uc->uc_mcontext.sp;
+        fprintf(stderr, "  regs: sp=0x%lx fp=0x%lx x0=0x%lx x1=0x%lx x2=0x%lx x19=0x%lx x20=0x%lx\n",
+                static_cast<unsigned long>(sp), static_cast<unsigned long>(fp),
+                static_cast<unsigned long>(uc->uc_mcontext.regs[0]),
+                static_cast<unsigned long>(uc->uc_mcontext.regs[1]),
+                static_cast<unsigned long>(uc->uc_mcontext.regs[2]),
+                static_cast<unsigned long>(uc->uc_mcontext.regs[19]),
+                static_cast<unsigned long>(uc->uc_mcontext.regs[20]));
+        printSymAddr("PC", reinterpret_cast<const void *>(pc));
+        printSymAddr("LR", reinterpret_cast<const void *>(lr));
+        for (int depth = 0; depth < 24 && fp >= sp && fp < sp + (8UL << 20) && (fp & 0x7) == 0; ++depth) {
+            auto *frame = reinterpret_cast<const uintptr_t *>(fp);
+            uintptr_t nextFp = frame[0];
+            uintptr_t retPc = frame[1];
+            char tag[16];
+            snprintf(tag, sizeof(tag), "FP#%02d", depth);
+            printSymAddr(tag, reinterpret_cast<const void *>(retPc));
+            if (nextFp <= fp) break;
+            fp = nextFp;
+        }
+    }
+#endif
     void *frames[32];
     int n = backtrace(frames, 32);
-    fprintf(stderr, "\n[OpenFalcon] CRASH signal %d (%d frames):\n", sig, n);
     for (int i = 0; i < n; ++i) {
-        Dl_info info{};
-        if (dladdr(frames[i], &info) && info.dli_fname) {
-            uintptr_t off = reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(info.dli_fbase);
-            fprintf(stderr, "  #%02d %p (%s + 0x%lx) [%s]\n",
-                    i, frames[i], info.dli_fname, static_cast<unsigned long>(off),
-                    info.dli_sname ? info.dli_sname : "?");
-        } else {
-            fprintf(stderr, "  #%02d %p\n", i, frames[i]);
-        }
+        char tag[16];
+        snprintf(tag, sizeof(tag), "BT#%02d", i);
+        printSymAddr(tag, frames[i]);
     }
     fflush(stderr);
     _exit(128 + sig);
@@ -567,7 +606,7 @@ private:
 
         if (mSession) {
             if (mSession->rtOpaque.mainLooper.get()) {
-                mSession->rtOpaque.mainLooper->clearPendingTasks();
+                mSession->rtOpaque.mainLooper->stop();
             }
             if (mSession->ctx) {
                 JS_FreeContext(mSession->ctx);
@@ -1027,9 +1066,13 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGSEGV, onCrashSignal);
-    signal(SIGABRT, onCrashSignal);
-    signal(SIGBUS, onCrashSignal);
+    struct sigaction crashSa{};
+    crashSa.sa_sigaction = onCrashSignal;
+    sigemptyset(&crashSa.sa_mask);
+    crashSa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(SIGSEGV, &crashSa, nullptr);
+    sigaction(SIGABRT, &crashSa, nullptr);
+    sigaction(SIGBUS, &crashSa, nullptr);
 
 #if defined(__aarch64__)
     bool stripMode = true;

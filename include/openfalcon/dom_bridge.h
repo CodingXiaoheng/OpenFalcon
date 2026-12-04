@@ -47,6 +47,7 @@ public:
     void flushPostRenderEvents();
 
     void registerAppearNode(int nodeId, bool enabled);
+    bool scrollToNode(int nodeId, float offsetPx);
     bool applyCachedStyle(int nodeId, const std::string &cacheKey);
     void storeCachedStyle(const std::string &cacheKey, const ComputedStyle &st);
 
