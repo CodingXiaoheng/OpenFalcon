@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_abi.h"
+#include "openfalcon/aid_client.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/pkg_manager.h"
 #include "openfalcon/power_manager.h"
@@ -160,6 +161,47 @@ std::string jsonEscapeStr(const std::string &s) {
     return out;
 }
 
+std::string jsonExtractFieldStr(const std::string &json, const std::string &key) {
+    std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return {};
+    size_t col = json.find(':', pos + needle.size());
+    if (col == std::string::npos) return {};
+    size_t q = col + 1;
+    while (q < json.size() && (json[q] == ' ' || json[q] == '\t')) ++q;
+    if (q >= json.size() || json[q] != '"') return {};
+    ++q;
+    std::string out;
+    while (q < json.size()) {
+        char c = json[q++];
+        if (c == '\\' && q < json.size()) {
+            char n = json[q++];
+            if (n == 'n') out.push_back('\n');
+            else if (n == 'r') out.push_back('\r');
+            else if (n == 't') out.push_back('\t');
+            else out.push_back(n);
+        } else if (c == '"') {
+            break;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+bool jsonExtractFieldBool(const std::string &json, const std::string &key, bool defVal) {
+    std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return defVal;
+    size_t col = json.find(':', pos + needle.size());
+    if (col == std::string::npos) return defVal;
+    size_t v = col + 1;
+    while (v < json.size() && (json[v] == ' ' || json[v] == '\t')) ++v;
+    if (json.compare(v, 4, "true") == 0) return true;
+    if (json.compare(v, 5, "false") == 0) return false;
+    return defVal;
+}
+
 class RuntimeHost {
 public:
     bool init(bool stripMode, const std::string &sockPath) {
@@ -204,6 +246,40 @@ public:
             wakeMainLooper();
         });
 
+        auto triggerVoiceToggle = [this](const std::string &src) {
+            std::string body = "{\"source\":\"" + jsonEscapeStr(src) + "\",\"wait\":false}";
+            openfalcon::AidClient::requestAsync("POST", "/asr/toggle", body, 4000,
+                [this](bool ok, const std::string &resp) {
+                    if (!ok) {
+                        std::string err = jsonExtractFieldStr(resp, "error");
+                        std::lock_guard<std::mutex> lk(mControlMutex);
+                        mPendingAidEvents.emplace_back("__toast__",
+                            err.empty() ? "语音服务 openpen-aid 未就绪" : ("语音不可用: " + err));
+                        wakeMainLooper();
+                    }
+                });
+        };
+
+        mPowerMgr->setVoiceCallbacks(
+            triggerVoiceToggle,
+            [this]() { return mAidClient.isVoiceRecording() || mWindow.isImeVoiceRecording(); });
+
+        mWindow.setImeVoiceCallback([this, triggerVoiceToggle](bool cancelOnly) {
+            if (cancelOnly) {
+                openfalcon::AidClient::requestAsync("POST", "/asr/cancel", "{}", 2000);
+            } else {
+                triggerVoiceToggle("ime");
+            }
+        });
+
+        mAidClient.start([this](const std::string &evType, const std::string &rawJson) {
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mPendingAidEvents.emplace_back(evType, rawJson);
+            }
+            wakeMainLooper();
+        });
+
         mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly) {
             if (mPowerMgr->isScreenOff()) {
                 if (phase == openfalcon::TouchPhase::Up) {
@@ -237,6 +313,7 @@ public:
     }
 
     void shutdown() {
+        mAidClient.stop();
         mControlServer.stop();
         closeCurrentSession();
         reapRetiredSessions(true);
@@ -347,6 +424,7 @@ public:
     void runLoop() {
         while (!g_quitSignal) {
             int64_t nextReapMs = reapRetiredSessions(false);
+            drainAidEvents();
             drainJobs();
             checkPendingNavigation();
 
@@ -355,6 +433,7 @@ public:
                                             ? mSession->rtOpaque.mainLooper.get()
                                             : nullptr;
             int64_t nextLooperMs = curLooper ? curLooper->drainDueTasks() : -1;
+            drainAidEvents();
             drainJobs();
             checkPendingNavigation();
 
@@ -530,6 +609,134 @@ private:
         if (!mRt) return;
         JSContext *ctx1 = nullptr;
         while (JS_ExecutePendingJob(mRt, &ctx1) > 0) {}
+    }
+
+    void drainAidEvents() {
+        std::vector<std::pair<std::string, std::string>> batch;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (mPendingAidEvents.empty()) return;
+            batch.swap(mPendingAidEvents);
+        }
+
+        for (const auto &item : batch) {
+            const std::string &ev = item.first;
+            const std::string &raw = item.second;
+
+            if (ev == "__toast__") {
+                mWindow.showToast(raw, 2200);
+                continue;
+            }
+
+            if (ev == "scan_start") {
+                if (mPowerMgr) {
+                    if (mPowerMgr->isScreenOff()) mPowerMgr->setScreenOff(false);
+                    mPowerMgr->notifyUserActivity();
+                }
+                mWindow.setImeScanState(true);
+                if (!mWindow.isImeActive() && mCtx) {
+                    openfalcon::dispatchAidEventToJs(mCtx, ev, raw);
+                }
+                continue;
+            }
+
+            if (ev == "scan_result") {
+                mWindow.setImeScanState(false);
+                bool ok = jsonExtractFieldBool(raw, "ok", false);
+                std::string text = jsonExtractFieldStr(raw, "text");
+
+                if (mWindow.isImeActive()) {
+                    if (ok && !text.empty()) {
+                        mWindow.appendImeText(text);
+                    } else {
+                        mWindow.showToast("未识别到扫描文字", 1400);
+                    }
+                } else {
+                    int n = mCtx ? openfalcon::dispatchAidEventToJs(mCtx, ev, raw) : 0;
+                    if (n == 0 && ok && !text.empty()) {
+                        mWindow.showToast("扫描: " + text, 2600);
+                    }
+                }
+                continue;
+            }
+
+            if (ev == "ocr_result") {
+                if (mCtx) openfalcon::dispatchAidEventToJs(mCtx, ev, raw);
+                continue;
+            }
+
+            if (ev == "asr_start") {
+                if (mPowerMgr) {
+                    if (mPowerMgr->isScreenOff()) mPowerMgr->setScreenOff(false);
+                    mPowerMgr->notifyUserActivity();
+                }
+                mWindow.setImeVoiceState(true, false);
+                if (!mWindow.isImeActive()) {
+                    int n = mCtx ? openfalcon::dispatchAidEventToJs(mCtx, ev, raw) : 0;
+                    if (n == 0) {
+                        mWindow.showToast("● 正在聆听… 再按功能键结束", 15000);
+                    }
+                }
+                continue;
+            }
+
+            if (ev == "asr_level") {
+                if (mPowerMgr) mPowerMgr->notifyUserActivity();
+                if (!mWindow.isImeActive() && mCtx) {
+                    openfalcon::dispatchAidEventToJs(mCtx, ev, raw);
+                }
+                continue;
+            }
+
+            if (ev == "asr_stop") {
+                mWindow.setImeVoiceState(false, true);
+                if (!mWindow.isImeActive()) {
+                    int n = mCtx ? openfalcon::dispatchAidEventToJs(mCtx, ev, raw) : 0;
+                    if (n == 0) {
+                        mWindow.showToast("正在识别语音…", 6000);
+                    }
+                }
+                continue;
+            }
+
+            if (ev == "asr_cancel") {
+                mWindow.setImeVoiceState(false, false);
+                if (!mWindow.isImeActive() && mCtx) {
+                    openfalcon::dispatchAidEventToJs(mCtx, ev, raw);
+                }
+                continue;
+            }
+
+            if (ev == "asr_result") {
+                mWindow.setImeVoiceState(false, false);
+                bool ok = jsonExtractFieldBool(raw, "ok", false);
+                std::string text = jsonExtractFieldStr(raw, "text");
+                std::string err = jsonExtractFieldStr(raw, "error");
+
+                if (mWindow.isImeActive()) {
+                    if (ok && !text.empty()) {
+                        mWindow.appendImeText(text);
+                    } else {
+                        mWindow.showToast(ok ? "未识别到语音" : ("语音错误: " + err), 1600);
+                    }
+                } else {
+                    int n = mCtx ? openfalcon::dispatchAidEventToJs(mCtx, ev, raw) : 0;
+                    if (n == 0) {
+                        if (ok && !text.empty()) {
+                            mWindow.showToast("语音: " + text, 2800);
+                        } else {
+                            mWindow.showToast(ok ? "未识别到语音" : ("语音错误: " + err), 1800);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (ev == "model_changed") {
+                if (mCtx) openfalcon::dispatchAidEventToJs(mCtx, ev, raw);
+                continue;
+            }
+        }
     }
 
     void checkPendingNavigation() {
@@ -772,8 +979,8 @@ private:
                 float y = static_cast<float>(parseNumField("y"));
                 bool ran = runOnMainThreadTimed([&]() {
                     mPowerMgr->notifyUserActivity();
-                    mDomBridge->onTouch(openfalcon::TouchPhase::Down, x, y);
-                    mDomBridge->onTouch(openfalcon::TouchPhase::Up, x, y);
+                    mWindow.injectLogicalTouch(openfalcon::TouchPhase::Down, x, y);
+                    mWindow.injectLogicalTouch(openfalcon::TouchPhase::Up, x, y);
                     drainJobs();
                     mWindow.markDirty();
                 });
@@ -786,14 +993,14 @@ private:
                 float y2 = static_cast<float>(parseNumField("y2"));
                 bool ran = runOnMainThreadTimed([&]() {
                     mPowerMgr->notifyUserActivity();
-                    mDomBridge->onTouch(openfalcon::TouchPhase::Down, x1, y1);
+                    mWindow.injectLogicalTouch(openfalcon::TouchPhase::Down, x1, y1);
                     const int kSteps = 8;
                     for (int s = 1; s <= kSteps; ++s) {
                         float t = static_cast<float>(s) / static_cast<float>(kSteps);
-                        mDomBridge->onTouch(openfalcon::TouchPhase::Move,
-                                            x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+                        mWindow.injectLogicalTouch(openfalcon::TouchPhase::Move,
+                                                   x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
                     }
-                    mDomBridge->onTouch(openfalcon::TouchPhase::Up, x2, y2);
+                    mWindow.injectLogicalTouch(openfalcon::TouchPhase::Up, x2, y2);
                     drainJobs();
                     mWindow.markDirty();
                 });
@@ -896,12 +1103,14 @@ private:
                     fclose(fp);
                 }
                 long rssKb = rssPages * (sysconf(_SC_PAGESIZE) / 1024);
-                char buf[768];
+                openfalcon::PenGripHand grip = mWindow.gripHand();
+                char buf[896];
                 snprintf(buf, sizeof(buf),
                          "{\"ret\":0,\"code\":0,\"activeApp\":\"%s\",\"rssKB\":%ld,"
                          "\"jsMallocSize\":%lld,\"jsMemoryUsedSize\":%lld,"
                          "\"imageCacheCount\":%zu,\"gpuAccelerated\":%s,"
-                         "\"renderer\":\"%s\",\"glTextureCacheCount\":%zu,\"lastFrameUs\":%lld}",
+                         "\"renderer\":\"%s\",\"glTextureCacheCount\":%zu,\"lastFrameUs\":%lld,"
+                         "\"gripHand\":\"%s\",\"screenRotation\":%d,\"ocrStitchDirection\":\"%s\"}",
                          jsonEscapeStr(mCurrentAppId).c_str(),
                          rssKb,
                          static_cast<long long>(mu.malloc_size),
@@ -910,7 +1119,35 @@ private:
                          mWindow.isGpuAccelerated() ? "true" : "false",
                          jsonEscapeStr(mWindow.rendererName()).c_str(),
                          mWindow.glTextureCacheCount(),
-                         static_cast<long long>(mWindow.lastFrameUs()));
+                         static_cast<long long>(mWindow.lastFrameUs()),
+                         openfalcon::gripHandToString(grip),
+                         mWindow.screenRotationDeg(),
+                         openfalcon::ocrStitchDirectionToString(grip));
+                resp = buf;
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
+        }
+
+        if (uri == "/grip") {
+            std::string requested = parseField("gripHand", "hand");
+            if (requested.empty()) requested = parseField("mode");
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                openfalcon::PenGripHand grip = mWindow.gripHand();
+                if (!requested.empty()) {
+                    grip = openfalcon::parseGripHand(requested, grip);
+                    openfalcon::saveGripHand(grip);
+                    mWindow.setGripHand(grip);
+                    mWindow.markDirty();
+                }
+                char buf[256];
+                snprintf(buf, sizeof(buf),
+                         "{\"ret\":0,\"code\":0,\"success\":true,\"gripHand\":\"%s\","
+                         "\"screenRotation\":%d,\"ocrStitchDirection\":\"%s\"}",
+                         openfalcon::gripHandToString(grip),
+                         mWindow.screenRotationDeg(),
+                         openfalcon::ocrStitchDirectionToString(grip));
                 resp = buf;
             });
             if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
@@ -1035,6 +1272,7 @@ private:
     openfalcon::PackageManager mPkgMgr;
     openfalcon::ControlSocketServer mControlServer;
     std::unique_ptr<openfalcon::PowerManager> mPowerMgr;
+    openfalcon::AidClient mAidClient;
 
     std::string mVueRuntimeJs;
     std::string mHomeAppDir;
@@ -1053,6 +1291,7 @@ private:
     std::string mPendingLaunchApp;
     std::string mPendingLaunchPage;
     bool mWakeScreenOnLaunch = false;
+    std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
 };
 
 } // namespace

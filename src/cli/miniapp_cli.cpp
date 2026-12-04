@@ -77,6 +77,7 @@ void printUsage() {
         "  capture [out.png]         Capture 800x254 viewport screenshot\n"
         "  tap <x> <y>               Inject logical viewport tap\n"
         "  swipe <x1> <y1> <x2> <y2> Inject logical viewport swipe\n"
+        "  grip [left|right]         Query or set pen grip hand (180-deg screen + OCR stitch)\n"
         "  memoryUsage               Query QuickJS and process memory statistics\n"
         "  trimImageCache            Trim decoded image cache and run GC\n");
 }
@@ -150,6 +151,15 @@ int main(int argc, char **argv) {
         uri = "/touch";
         body = std::string("{\"action\":\"swipe\",\"x1\":") + argv[2] + ",\"y1\":" + argv[3] +
                ",\"x2\":" + argv[4] + ",\"y2\":" + argv[5] + "}";
+    } else if (cmd == "grip") {
+        uri = "/grip";
+        std::string h = pickArg(2);
+        if (h.empty()) {
+            method = "GET";
+            body.clear();
+        } else {
+            body = "{\"gripHand\":\"" + jsonEsc(h) + "\"}";
+        }
     } else if (cmd == "memoryUsage") {
         method = "GET";
         uri = "/memoryUsage";

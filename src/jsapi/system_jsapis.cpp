@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/system_jsapis.h"
+#include "openfalcon/aid_client.h"
 #include "openfalcon/device_identity.h"
 #include "openfalcon/power_manager.h"
 
@@ -298,12 +299,134 @@ JSValue js_global_openPowerMenu(JSContext *, JSValueConst, int, JSValueConst *) 
     return JS_TRUE;
 }
 
+PenGripHand currentGripHand() {
+    return g_win ? g_win->gripHand() : queryGripHand();
+}
+
+JSValue buildGripConfigJsObject(JSContext *ctx, PenGripHand hand) {
+    JSValue obj = JS_NewObject(ctx);
+    const char *handStr = gripHandToString(hand);
+    const char *ocrDir = ocrStitchDirectionToString(hand);
+    int rotDeg = gripHandScreenRotationDeg(hand);
+    int axisSign = static_cast<int>(gripHandToOcrStitchDirection(hand));
+    JS_SetPropertyStr(ctx, obj, "gripHand", JS_NewString(ctx, handStr));
+    JS_SetPropertyStr(ctx, obj, "handMode", JS_NewString(ctx, handStr));
+    JS_SetPropertyStr(ctx, obj, "screenRotation", JS_NewInt32(ctx, rotDeg));
+    JS_SetPropertyStr(ctx, obj, "ocrStitchDirection", JS_NewString(ctx, ocrDir));
+    JS_SetPropertyStr(ctx, obj, "ocrScanAxisSign", JS_NewInt32(ctx, axisSign));
+    JS_SetPropertyStr(ctx, obj, "ocrSensorFlip180", JS_NewBool(ctx, isOcrSensorRotated180(hand)));
+    return obj;
+}
+
+JSValue js_global_getGripHand(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewString(ctx, gripHandToString(currentGripHand()));
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_global_getGripConfig(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue obj = buildGripConfigJsObject(ctx, currentGripHand());
+    invokeSuccessIfPresent(ctx, argc, argv, obj);
+    return obj;
+}
+
+JSValue js_global_getOcrStitchDirection(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewString(ctx, ocrStitchDirectionToString(currentGripHand()));
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_global_setGripHand(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    PenGripHand hand = currentGripHand();
+    if (argc > 0) {
+        if (JS_IsString(argv[0])) {
+            const char *s = JS_ToCString(ctx, argv[0]);
+            if (s) {
+                hand = parseGripHand(s, hand);
+                JS_FreeCString(ctx, s);
+            }
+        } else if (JS_IsNumber(argv[0])) {
+            int32_t num = 1;
+            JS_ToInt32(ctx, &num, argv[0]);
+            hand = (num == 0) ? PenGripHand::Left : PenGripHand::Right;
+        } else if (JS_IsObject(argv[0])) {
+            for (const char *k : {"gripHand", "handMode", "hand", "mode", "value"}) {
+                JSValue pv = JS_GetPropertyStr(ctx, argv[0], k);
+                if (JS_IsString(pv)) {
+                    const char *s = JS_ToCString(ctx, pv);
+                    if (s) {
+                        hand = parseGripHand(s, hand);
+                        JS_FreeCString(ctx, s);
+                    }
+                    JS_FreeValue(ctx, pv);
+                    break;
+                } else if (JS_IsNumber(pv)) {
+                    int32_t num = 1;
+                    JS_ToInt32(ctx, &num, pv);
+                    hand = (num == 0) ? PenGripHand::Left : PenGripHand::Right;
+                    JS_FreeValue(ctx, pv);
+                    break;
+                }
+                JS_FreeValue(ctx, pv);
+            }
+        }
+    }
+
+    saveGripHand(hand);
+    if (g_win) {
+        g_win->setGripHand(hand);
+    }
+
+    JSValue payload = buildGripConfigJsObject(ctx, hand);
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_global_evmap");
+    if (JS_IsObject(map)) {
+        JSValue arr = JS_GetPropertyStr(ctx, map, "gripHandChanged");
+        if (JS_IsArray(ctx, arr)) {
+            uint32_t len = 0;
+            JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+            JS_ToUint32(ctx, &len, lv);
+            JS_FreeValue(ctx, lv);
+            for (uint32_t i = 0; i < len; ++i) {
+                JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+                if (JS_IsFunction(ctx, fn)) {
+                    JSValue r = JS_Call(ctx, fn, global, 1, &payload);
+                    JS_FreeValue(ctx, r);
+                }
+                JS_FreeValue(ctx, fn);
+            }
+        }
+        JS_FreeValue(ctx, arr);
+    }
+    JS_FreeValue(ctx, map);
+
+    JSValue falcon = JS_GetPropertyStr(ctx, global, "$falcon");
+    if (JS_IsObject(falcon)) {
+        JSValue trig = JS_GetPropertyStr(ctx, falcon, "trigger");
+        if (JS_IsFunction(ctx, trig)) {
+            JSValue tArgs[2] = {JS_NewString(ctx, "gripHandChanged"), JS_DupValue(ctx, payload)};
+            JSValue r = JS_Call(ctx, trig, falcon, 2, tArgs);
+            JS_FreeValue(ctx, r);
+            JS_FreeValue(ctx, tArgs[0]);
+            JS_FreeValue(ctx, tArgs[1]);
+        }
+        JS_FreeValue(ctx, trig);
+    }
+    JS_FreeValue(ctx, falcon);
+    JS_FreeValue(ctx, global);
+
+    invokeSuccessIfPresent(ctx, argc, argv, payload);
+    JS_FreeValue(ctx, payload);
+    return JS_NewString(ctx, gripHandToString(hand));
+}
+
 // ======================= "systemInfo" module =======================
 JSValue js_sysinfo_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     JSValue obj = JS_NewObject(ctx);
     std::string sn = queryDeviceSerial();
     std::string sku = queryDeviceSku();
     std::string mac = queryDeviceWifiMac();
+    PenGripHand grip = currentGripHand();
     JS_SetPropertyStr(ctx, obj, "sn", JS_NewString(ctx, sn.c_str()));
     JS_SetPropertyStr(ctx, obj, "SN", JS_NewString(ctx, sn.c_str()));
     JS_SetPropertyStr(ctx, obj, "deviceId", JS_NewString(ctx, sn.c_str()));
@@ -318,6 +441,10 @@ JSValue js_sysinfo_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
     JS_SetPropertyStr(ctx, obj, "version", JS_NewString(ctx, "OpenPenOS 1.0"));
     JS_SetPropertyStr(ctx, obj, "screenWidth", JS_NewInt32(ctx, 800));
     JS_SetPropertyStr(ctx, obj, "screenHeight", JS_NewInt32(ctx, 254));
+    JS_SetPropertyStr(ctx, obj, "gripHand", JS_NewString(ctx, gripHandToString(grip)));
+    JS_SetPropertyStr(ctx, obj, "handMode", JS_NewString(ctx, gripHandToString(grip)));
+    JS_SetPropertyStr(ctx, obj, "screenRotation", JS_NewInt32(ctx, gripHandScreenRotationDeg(grip)));
+    JS_SetPropertyStr(ctx, obj, "ocrStitchDirection", JS_NewString(ctx, ocrStitchDirectionToString(grip)));
     JS_SetPropertyStr(ctx, obj, "gpuAccelerated", JS_NewBool(ctx, g_win && g_win->isGpuAccelerated()));
     JS_SetPropertyStr(ctx, obj, "renderer", JS_NewString(ctx, g_win ? g_win->rendererName().c_str() : "Cairo-SHM"));
     invokeSuccessIfPresent(ctx, argc, argv, obj);
@@ -1559,6 +1686,9 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
         JSValue sig = createJqSignalObject(c, "textEditFinished");
         JS_SetPropertyStr(c, defObj, "textEditFinished", JS_DupValue(c, sig));
         JS_SetModuleExport(c, m, "textEditFinished", sig);
+        JSValue gripSig = createJqSignalObject(c, "gripHandChanged");
+        JS_SetPropertyStr(c, defObj, "gripHandChanged", JS_DupValue(c, gripSig));
+        JS_SetModuleExport(c, m, "gripHandChanged", gripSig);
     }
     if (spec.alias) {
         JSValue ctor = JS_NewCFunctionData(c, js_cmod_alias_ctor, 0, 0, 1, &defObj);
@@ -1586,11 +1716,16 @@ JSModuleDef *buildSimpleCModule(JSContext *ctx, const char *modName,
     }
     if (strcmp(modName, "global") == 0) {
         JS_AddModuleExport(ctx, m, "textEditFinished");
+        JS_AddModuleExport(ctx, m, "gripHandChanged");
     }
     if (extraAlias) JS_AddModuleExport(ctx, m, extraAlias);
     JS_AddModuleExport(ctx, m, "default");
     return m;
 }
+
+JSValue js_ai_getStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv);
+JSValue js_ai_getModels(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv);
+JSValue js_ai_selectModel(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv);
 
 JSModuleDef *loadGlobalModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
@@ -1601,6 +1736,15 @@ JSModuleDef *loadGlobalModule(JSContext *ctx, const char *name) {
         {"getBrightness", js_global_getBrightness, 0},
         {"setBrightness", js_global_setBrightness, 1},
         {"openPowerMenu", js_global_openPowerMenu, 0},
+        {"getGripHand", js_global_getGripHand, 1},
+        {"setGripHand", js_global_setGripHand, 1},
+        {"getGripConfig", js_global_getGripConfig, 1},
+        {"getHandMode", js_global_getGripHand, 1},
+        {"setHandMode", js_global_setGripHand, 1},
+        {"getOcrStitchDirection", js_global_getOcrStitchDirection, 1},
+        {"getAiStatus", js_ai_getStatus, 1},
+        {"getAiModels", js_ai_getModels, 1},
+        {"selectAiModel", js_ai_selectModel, 2},
     };
     return buildSimpleCModule(ctx, name, kEntries, "Global");
 }
@@ -1623,6 +1767,9 @@ JSModuleDef *loadSystemInfoModule(JSContext *ctx, const char *name) {
         {"getDeviceType", js_sysinfo_getDeviceName, 1},
         {"getSystemTime", js_sysinfo_getSystemTime, 1},
         {"getAvailableSpace", js_sysinfo_getAvailableSpace, 1},
+        {"getGripHand", js_global_getGripHand, 1},
+        {"getHandMode", js_global_getGripHand, 1},
+        {"getGripConfig", js_global_getGripConfig, 1},
     };
     return buildSimpleCModule(ctx, name, kEntries, "SystemInfo");
 }
@@ -1697,6 +1844,411 @@ JSModuleDef *loadHttpModule(JSContext *ctx, const char *name) {
     return buildSimpleCModule(ctx, name, kEntries, "Http");
 }
 
+// ======================= "ocr" / "scan" / "asr" / "voice" / "ai" modules (openpen-aid) =======================
+static uint64_t g_aidReqSeq = 1;
+
+void registerAidEventListener(JSContext *ctx, const char *mapProp, int argc, JSValueConst *argv) {
+    if (argc < 2 || !JS_IsFunction(ctx, argv[1])) return;
+    const char *ev = JS_ToCString(ctx, argv[0]);
+    if (!ev) return;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, mapProp);
+    if (!JS_IsObject(map)) {
+        JS_FreeValue(ctx, map);
+        map = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, global, mapProp, JS_DupValue(ctx, map));
+    }
+    JSValue arr = JS_GetPropertyStr(ctx, map, ev);
+    if (!JS_IsArray(ctx, arr)) {
+        JS_FreeValue(ctx, arr);
+        arr = JS_NewArray(ctx);
+        JS_SetPropertyStr(ctx, map, ev, JS_DupValue(ctx, arr));
+    }
+    uint32_t len = 0;
+    JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+    JS_ToUint32(ctx, &len, lv);
+    JS_FreeValue(ctx, lv);
+    JS_SetPropertyUint32(ctx, arr, len, JS_DupValue(ctx, argv[1]));
+
+    JS_FreeValue(ctx, arr);
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+    JS_FreeCString(ctx, ev);
+}
+
+void unregisterAidEventListener(JSContext *ctx, const char *mapProp, int argc, JSValueConst *argv) {
+    if (argc < 1) return;
+    const char *ev = JS_ToCString(ctx, argv[0]);
+    if (!ev) return;
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, mapProp);
+    if (JS_IsObject(map)) {
+        if (argc < 2 || JS_IsUndefined(argv[1]) || JS_IsNull(argv[1])) {
+            JS_SetPropertyStr(ctx, map, ev, JS_NewArray(ctx));
+        } else {
+            JSValue arr = JS_GetPropertyStr(ctx, map, ev);
+            if (JS_IsArray(ctx, arr)) {
+                JSValue nextArr = JS_NewArray(ctx);
+                uint32_t len = 0, outIdx = 0;
+                JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+                JS_ToUint32(ctx, &len, lv);
+                JS_FreeValue(ctx, lv);
+                for (uint32_t i = 0; i < len; ++i) {
+                    JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+                    if (JS_VALUE_GET_PTR(fn) != JS_VALUE_GET_PTR(argv[1])) {
+                        JS_SetPropertyUint32(ctx, nextArr, outIdx++, fn);
+                    } else {
+                        JS_FreeValue(ctx, fn);
+                    }
+                }
+                JS_SetPropertyStr(ctx, map, ev, nextArr);
+            }
+            JS_FreeValue(ctx, arr);
+        }
+    }
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+    JS_FreeCString(ctx, ev);
+}
+
+int emitAidEventMap(JSContext *ctx, const char *mapProp, const char *evName, JSValueConst payload) {
+    int count = 0;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, mapProp);
+    if (JS_IsObject(map)) {
+        JSValue arr = JS_GetPropertyStr(ctx, map, evName);
+        if (JS_IsArray(ctx, arr)) {
+            uint32_t len = 0;
+            JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+            JS_ToUint32(ctx, &len, lv);
+            JS_FreeValue(ctx, lv);
+            for (uint32_t i = 0; i < len; ++i) {
+                JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
+                if (JS_IsFunction(ctx, fn)) {
+                    JSValue arg = JS_DupValue(ctx, payload);
+                    JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg);
+                    JS_FreeValue(ctx, arg);
+                    JS_FreeValue(ctx, r);
+                    ++count;
+                }
+                JS_FreeValue(ctx, fn);
+            }
+        }
+        JS_FreeValue(ctx, arr);
+    }
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+    return count;
+}
+
+JSValue callAidAsync(JSContext *ctx, const std::string &method, const std::string &path,
+                     const std::string &jsonBody, int timeoutMs, int argc, JSValueConst *argv) {
+    JSValue resolvingFuncs[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolvingFuncs);
+
+    JSValue optsVal = (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsFunction(ctx, argv[0])) ? argv[0] : JS_UNDEFINED;
+    JSValue cbVal = JS_UNDEFINED;
+    if (argc >= 1 && JS_IsFunction(ctx, argv[0])) cbVal = argv[0];
+    else if (argc >= 2 && JS_IsFunction(ctx, argv[1])) cbVal = argv[1];
+
+    auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+    std::string reqKey = "a" + std::to_string(g_aidReqSeq++);
+    uint64_t epoch = g_wifiSessionEpoch.load();
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue map = JS_GetPropertyStr(ctx, global, "__of_aid_cbs");
+    if (!JS_IsObject(map)) {
+        JS_FreeValue(ctx, map);
+        map = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, global, "__of_aid_cbs", JS_DupValue(ctx, map));
+    }
+    JSValue slot = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, slot, "opts", JS_DupValue(ctx, optsVal));
+    JS_SetPropertyStr(ctx, slot, "cb", JS_DupValue(ctx, cbVal));
+    JS_SetPropertyStr(ctx, slot, "resolve", resolvingFuncs[0]);
+    JS_SetPropertyStr(ctx, slot, "reject", resolvingFuncs[1]);
+    JS_SetPropertyStr(ctx, map, reqKey.c_str(), slot);
+    JS_FreeValue(ctx, map);
+    JS_FreeValue(ctx, global);
+
+    AidClient::requestAsync(method, path, jsonBody, timeoutMs,
+        [looper, ctx, epoch, reqKey](bool ok, const std::string &respJson) {
+            if (!looper.get()) return;
+            class AidDoneTask : public JQuick::Task {
+            public:
+                JSContext *mCtx;
+                uint64_t mEpoch;
+                std::string mKey;
+                bool mOk;
+                std::string mResp;
+                AidDoneTask(JSContext *c, uint64_t ep, std::string k, bool o, std::string r)
+                    : mCtx(c), mEpoch(ep), mKey(std::move(k)), mOk(o), mResp(std::move(r)) {}
+                void run() override {
+                    if (mEpoch != g_wifiSessionEpoch.load()) return;
+                    if (!g_dom || g_dom->context() != mCtx) return;
+
+                    JSValue global = JS_GetGlobalObject(mCtx);
+                    JSValue map = JS_GetPropertyStr(mCtx, global, "__of_aid_cbs");
+                    if (JS_IsObject(map)) {
+                        JSValue slot = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                        JSAtom prop = JS_NewAtom(mCtx, mKey.c_str());
+                        JS_DeleteProperty(mCtx, map, prop, 0);
+                        JS_FreeAtom(mCtx, prop);
+
+                        if (JS_IsObject(slot)) {
+                            JSValue opts = JS_GetPropertyStr(mCtx, slot, "opts");
+                            JSValue cb = JS_GetPropertyStr(mCtx, slot, "cb");
+                            JSValue resolveFn = JS_GetPropertyStr(mCtx, slot, "resolve");
+                            JSValue rejectFn = JS_GetPropertyStr(mCtx, slot, "reject");
+
+                            JSValue resObj = JS_ParseJSON(mCtx, mResp.c_str(), mResp.size(), "<aid>");
+                            if (JS_IsException(resObj)) {
+                                JS_FreeValue(mCtx, JS_GetException(mCtx));
+                                resObj = JS_NewObject(mCtx);
+                                JS_SetPropertyStr(mCtx, resObj, "ok", JS_NewBool(mCtx, mOk));
+                                JS_SetPropertyStr(mCtx, resObj, "raw", JS_NewString(mCtx, mResp.c_str()));
+                            }
+
+                            if (mOk) {
+                                if (JS_IsObject(opts)) {
+                                    JSValue fn = JS_GetPropertyStr(mCtx, opts, "success");
+                                    if (JS_IsFunction(mCtx, fn)) {
+                                        JSValue r = JS_Call(mCtx, fn, opts, 1, &resObj);
+                                        JS_FreeValue(mCtx, r);
+                                    }
+                                    JS_FreeValue(mCtx, fn);
+                                }
+                                if (JS_IsFunction(mCtx, resolveFn)) {
+                                    JSValue r = JS_Call(mCtx, resolveFn, JS_UNDEFINED, 1, &resObj);
+                                    JS_FreeValue(mCtx, r);
+                                }
+                            } else {
+                                if (JS_IsObject(opts)) {
+                                    JSValue fn = JS_GetPropertyStr(mCtx, opts, "fail");
+                                    if (!JS_IsFunction(mCtx, fn)) {
+                                        JS_FreeValue(mCtx, fn);
+                                        fn = JS_GetPropertyStr(mCtx, opts, "error");
+                                    }
+                                    if (JS_IsFunction(mCtx, fn)) {
+                                        JSValue r = JS_Call(mCtx, fn, opts, 1, &resObj);
+                                        JS_FreeValue(mCtx, r);
+                                    }
+                                    JS_FreeValue(mCtx, fn);
+                                }
+                                if (JS_IsFunction(mCtx, rejectFn)) {
+                                    JSValue r = JS_Call(mCtx, rejectFn, JS_UNDEFINED, 1, &resObj);
+                                    JS_FreeValue(mCtx, r);
+                                }
+                            }
+                            if (JS_IsObject(opts)) {
+                                JSValue fn = JS_GetPropertyStr(mCtx, opts, "complete");
+                                if (JS_IsFunction(mCtx, fn)) {
+                                    JSValue r = JS_Call(mCtx, fn, opts, 1, &resObj);
+                                    JS_FreeValue(mCtx, r);
+                                }
+                                JS_FreeValue(mCtx, fn);
+                            }
+                            if (JS_IsFunction(mCtx, cb)) {
+                                JSValue r = JS_Call(mCtx, cb, JS_UNDEFINED, 1, &resObj);
+                                JS_FreeValue(mCtx, r);
+                            }
+
+                            JS_FreeValue(mCtx, resObj);
+                            JS_FreeValue(mCtx, opts);
+                            JS_FreeValue(mCtx, cb);
+                            JS_FreeValue(mCtx, resolveFn);
+                            JS_FreeValue(mCtx, rejectFn);
+                        }
+                        JS_FreeValue(mCtx, slot);
+                    }
+                    JS_FreeValue(mCtx, map);
+                    JS_FreeValue(mCtx, global);
+                    JSContext *c1 = nullptr;
+                    while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
+                    if (g_win) g_win->markDirty();
+                }
+            };
+            looper->enqueueAt(new AidDoneTask(ctx, epoch, reqKey, ok, respJson),
+                              jquick_get_current_time(), 0);
+        });
+    return promise;
+}
+
+std::string resolveAppLocalPath(JSContext *ctx, const std::string &p) {
+    if (p.empty()) return {};
+    if (p[0] == '/') return p;
+    if (p.rfind("file://", 0) == 0) return p.substr(7);
+    auto *op = static_cast<JQuick::AppContextOpaque *>(JS_GetContextOpaque(ctx));
+    std::string base = op ? op->workspace : ".";
+    if (p.rfind("falcon://", 0) == 0) {
+        std::string rel = p.substr(9);
+        while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
+        return base + "/" + rel;
+    }
+    return base + "/" + p;
+}
+
+std::string extractOptStrProp(JSContext *ctx, JSValueConst v, const char *prop, const std::string &def = "") {
+    if (!JS_IsObject(v)) return def;
+    JSValue pv = JS_GetPropertyStr(ctx, v, prop);
+    std::string out = def;
+    if (JS_IsString(pv)) {
+        const char *s = JS_ToCString(ctx, pv);
+        if (s) { out = s; JS_FreeCString(ctx, s); }
+    }
+    JS_FreeValue(ctx, pv);
+    return out;
+}
+
+JSValue js_ocr_on(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    registerAidEventListener(ctx, "__of_ocr_evmap", argc, argv);
+    return JS_UNDEFINED;
+}
+JSValue js_ocr_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    unregisterAidEventListener(ctx, "__of_ocr_evmap", argc, argv);
+    return JS_UNDEFINED;
+}
+JSValue js_ocr_recognizeFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string path;
+    bool singleLine = false;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) { path = s; JS_FreeCString(ctx, s); }
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        path = extractOptStrProp(ctx, argv[0], "path", extractOptStrProp(ctx, argv[0], "filePath", ""));
+        JSValue sl = JS_GetPropertyStr(ctx, argv[0], "singleLine");
+        if (JS_IsBool(sl)) singleLine = JS_ToBool(ctx, sl) > 0;
+        JS_FreeValue(ctx, sl);
+    }
+    path = resolveAppLocalPath(ctx, path);
+    std::string body = "{\"path\":\"" + escapeJson(path) + "\",\"single_line\":" + (singleLine ? "true" : "false") + "}";
+    return callAidAsync(ctx, "POST", "/ocr/file", body, 15000, argc, argv);
+}
+JSValue js_ocr_startScan(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return callAidAsync(ctx, "POST", "/scan/start", "{}", 4000, argc, argv);
+}
+JSValue js_ocr_stopScan(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return callAidAsync(ctx, "POST", "/scan/stop", "{}", 4000, argc, argv);
+}
+
+JSValue js_asr_on(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    registerAidEventListener(ctx, "__of_asr_evmap", argc, argv);
+    return JS_UNDEFINED;
+}
+JSValue js_asr_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    unregisterAidEventListener(ctx, "__of_asr_evmap", argc, argv);
+    return JS_UNDEFINED;
+}
+JSValue js_asr_start(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string src = (argc >= 1 && JS_IsObject(argv[0])) ? extractOptStrProp(ctx, argv[0], "source", "jsapi") : "jsapi";
+    return callAidAsync(ctx, "POST", "/asr/start", "{\"source\":\"" + escapeJson(src) + "\"}", 4000, argc, argv);
+}
+JSValue js_asr_stop(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return callAidAsync(ctx, "POST", "/asr/stop", "{\"wait\":true}", 25000, argc, argv);
+}
+JSValue js_asr_toggle(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string src = (argc >= 1 && JS_IsObject(argv[0])) ? extractOptStrProp(ctx, argv[0], "source", "jsapi") : "jsapi";
+    return callAidAsync(ctx, "POST", "/asr/toggle",
+                        "{\"source\":\"" + escapeJson(src) + "\",\"wait\":true}", 25000, argc, argv);
+}
+JSValue js_asr_cancel(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return callAidAsync(ctx, "POST", "/asr/cancel", "{}", 4000, argc, argv);
+}
+JSValue js_asr_recognizeFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string path, lang;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) { path = s; JS_FreeCString(ctx, s); }
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        path = extractOptStrProp(ctx, argv[0], "path", extractOptStrProp(ctx, argv[0], "filePath", ""));
+        lang = extractOptStrProp(ctx, argv[0], "lang", extractOptStrProp(ctx, argv[0], "language", ""));
+    }
+    path = resolveAppLocalPath(ctx, path);
+    std::string body = "{\"path\":\"" + escapeJson(path) + "\",\"lang\":\"" + escapeJson(lang) + "\"}";
+    return callAidAsync(ctx, "POST", "/asr/file", body, 25000, argc, argv);
+}
+
+JSValue js_ai_on(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    registerAidEventListener(ctx, "__of_ai_evmap", argc, argv);
+    return JS_UNDEFINED;
+}
+JSValue js_ai_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    unregisterAidEventListener(ctx, "__of_ai_evmap", argc, argv);
+    return JS_UNDEFINED;
+}
+JSValue js_ai_getStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return callAidAsync(ctx, "GET", "/status", "", 4000, argc, argv);
+}
+JSValue js_ai_getModels(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return callAidAsync(ctx, "GET", "/models", "", 4000, argc, argv);
+}
+JSValue js_ai_selectModel(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string task, id;
+    if (argc >= 2 && JS_IsString(argv[0]) && JS_IsString(argv[1])) {
+        const char *t = JS_ToCString(ctx, argv[0]);
+        const char *m = JS_ToCString(ctx, argv[1]);
+        if (t) { task = t; JS_FreeCString(ctx, t); }
+        if (m) { id = m; JS_FreeCString(ctx, m); }
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        task = extractOptStrProp(ctx, argv[0], "task", "");
+        id = extractOptStrProp(ctx, argv[0], "id", extractOptStrProp(ctx, argv[0], "model", ""));
+    }
+    std::string body = "{\"task\":\"" + escapeJson(task) + "\",\"id\":\"" + escapeJson(id) + "\"}";
+    return callAidAsync(ctx, "POST", "/models/select", body, 20000, argc, argv);
+}
+
+JSModuleDef *loadOcrModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"on", js_ocr_on, 2},
+        {"off", js_ocr_off, 2},
+        {"recognizeFile", js_ocr_recognizeFile, 1},
+        {"recognize", js_ocr_recognizeFile, 1},
+        {"startScan", js_ocr_startScan, 1},
+        {"start", js_ocr_startScan, 1},
+        {"stopScan", js_ocr_stopScan, 1},
+        {"stop", js_ocr_stopScan, 1},
+        {"getStatus", js_ai_getStatus, 1},
+        {"getModels", js_ai_getModels, 1},
+        {"selectModel", js_ai_selectModel, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Ocr");
+}
+
+JSModuleDef *loadAsrModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"on", js_asr_on, 2},
+        {"off", js_asr_off, 2},
+        {"start", js_asr_start, 1},
+        {"stop", js_asr_stop, 1},
+        {"toggle", js_asr_toggle, 1},
+        {"cancel", js_asr_cancel, 1},
+        {"recognizeFile", js_asr_recognizeFile, 1},
+        {"transcribeFile", js_asr_recognizeFile, 1},
+        {"getStatus", js_ai_getStatus, 1},
+        {"getModels", js_ai_getModels, 1},
+        {"selectModel", js_ai_selectModel, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Asr");
+}
+
+JSModuleDef *loadAiModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"on", js_ai_on, 2},
+        {"off", js_ai_off, 2},
+        {"getStatus", js_ai_getStatus, 1},
+        {"getModels", js_ai_getModels, 1},
+        {"selectModel", js_ai_selectModel, 2},
+        {"recognizeImage", js_ocr_recognizeFile, 1},
+        {"recognizeAudio", js_asr_recognizeFile, 1},
+        {"startVoice", js_asr_start, 1},
+        {"stopVoice", js_asr_stop, 1},
+        {"toggleVoice", js_asr_toggle, 1},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Ai");
+}
+
 JSModuleDef *loadStubModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"getInfo", js_noop_stub, 1},
@@ -1735,12 +2287,88 @@ void registerAllSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("http", loadHttpModule);
     registerCModuleLoader("$http", loadHttpModule);
     registerCModuleLoader("fetch", loadHttpModule);
+    registerCModuleLoader("ocr", loadOcrModule);
+    registerCModuleLoader("scan", loadOcrModule);
+    registerCModuleLoader("asr", loadAsrModule);
+    registerCModuleLoader("voice", loadAsrModule);
+    registerCModuleLoader("speech", loadAsrModule);
+    registerCModuleLoader("recorder", loadAsrModule);
+    registerCModuleLoader("ai", loadAiModule);
+    registerCModuleLoader("aiModel", loadAiModule);
 
     for (const char *stub : {"bluetooth", "headSetInfo", "buttonEvent", "gsensor",
                              "logmanager", "ota", "updater", "uploadapplog",
                              "dictpenHome", "$service_proxy"}) {
         registerCModuleLoader(stub, loadStubModule);
     }
+}
+
+int dispatchAidEventToJs(JSContext *ctx, const std::string &eventType, const std::string &rawJson) {
+    if (!ctx || rawJson.empty()) return 0;
+
+    JSValue obj = JS_ParseJSON(ctx, rawJson.c_str(), rawJson.size(), "<aid_event>");
+    if (JS_IsException(obj)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
+
+    // Populate compatibility aliases expected by Falcon / PenMo dictionary pen apps
+    JSValue tv = JS_GetPropertyStr(ctx, obj, "text");
+    if (JS_IsString(tv)) {
+        JS_SetPropertyStr(ctx, obj, "result", JS_DupValue(ctx, tv));
+        JS_SetPropertyStr(ctx, obj, "ocrResult", JS_DupValue(ctx, tv));
+        JS_SetPropertyStr(ctx, obj, "asrResult", JS_DupValue(ctx, tv));
+        JS_SetPropertyStr(ctx, obj, "query", JS_DupValue(ctx, tv));
+        JS_SetPropertyStr(ctx, obj, "mainQuery", JS_DupValue(ctx, tv));
+        JS_SetPropertyStr(ctx, obj, "word", JS_DupValue(ctx, tv));
+        JS_SetPropertyStr(ctx, obj, "sentence", JS_DupValue(ctx, tv));
+    }
+    JS_FreeValue(ctx, tv);
+
+    int invoked = 0;
+    if (eventType == "scan_start") {
+        for (const char *ev : {"scanStart", "ocrStartChanged", "start"}) {
+            invoked += emitAidEventMap(ctx, "__of_ocr_evmap", ev, obj);
+        }
+        invoked += emitAidEventMap(ctx, "__of_global_evmap", "ocrStartChanged", obj);
+    } else if (eventType == "scan_result" || eventType == "ocr_result") {
+        for (const char *ev : {"scanResult", "ocrResultChanged", "ocrCompleteChanged",
+                               "scanWordResultChanged", "result"}) {
+            invoked += emitAidEventMap(ctx, "__of_ocr_evmap", ev, obj);
+        }
+        invoked += emitAidEventMap(ctx, "__of_global_evmap", "ocrResultChanged", obj);
+    } else if (eventType == "asr_start") {
+        for (const char *ev : {"asrStart", "asrStartChanged", "voiceStart", "start"}) {
+            invoked += emitAidEventMap(ctx, "__of_asr_evmap", ev, obj);
+        }
+        invoked += emitAidEventMap(ctx, "__of_global_evmap", "asrStartChanged", obj);
+    } else if (eventType == "asr_level") {
+        for (const char *ev : {"asrLevel", "level"}) {
+            invoked += emitAidEventMap(ctx, "__of_asr_evmap", ev, obj);
+        }
+    } else if (eventType == "asr_stop" || eventType == "asr_cancel") {
+        for (const char *ev : {"asrStop", "asrStopChanged", "voiceStop", "stop"}) {
+            invoked += emitAidEventMap(ctx, "__of_asr_evmap", ev, obj);
+        }
+        invoked += emitAidEventMap(ctx, "__of_global_evmap", "asrStopChanged", obj);
+    } else if (eventType == "asr_result") {
+        for (const char *ev : {"asrResult", "asrResultChanged", "voiceResultChanged", "result"}) {
+            invoked += emitAidEventMap(ctx, "__of_asr_evmap", ev, obj);
+        }
+        invoked += emitAidEventMap(ctx, "__of_global_evmap", "asrResultChanged", obj);
+    } else if (eventType == "model_changed") {
+        for (const char *ev : {"modelChanged", "change"}) {
+            invoked += emitAidEventMap(ctx, "__of_ai_evmap", ev, obj);
+        }
+        invoked += emitAidEventMap(ctx, "__of_global_evmap", "aiModelChanged", obj);
+    }
+
+    JS_FreeValue(ctx, obj);
+    if (invoked > 0) {
+        JSContext *c1 = nullptr;
+        while (JS_ExecutePendingJob(JS_GetRuntime(ctx), &c1) > 0) {}
+    }
+    return invoked;
 }
 
 } // namespace openfalcon

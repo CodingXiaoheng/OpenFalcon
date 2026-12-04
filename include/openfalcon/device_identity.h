@@ -31,6 +31,21 @@ constexpr uint16_t kVendorWifiMacId = 2;
 constexpr uint16_t kVendorBtMacId = 4;
 constexpr uint16_t kVendorSkuId = 14; // VENDOR_CUSTOM_ID_0E
 constexpr const char *kSysConfigPath = "/userdata/cfg/sys_config.conf";
+constexpr const char *kFallbackSysConfigPath = "/tmp/openfalcon_sys_config.conf";
+
+} // namespace detail
+
+enum class PenGripHand : uint8_t {
+    Left = 0,  // Left-hand grip: native Weston rotate-270 view (0 deg), left-hand OCR stitch axis
+    Right = 1  // Right-hand grip: 180-deg rotated view & touch, reversed 180-deg OCR stitch axis
+};
+
+enum class OcrStitchDirection : int8_t {
+    LeftHand = 1,
+    RightHand = -1
+};
+
+namespace detail {
 
 inline std::string trimAscii(const std::string &s) {
     size_t b = 0;
@@ -79,8 +94,8 @@ inline std::string readVendorStorageString(uint16_t id) {
     return trimAscii(out);
 }
 
-inline std::string readSysConfigValue(const char *targetKey) {
-    std::ifstream ifs(kSysConfigPath);
+inline std::string readSysConfigValueFromFile(const char *cfgPath, const char *targetKey) {
+    std::ifstream ifs(cfgPath);
     if (!ifs) return {};
     std::string ln;
     while (std::getline(ifs, ln)) {
@@ -94,7 +109,124 @@ inline std::string readSysConfigValue(const char *targetKey) {
     return {};
 }
 
+inline std::string readSysConfigValue(const char *targetKey) {
+    std::string v = readSysConfigValueFromFile(kSysConfigPath, targetKey);
+    if (!v.empty()) return v;
+    return readSysConfigValueFromFile(kFallbackSysConfigPath, targetKey);
+}
+
+inline bool writeSysConfigValueToFile(const char *cfgPath, const char *key, const std::string &val) {
+    if (!cfgPath || !key || !key[0] || val.empty()) return false;
+    std::vector<std::pair<std::string, std::string>> entries;
+    {
+        std::ifstream ifs(cfgPath);
+        if (ifs) {
+            std::string ln;
+            while (std::getline(ifs, ln)) {
+                size_t eq = ln.find('=');
+                if (eq == std::string::npos) continue;
+                std::string k = trimAscii(ln.substr(0, eq));
+                std::string v = trimAscii(ln.substr(eq + 1));
+                if (k.empty() || k[0] == '-') continue;
+                bool updated = false;
+                for (auto &kv : entries) {
+                    if (kv.first == k) {
+                        kv.second = v;
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated) entries.emplace_back(k, v);
+            }
+        }
+    }
+    bool found = false;
+    for (auto &kv : entries) {
+        if (kv.first == key) {
+            kv.second = val;
+            found = true;
+            break;
+        }
+    }
+    if (!found) entries.emplace_back(key, val);
+
+    std::string tmpPath = std::string(cfgPath) + ".tmp." + std::to_string(getpid());
+    FILE *fp = fopen(tmpPath.c_str(), "wb");
+    if (!fp) return false;
+    for (const auto &kv : entries) {
+        fprintf(fp, "%s=%s\n", kv.first.c_str(), kv.second.c_str());
+    }
+    fflush(fp);
+    fsync(fileno(fp));
+    fclose(fp);
+    chmod(tmpPath.c_str(), 0644);
+    if (rename(tmpPath.c_str(), cfgPath) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
+    return true;
+}
+
+inline bool writeSysConfigValue(const char *key, const std::string &val) {
+    mkdir("/userdata", 0755);
+    mkdir("/userdata/cfg", 0755);
+    if (writeSysConfigValueToFile(kSysConfigPath, key, val)) {
+        return true;
+    }
+    return writeSysConfigValueToFile(kFallbackSysConfigPath, key, val);
+}
+
 } // namespace detail
+
+inline PenGripHand parseGripHand(const std::string &raw, PenGripHand fallback = PenGripHand::Right) {
+    std::string s = detail::trimAscii(raw);
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (s == "left" || s == "l" || s == "left_hand" || s == "lefthand" || s == "0") {
+        return PenGripHand::Left;
+    }
+    if (s == "right" || s == "r" || s == "right_hand" || s == "righthand" || s == "1") {
+        return PenGripHand::Right;
+    }
+    return fallback;
+}
+
+inline const char *gripHandToString(PenGripHand hand) {
+    return (hand == PenGripHand::Left) ? "left" : "right";
+}
+
+inline int gripHandScreenRotationDeg(PenGripHand hand) {
+    // Native Weston rotate-270 strip output is Left-Hand perspective (0 deg);
+    // Right-Hand grip rotates the viewport and touch input by 180 degrees.
+    return (hand == PenGripHand::Right) ? 180 : 0;
+}
+
+inline OcrStitchDirection gripHandToOcrStitchDirection(PenGripHand hand) {
+    return (hand == PenGripHand::Left) ? OcrStitchDirection::LeftHand : OcrStitchDirection::RightHand;
+}
+
+inline const char *ocrStitchDirectionToString(PenGripHand hand) {
+    return (hand == PenGripHand::Left) ? "left_hand" : "right_hand";
+}
+
+inline bool isOcrSensorRotated180(PenGripHand hand) {
+    return hand == PenGripHand::Right;
+}
+
+inline PenGripHand queryGripHand() {
+    if (const char *envGrip = getenv("OPENFALCON_GRIP_HAND")) {
+        if (envGrip[0]) return parseGripHand(envGrip, PenGripHand::Right);
+    }
+    std::string cfg = detail::readSysConfigValue("grip_hand");
+    if (cfg.empty()) cfg = detail::readSysConfigValue("hand_mode");
+    if (!cfg.empty()) return parseGripHand(cfg, PenGripHand::Right);
+    return PenGripHand::Right;
+}
+
+inline bool saveGripHand(PenGripHand hand) {
+    return detail::writeSysConfigValue("grip_hand", gripHandToString(hand));
+}
 
 inline std::string queryDeviceSerial() {
     std::string vs = detail::readVendorStorageString(detail::kVendorSnId);
@@ -212,6 +344,7 @@ inline void ensureSysConfigFile() {
     upsert("wifi", "1", false);
     upsert("bt", "0", false);
     upsert("ble", "client", false);
+    upsert("grip_hand", "right", false);
 
     if (!dirty) return;
 

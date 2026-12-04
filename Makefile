@@ -54,6 +54,7 @@ RUNTIME_OBJS := \
 	$(BUILD_DIR)/dom_bindings.o \
 	$(BUILD_DIR)/pkg_manager.o \
 	$(BUILD_DIR)/power_manager.o \
+	$(BUILD_DIR)/aid_client.o \
 	$(BUILD_DIR)/system_jsapis.o \
 	$(BUILD_DIR)/main.o
 
@@ -103,6 +104,9 @@ $(BUILD_DIR)/pkg_manager.o: src/ipc/pkg_manager.cpp $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/power_manager.o: src/runtime/power_manager.cpp $(HDR_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/aid_client.o: src/runtime/aid_client.cpp $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/system_jsapis.o: src/jsapi/system_jsapis.cpp $(HDR_DEPS) | $(BUILD_DIR)

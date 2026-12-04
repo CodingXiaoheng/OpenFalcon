@@ -15,4 +15,8 @@ void registerAllSystemJsapis(WlCairoWindow *window,
                              PackageManager *pkgMgr,
                              PowerManager *powerMgr);
 
+// Dispatches an event from openpen-aid (/run/openpen/ai.sock) to active JS listeners
+// on ocr / scan / asr / voice / ai / global modules. Returns total JS listener count invoked.
+int dispatchAidEventToJs(JSContext *ctx, const std::string &eventType, const std::string &rawJson);
+
 } // namespace openfalcon

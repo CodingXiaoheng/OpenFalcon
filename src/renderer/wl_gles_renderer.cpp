@@ -68,6 +68,7 @@ attribute vec4 aBox;
 attribute vec3 aParams;
 
 uniform vec2 uScreenSize;
+uniform float uFlip180;
 
 varying vec4 vScreenUV;
 varying vec4 vColor;
@@ -77,6 +78,9 @@ varying vec3 vParams;
 void main() {
     vec2 ndc = vec2((aPosUV.x / uScreenSize.x) * 2.0 - 1.0,
                     1.0 - (aPosUV.y / uScreenSize.y) * 2.0);
+    if (uFlip180 > 0.5) {
+        ndc = -ndc;
+    }
     gl_Position = vec4(ndc, 0.0, 1.0);
     vScreenUV = aPosUV;
     vColor = aColor;
@@ -308,6 +312,7 @@ bool Gles2Renderer::init(struct wl_display *display, struct wl_surface *surface,
     mAttrParams  = glGetAttribLocation(prog, "aParams");
 
     mUniScreenSize = glGetUniformLocation(prog, "uScreenSize");
+    mUniFlip180    = glGetUniformLocation(prog, "uFlip180");
     mUniTex        = glGetUniformLocation(prog, "uTex");
     mUniClipBox    = glGetUniformLocation(prog, "uClipBox");
     mUniClipRadius = glGetUniformLocation(prog, "uClipRadius");
@@ -787,8 +792,9 @@ void Gles2Renderer::applyClipState(const ClipState &cs) {
     int sy1 = static_cast<int>(std::ceil(cs.y1));
     int sw = std::max(0, sx1 - sx0);
     int sh = std::max(0, sy1 - sy0);
-    int glY = mActiveTargetH - (sy0 + sh);
-    glScissor(sx0, glY, sw, sh);
+    int glX = mActiveFlip180 ? (mActiveTargetW - (sx0 + sw)) : sx0;
+    int glY = mActiveFlip180 ? sy0 : (mActiveTargetH - (sy0 + sh));
+    glScissor(glX, glY, sw, sh);
     glUniform4f(mUniClipBox, cs.rcx, cs.rcy, cs.rhw, cs.rhh);
     glUniform1f(mUniClipRadius, cs.rrad);
 }
@@ -1194,9 +1200,12 @@ void Gles2Renderer::renderTargetPass(int targetW,
                                      const std::string &modalOverlaySignature,
                                      const OverlayPainter &modalPainter,
                                      const std::string &toastText,
-                                     const OverlayPainter &toastPainter) {
+                                     const OverlayPainter &toastPainter,
+                                     bool flip180) {
     ++mFrameSeq;
+    mActiveTargetW = targetW;
     mActiveTargetH = targetH;
+    mActiveFlip180 = flip180;
     mBatch.clear();
     mClipStack.clear();
 
@@ -1209,6 +1218,7 @@ void Gles2Renderer::renderTargetPass(int targetW,
 
     glUseProgram(mProgram);
     glUniform2f(mUniScreenSize, static_cast<float>(targetW), static_cast<float>(targetH));
+    glUniform1f(mUniFlip180, flip180 ? 1.0f : 0.0f);
     glUniform1i(mUniTex, 0);
 
     glActiveTexture(GL_TEXTURE0);
@@ -1284,7 +1294,8 @@ void Gles2Renderer::renderAndPresent(DomNode *root,
                                      const std::string &modalOverlaySignature,
                                      const OverlayPainter &modalPainter,
                                      const std::string &toastText,
-                                     const OverlayPainter &toastPainter) {
+                                     const OverlayPainter &toastPainter,
+                                     bool flip180) {
     if (!mReady) return;
     int64_t t0 = monotonicUs();
 
@@ -1297,7 +1308,7 @@ void Gles2Renderer::renderAndPresent(DomNode *root,
     renderTargetPass(mBufW, mBufH, stripMode ? offsetY : 0, root,
                      logicalW, logicalH, measureCr, imgResolver,
                      hasModalOverlay, modalOverlaySignature, modalPainter,
-                     toastText, toastPainter);
+                     toastText, toastPainter, flip180);
 
     eglSwapBuffers(edpy, esurf);
     mLastFrameUs = monotonicUs() - t0;
@@ -1343,7 +1354,7 @@ bool Gles2Renderer::captureViewportPng(const std::string &outPath,
     renderTargetPass(logicalW, logicalH, 0, root,
                      logicalW, logicalH, measureCr, imgResolver,
                      hasModalOverlay, modalOverlaySignature, modalPainter,
-                     toastText, toastPainter);
+                     toastText, toastPainter, false);
 
     std::vector<uint8_t> rgba(static_cast<size_t>(logicalW) * static_cast<size_t>(logicalH) * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);

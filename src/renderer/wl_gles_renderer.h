@@ -48,7 +48,8 @@ public:
                           const std::string &modalOverlaySignature,
                           const OverlayPainter &modalPainter,
                           const std::string &toastText,
-                          const OverlayPainter &toastPainter);
+                          const OverlayPainter &toastPainter,
+                          bool flip180 = false);
 
     bool captureViewportPng(const std::string &outPath,
                             DomNode *root,
@@ -108,7 +109,8 @@ private:
                           const std::string &modalOverlaySignature,
                           const OverlayPainter &modalPainter,
                           const std::string &toastText,
-                          const OverlayPainter &toastPainter);
+                          const OverlayPainter &toastPainter,
+                          bool flip180);
 
     void paintNodeGl(DomNode *node,
                      float baseX,
@@ -150,7 +152,9 @@ private:
     bool mReady = false;
     int mBufW = 0;
     int mBufH = 0;
+    int mActiveTargetW = 0;
     int mActiveTargetH = 0;
+    bool mActiveFlip180 = false;
 
     uint32_t mProgram = 0;
     uint32_t mVbo = 0;
@@ -162,6 +166,7 @@ private:
     int mAttrParams = -1;
 
     int mUniScreenSize = -1;
+    int mUniFlip180 = -1;
     int mUniTex = -1;
     int mUniClipBox = -1;
     int mUniClipRadius = -1;

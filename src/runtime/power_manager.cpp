@@ -21,7 +21,8 @@ const char *kBacklightPath = "/sys/class/backlight/backlight/brightness";
 const int64_t kDimTimeoutMs = 20000;       // 20s idle -> dim to 12/255
 const int64_t kScreenOffTimeoutMs = 45000; // 45s idle -> 0/255 + 0fps freeze
 const int64_t kPowerHoldMs = 750;
-const int64_t kBackHoldMs = 650;
+const int64_t kFuncHoldVoiceMs = 520;      // Long-press side func key -> toggle Voice Input (ASR)
+const int64_t kFuncDoubleClickMs = 270;    // Double-click side func key -> Go Home
 
 int64_t nowMonotonicMs() {
     struct timespec ts{};
@@ -165,6 +166,18 @@ void PowerManager::executePowerAction(PowerAction action) {
     }
 }
 
+void PowerManager::performSingleBackClick() {
+    if (mWindow && mWindow->isPowerMenuActive()) {
+        mWindow->closePowerMenu();
+    } else if (mWindow && mWindow->isImeActive()) {
+        mWindow->closeIme("", true);
+    } else {
+        if (!mDomBridge || !mDomBridge->dispatchNavigateBack()) {
+            if (mGoHomeCb) mGoHomeCb();
+        }
+    }
+}
+
 void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
     int64_t now = nowMonotonicMs();
     for (size_t i = 0; i < mEvdevFds.size() && (startIdx + i) < pfds.size(); ++i) {
@@ -176,6 +189,22 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
 
             int code = ev.code;
             bool down = (ev.value == 1);
+
+            // Pen-tip micro-switch (KEY_F13 / KEY_F14): handled by openpen-aid for scan stitching;
+            // here we wake/keep screen awake and forward optional raw hardware key event without
+            // interfering with Power / Side-Function-Key hold state!
+            if (code == KEY_F13 || code == KEY_F14) {
+                if (down) {
+                    if (mScreenOff) setScreenOff(false);
+                    notifyUserActivity();
+                } else {
+                    notifyUserActivity();
+                }
+                if (mDomBridge) {
+                    mDomBridge->dispatchHardwareKey(code == KEY_F13 ? "PEN_TIP" : "PEN_BTN", down ? 1 : 0);
+                }
+                continue;
+            }
 
             if (down) {
                 mHeldKeyCode = code;
@@ -209,22 +238,33 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                 notifyUserActivity();
 
                 if (code == KEY_VOLUMEUP || code == KEY_ESC || code == KEY_BACK) {
-                    if (mWindow && mWindow->isPowerMenuActive()) {
-                        mWindow->closePowerMenu();
-                    } else if (mWindow && mWindow->isImeActive()) {
-                        mWindow->closeIme("", true);
-                    } else if (heldMs >= kBackHoldMs) {
+                    // Long press (if released right around threshold before timer tick) -> Voice toggle
+                    if (heldMs >= kFuncHoldVoiceMs) {
+                        mPendingFuncClicks = 0;
+                        if (mVoiceToggleCb) mVoiceToggleCb("func_key");
+                        continue;
+                    }
+
+                    // If voice recording is currently active, a single short press stops & transcribes immediately!
+                    if (mVoiceActiveCb && mVoiceActiveCb()) {
+                        mPendingFuncClicks = 0;
+                        if (mVoiceToggleCb) mVoiceToggleCb("func_key");
+                        continue;
+                    }
+
+                    // Double-click detection: 2 short clicks within kFuncDoubleClickMs -> Go Home!
+                    if (mPendingFuncClicks == 1 && (now - mFirstFuncClickUpMs) <= kFuncDoubleClickMs) {
+                        mPendingFuncClicks = 0;
+                        if (mWindow && mWindow->isPowerMenuActive()) mWindow->closePowerMenu();
+                        if (mWindow && mWindow->isImeActive()) mWindow->closeIme("", true);
                         if (mGoHomeCb) mGoHomeCb();
                     } else {
-                        if (!mDomBridge || !mDomBridge->dispatchNavigateBack()) {
-                            if (mGoHomeCb) mGoHomeCb();
-                        }
+                        mPendingFuncClicks = 1;
+                        mFirstFuncClickUpMs = now;
                     }
                 } else {
                     std::string kname = "KEY_" + std::to_string(code);
                     if (code == KEY_VOLUMEDOWN) kname = "VOLUMEDOWN";
-                    else if (code == KEY_F13) kname = "PEN_TIP";
-                    else if (code == KEY_F14) kname = "PEN_BTN";
                     if (mDomBridge) mDomBridge->dispatchHardwareKey(kname, 0);
                 }
             }
@@ -235,25 +275,39 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
 int64_t PowerManager::checkIdleAndHoldTimers(int64_t nowMs) {
     int64_t nextWake = -1;
 
+    // Pending single-click vs double-click disambiguation timer on side function key
+    if (mPendingFuncClicks == 1 && mHeldKeyCode == 0) {
+        int64_t sinceClick = nowMs - mFirstFuncClickUpMs;
+        if (sinceClick >= kFuncDoubleClickMs) {
+            mPendingFuncClicks = 0;
+            performSingleBackClick();
+        } else {
+            nextWake = kFuncDoubleClickMs - sinceClick;
+        }
+    }
+
     // Long-press detection while button is still held down
     if (mHeldKeyCode != 0 && !mKeyHoldTriggered) {
-        int64_t threshold = (mHeldKeyCode == KEY_POWER) ? kPowerHoldMs : kBackHoldMs;
+        int64_t threshold = (mHeldKeyCode == KEY_POWER) ? kPowerHoldMs : kFuncHoldVoiceMs;
         int64_t elapsed = nowMs - mKeyDownMs;
         if (elapsed >= threshold) {
             mKeyHoldTriggered = true;
+            mPendingFuncClicks = 0;
             if (mHeldKeyCode == KEY_POWER) {
                 if (mScreenOff) setScreenOff(false);
                 if (mWindow) {
                     mWindow->openPowerMenu([this](PowerAction act) { executePowerAction(act); });
                 }
             } else if (mHeldKeyCode == KEY_VOLUMEUP || mHeldKeyCode == KEY_ESC || mHeldKeyCode == KEY_BACK) {
-                if (!mScreenOff && mGoHomeCb) {
-                    notifyUserActivity();
-                    mGoHomeCb();
+                if (mScreenOff) setScreenOff(false);
+                notifyUserActivity();
+                if (mVoiceToggleCb) {
+                    mVoiceToggleCb("func_key");
                 }
             }
         } else {
-            nextWake = threshold - elapsed;
+            int64_t rem = threshold - elapsed;
+            nextWake = (nextWake < 0) ? rem : std::min(nextWake, rem);
         }
     }
 

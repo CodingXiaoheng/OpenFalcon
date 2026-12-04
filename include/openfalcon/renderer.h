@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "openfalcon/device_identity.h"
 #include "openfalcon/dom_node.h"
 
 #include <atomic>
@@ -68,6 +69,7 @@ public:
 
     using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly)>;
     using ImeFinishCallback = std::function<void(const std::string &uuid, const std::string &text, bool confirmed)>;
+    using ImeVoiceCallback = std::function<void(bool cancelOnly)>;
     using PowerActionCallback = std::function<void(PowerAction action)>;
     using AsyncWakeCallback = std::function<void()>;
 
@@ -96,10 +98,16 @@ public:
     int64_t checkTimers(int64_t nowMs);
 
     // Pure-black On-Screen Keyboard (IME) for global.startTextEdit & <textarea>/<input>
+    // Supports direct pen-tip scan-to-input (no scan button needed) and tap-start/tap-stop voice input
     void openIme(const std::string &uuid, const std::string &initialText,
                  const std::string &placeholder, int maxLen, ImeFinishCallback cb);
     void closeIme(const std::string &uuid, bool invokeCancel = false);
     bool isImeActive() const { return mIme.active; }
+    void setImeVoiceCallback(ImeVoiceCallback cb) { mImeVoiceCb = std::move(cb); }
+    void setImeScanState(bool scanning);
+    void setImeVoiceState(bool recording, bool transcribing);
+    void appendImeText(const std::string &str);
+    bool isImeVoiceRecording() const { return mIme.voiceRecording; }
 
     // Pure-black Hardware Power Menu
     void openPowerMenu(PowerActionCallback cb);
@@ -123,10 +131,18 @@ public:
     size_t glTextureCacheCount() const;
     int64_t lastFrameUs() const;
 
+    // Pen grip hand (Left = 0 deg, Right = 180 deg screen/touch rotation + reversed OCR stitch axis)
+    PenGripHand gripHand() const { return mGripHand; }
+    bool isRotated180() const { return mRotate180; }
+    int screenRotationDeg() const { return mRotate180 ? 180 : 0; }
+    OcrStitchDirection ocrStitchDirection() const { return gripHandToOcrStitchDirection(mGripHand); }
+    void setGripHand(PenGripHand hand);
+
     // Public Wayland listener hooks
     void onGlobal(uint32_t name, const char *interface, uint32_t version);
     void onSeatCapabilities(uint32_t caps);
     void onSurfaceInput(TouchPhase phase, double sx, double sy);
+    void injectLogicalTouch(TouchPhase phase, float lx, float ly);
 
     struct xdg_wm_base *wmBase() const { return mWmBase; }
     bool configured() const { return mConfigured; }
@@ -135,7 +151,7 @@ public:
 private:
     bool createShmBuffer(ShmBuffer &buf, int w, int h);
     void destroyShmBuffer(ShmBuffer &buf);
-    void paintScene(cairo_t *cr, DomNode *root);
+    void paintScene(cairo_t *cr, DomNode *root, bool flip180 = false);
     void paintNode(cairo_t *cr, DomNode *node);
     void paintImeOverlay(cairo_t *cr);
     void paintPowerMenuOverlay(cairo_t *cr);
@@ -180,6 +196,8 @@ private:
     int mLogicalW = 800;
     int mLogicalH = 254;
     int mOffsetY = 113;
+    PenGripHand mGripHand = PenGripHand::Right;
+    bool mRotate180 = true;
 
     bool mConfigured = false;
     bool mDirty = true;
@@ -207,6 +225,7 @@ private:
     std::vector<PendingImageEvent> mPendingImageEvents;
 
     TouchCallback mTouchCb;
+    ImeVoiceCallback mImeVoiceCb;
     AsyncWakeCallback mAsyncWakeCb;
 
     struct ToastState {
@@ -222,6 +241,9 @@ private:
 
     struct ImeState {
         bool active = false;
+        bool scanning = false;
+        bool voiceRecording = false;
+        bool voiceTranscribing = false;
         std::string uuid;
         std::string initialText;
         std::string text;

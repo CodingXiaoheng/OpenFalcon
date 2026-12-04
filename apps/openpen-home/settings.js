@@ -3,6 +3,7 @@ import * as wifi from "wifi";
 import * as volume from "volume";
 import * as systemInfo from "systemInfo";
 import * as globalMod from "global";
+import * as aiMod from "ai";
 
 export default {
   name: "OpenPenSettings",
@@ -10,6 +11,12 @@ export default {
     return {
       brightness: 65,
       vol: 60,
+      gripHand: "right",
+      ocrModel: "ppocrv5-mobile",
+      asrModel: "sense-voice-zh-en-ja-ko-yue",
+      ocrModels: [],
+      asrModels: [],
+      inputPreview: "",
       wifiConnected: false,
       connectedSsid: "",
       wifiState: "未连接",
@@ -35,6 +42,10 @@ export default {
   methods: {
     reload() {
       try { this.brightness = globalMod.getBrightness(); } catch (_) {}
+      try {
+        const gh = globalMod.getGripHand();
+        if (gh === "left" || gh === "right") this.gripHand = gh;
+      } catch (_) {}
       try {
         const v = volume.getVolume();
         if (v && typeof v.volume === "number") this.vol = v.volume;
@@ -62,6 +73,65 @@ export default {
           this.renderer = s.renderer || "Cairo-SHM";
         }
       } catch (_) {}
+      try {
+        aiMod.getModels({
+          success: (res) => {
+            if (!res || !res.ok) return;
+            if (res.active_ocr) this.ocrModel = res.active_ocr;
+            if (res.active_asr) this.asrModel = res.active_asr;
+            const list = Array.isArray(res.models) ? res.models : [];
+            this.ocrModels = list.filter((m) => m.task === "ocr");
+            this.asrModels = list.filter((m) => m.task === "asr");
+          }
+        });
+      } catch (_) {}
+    },
+    cycleModel(task) {
+      const list = task === "ocr" ? this.ocrModels : this.asrModels;
+      if (!list.length) {
+        $falcon.toast("未检测到可用 " + task.toUpperCase() + " 模型");
+        return;
+      }
+      const cur = task === "ocr" ? this.ocrModel : this.asrModel;
+      let idx = list.findIndex((m) => m.id === cur);
+      const next = list[(idx + 1) % list.length];
+      if (!next || next.id === cur) {
+        $falcon.toast("当前仅安装 1 个 " + task.toUpperCase() + " 模型 (" + cur + ")，可将新模型放入 /userdata/models/" + task);
+        return;
+      }
+      $falcon.toast("正在切换 " + task.toUpperCase() + " 模型: " + next.id + " ...");
+      aiMod.selectModel({
+        task: task,
+        id: next.id,
+        success: () => {
+          if (task === "ocr") this.ocrModel = next.id;
+          else this.asrModel = next.id;
+          $falcon.toast("已切换模型: " + next.id);
+        },
+        fail: (e) => {
+          $falcon.toast("切换失败: " + ((e && e.error) || "未知错误"));
+        }
+      });
+    },
+    openInputSandbox() {
+      const onDone = (uuid, jsonStr) => {
+        if (uuid !== this.imeUuid) return;
+        globalMod.off("textEditFinished", onDone);
+        try {
+          const res = JSON.parse(jsonStr || "{}");
+          if (res.editConfirmed) {
+            this.inputPreview = res.text || "";
+            if (this.inputPreview) {
+              $falcon.toast("输入内容: " + this.inputPreview);
+            }
+          }
+        } catch (_) {}
+      };
+      globalMod.on("textEditFinished", onDone);
+      this.imeUuid = globalMod.startTextEdit({
+        text: this.inputPreview,
+        placeholder: "直接提笔扫描文字，或点「语音」短按开始/再按结束..."
+      });
     },
     goBack() {
       if ($falcon.getCurrentPages().length > 1) {
@@ -77,6 +147,14 @@ export default {
     setVol(v) {
       volume.setVolume(v);
       this.vol = v;
+    },
+    setGrip(hand) {
+      if (hand !== "left" && hand !== "right") return;
+      try { globalMod.setGripHand(hand); } catch (_) {}
+      this.gripHand = hand;
+      $falcon.toast(hand === "right"
+        ? "已切换为右手握笔（屏幕旋转 180° · 右手拼图方向）"
+        : "已切换为左手握笔（默认方向 · 左手拼图方向）");
     },
     scanWifi(silent) {
       if (this.scanning) return;
@@ -266,6 +344,29 @@ export default {
       marginBottom: "10px",
       flexDirection: "column"
     },
+    gripSection: {
+      width: "764px",
+      backgroundColor: "#0b0b0e",
+      borderWidth: "1px",
+      borderColor: "#222227",
+      borderRadius: "12px",
+      paddingTop: "9px",
+      paddingBottom: "9px",
+      paddingLeft: "12px",
+      paddingRight: "12px",
+      marginBottom: "8px",
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between"
+    },
+    gripInfoCol: {
+      width: "510px",
+      flexDirection: "column"
+    },
+    aiInfoCol: {
+      width: "430px",
+      flexDirection: "column"
+    },
     rowBetween: {
       flexDirection: "row",
       alignItems: "center",
@@ -406,6 +507,50 @@ export default {
             ))
           ])
         ]),
+        h("div", { staticClass: ["gripSection"] }, [
+          h("div", { staticClass: ["gripInfoCol"] }, [
+            h("text", { staticClass: ["label"] }, ["握笔方式"]),
+            h("text", { staticClass: ["hintTxt"] }, [
+              this.gripHand === "right"
+                ? "当前：右手握笔 · 屏幕旋转 180° · 右手 OCR 拼图方向"
+                : "当前：左手握笔 · 屏幕默认方向 · 左手 OCR 拼图方向"
+            ])
+          ]),
+          h("div", { staticClass: ["btnGroup"] }, [
+            h("div", {
+              staticClass: [this.gripHand === "right" ? "chipActive" : "chip"],
+              on: { click: () => this.setGrip("right") }
+            }, [h("text", { staticClass: ["chipTxt"] }, ["右手握笔"])]),
+            h("div", {
+              staticClass: [this.gripHand === "left" ? "chipActive" : "chip"],
+              on: { click: () => this.setGrip("left") }
+            }, [h("text", { staticClass: ["chipTxt"] }, ["左手握笔"])])
+          ])
+        ]),
+        h("div", { staticClass: ["gripSection"] }, [
+          h("div", { staticClass: ["aiInfoCol"] }, [
+            h("text", { staticClass: ["label"] }, ["OCR 与语音模型 (openpen-aid)"]),
+            h("text", { staticClass: ["hintTxt"] }, [
+              this.inputPreview
+                ? ("最近输入: " + this.inputPreview)
+                : ("OCR: " + this.ocrModel + " · 语音: " + this.asrModel + " · 双击回桌面/长按语音")
+            ])
+          ]),
+          h("div", { staticClass: ["btnGroup"] }, [
+            h("div", {
+              staticClass: ["chip"],
+              on: { click: () => this.cycleModel("ocr") }
+            }, [h("text", { staticClass: ["chipTxt"] }, ["换OCR"])]),
+            h("div", {
+              staticClass: ["chip"],
+              on: { click: () => this.cycleModel("asr") }
+            }, [h("text", { staticClass: ["chipTxt"] }, ["换语音"])]),
+            h("div", {
+              staticClass: ["chipActive"],
+              on: { click: () => this.openInputSandbox() }
+            }, [h("text", { staticClass: ["chipTxt"] }, ["测试输入"])])
+          ])
+        ]),
         h("div", { staticClass: ["section"] }, [
           h("div", { staticClass: ["rowBetween"] }, [
             h("text", { staticClass: ["label"] }, [
@@ -442,7 +587,9 @@ export default {
         h("div", { staticClass: ["section"] }, [
           h("text", { staticClass: ["label"] }, ["设备信息"]),
           h("text", { staticClass: ["sub"] }, [
-            "SN: " + this.sn + "   MAC: " + this.mac + "   图形渲染: " + this.renderer
+            "SN: " + this.sn + "   MAC: " + this.mac +
+            "   握笔: " + (this.gripHand === "right" ? "右手(180°)" : "左手(0°)") +
+            "   图形渲染: " + this.renderer
           ])
         ])
       ])

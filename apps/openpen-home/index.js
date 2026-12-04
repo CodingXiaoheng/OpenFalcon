@@ -229,7 +229,7 @@ export default {
           h("text", { staticClass: ["iconGlyph"] }, ["≡"])
         ]),
         h("text", { staticClass: ["appTitle"] }, ["系统设置"]),
-        h("text", { staticClass: ["appSub"] }, ["网络 · 亮度 · 设备"])
+        h("text", { staticClass: ["appSub"] }, ["握笔 · 网络 · 亮度"])
       ])
     );
 

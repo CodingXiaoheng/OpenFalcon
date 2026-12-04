@@ -15,6 +15,8 @@ namespace openfalcon {
 class PowerManager {
 public:
     using GoHomeCallback = std::function<void()>;
+    using VoiceToggleCallback = std::function<void(const std::string &source)>;
+    using VoiceActiveQueryCallback = std::function<bool()>;
 
     PowerManager(WlCairoWindow *window, DomBridge *domBridge);
     ~PowerManager();
@@ -34,15 +36,22 @@ public:
     void setBrightness(int level);
 
     void setGoHomeCallback(GoHomeCallback cb) { mGoHomeCb = std::move(cb); }
+    void setVoiceCallbacks(VoiceToggleCallback toggleCb, VoiceActiveQueryCallback activeCb) {
+        mVoiceToggleCb = std::move(toggleCb);
+        mVoiceActiveCb = std::move(activeCb);
+    }
     void executePowerAction(PowerAction action);
 
 private:
     void writeBacklight(int val);
     int readBacklight() const;
+    void performSingleBackClick();
 
     WlCairoWindow *mWindow = nullptr;
     DomBridge *mDomBridge = nullptr;
     GoHomeCallback mGoHomeCb;
+    VoiceToggleCallback mVoiceToggleCb;
+    VoiceActiveQueryCallback mVoiceActiveCb;
 
     std::vector<int> mEvdevFds;
     int mActiveBrightness = 65;
@@ -53,6 +62,9 @@ private:
     int mHeldKeyCode = 0;
     int64_t mKeyDownMs = 0;
     bool mKeyHoldTriggered = false;
+
+    int mPendingFuncClicks = 0;
+    int64_t mFirstFuncClickUpMs = 0;
 };
 
 } // namespace openfalcon
