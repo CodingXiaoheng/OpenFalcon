@@ -3,8 +3,11 @@
 
 #include "jquick/jquick_abi.h"
 
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace openfalcon {
@@ -36,6 +39,7 @@ public:
 
 private:
     bool readManifestFile(JSContext *ctx, const std::string &pkgDir, MiniAppInfo &outInfo);
+    mutable std::recursive_mutex mMutex;
 };
 
 class ControlSocketServer {
@@ -47,13 +51,18 @@ public:
     ControlSocketServer();
     ~ControlSocketServer();
 
-    bool start(const std::string &socketPath = "/var/run/miniapp-dbg.socket");
+    bool start(const std::string &socketPath = "/var/run/miniapp-dbg.socket",
+               CommandHandler asyncHandler = nullptr);
     void stop();
     int fd() const { return mListenFd; }
     void acceptAndHandle(const CommandHandler &handler);
 
 private:
     int mListenFd = -1;
+    int mWakePipe[2] = {-1, -1};
+    std::atomic<bool> mRunning{false};
+    std::thread mWorkerThread;
+    CommandHandler mHandler;
     std::string mSocketPath;
 };
 

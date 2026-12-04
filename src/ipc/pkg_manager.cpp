@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <map>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -322,6 +323,7 @@ bool PackageManager::readManifestFile(JSContext *ctx, const std::string &pkgDir,
 }
 
 void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
     mkdirp(kUserPkgRoot);
     mkdirp(kUserDataRoot);
     mkdirp("/userdisk/pstore");
@@ -429,6 +431,7 @@ void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
 }
 
 std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, bool includeHidden) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
     ensureDirectoriesAndRegistry(parseCtx);
     std::vector<MiniAppInfo> result;
     if (!parseCtx) return result;
@@ -504,6 +507,7 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
 }
 
 bool PackageManager::findApp(JSContext *parseCtx, const std::string &appId, MiniAppInfo &outInfo) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
     auto all = listInstalledApps(parseCtx, true);
     for (const auto &a : all) {
         if (a.appid == appId) {
@@ -521,11 +525,14 @@ bool PackageManager::findApp(JSContext *parseCtx, const std::string &appId, Mini
 
 bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
                                 std::string &outAppId, std::string &outErr) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
     if (!parseCtx) {
         outErr = "No JS parser context";
         return false;
     }
-    std::string stageDir = std::string(kUserPkgRoot) + "/.installing_" + std::to_string(getpid());
+    static uint32_t sInstallSeq = 1;
+    std::string stageDir = std::string(kUserPkgRoot) + "/.installing_" +
+                           std::to_string(getpid()) + "_" + std::to_string(sInstallSeq++);
     rmrf(stageDir);
     if (!extractZipArchive(amrPath, stageDir, outErr)) {
         rmrf(stageDir);
@@ -623,6 +630,7 @@ bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
 }
 
 bool PackageManager::uninstallApp(JSContext *parseCtx, const std::string &appId, std::string &outErr) {
+    std::lock_guard<std::recursive_mutex> lk(mMutex);
     if (appId.empty() || appId.find('/') != std::string::npos || appId.find("..") != std::string::npos) {
         outErr = "Invalid appID";
         return false;
@@ -674,7 +682,7 @@ ControlSocketServer::~ControlSocketServer() {
     stop();
 }
 
-bool ControlSocketServer::start(const std::string &socketPath) {
+bool ControlSocketServer::start(const std::string &socketPath, CommandHandler asyncHandler) {
     stop();
     mSocketPath = socketPath;
     size_t slash = socketPath.rfind('/');
@@ -694,15 +702,62 @@ bool ControlSocketServer::start(const std::string &socketPath) {
         return false;
     }
     chmod(socketPath.c_str(), 0666);
-    if (listen(mListenFd, 8) != 0) {
+    if (listen(mListenFd, 16) != 0) {
         close(mListenFd);
         mListenFd = -1;
         return false;
+    }
+
+    if (asyncHandler) {
+        if (pipe2(mWakePipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+            mWakePipe[0] = mWakePipe[1] = -1;
+        }
+        mHandler = std::move(asyncHandler);
+        mRunning.store(true);
+        mWorkerThread = std::thread([this]() {
+            while (mRunning.load()) {
+                struct pollfd pfds[2]{};
+                nfds_t nfds = 0;
+                if (mListenFd >= 0) {
+                    pfds[nfds++] = pollfd{mListenFd, POLLIN, 0};
+                }
+                if (mWakePipe[0] >= 0) {
+                    pfds[nfds++] = pollfd{mWakePipe[0], POLLIN, 0};
+                }
+                if (nfds == 0) break;
+                int prc = poll(pfds, nfds, -1);
+                if (prc <= 0) continue;
+                if (!mRunning.load()) break;
+                if (pfds[0].revents & POLLIN) {
+                    acceptAndHandle(mHandler);
+                }
+                if (nfds > 1 && (pfds[1].revents & POLLIN)) {
+                    char drain[32];
+                    while (read(mWakePipe[0], drain, sizeof(drain)) > 0) {}
+                }
+            }
+        });
     }
     return true;
 }
 
 void ControlSocketServer::stop() {
+    mRunning.store(false);
+    if (mWakePipe[1] >= 0) {
+        char wake = 1;
+        (void)write(mWakePipe[1], &wake, 1);
+    }
+    if (mWorkerThread.joinable()) {
+        if (std::this_thread::get_id() == mWorkerThread.get_id()) {
+            mWorkerThread.detach();
+        } else {
+            mWorkerThread.join();
+        }
+    }
+    if (mWakePipe[0] >= 0) { close(mWakePipe[0]); mWakePipe[0] = -1; }
+    if (mWakePipe[1] >= 0) { close(mWakePipe[1]); mWakePipe[1] = -1; }
+    mHandler = nullptr;
+
     if (mListenFd >= 0) {
         close(mListenFd);
         mListenFd = -1;

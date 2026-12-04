@@ -26,7 +26,7 @@ int sendHttpUnix(const std::string &sockPath, const std::string &method,
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
 
-    struct timeval tv{15, 0};
+    struct timeval tv{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -75,6 +75,8 @@ void printUsage() {
         "  stop                      Close active MiniApp and return to launcher\n"
         "  list                      List installed MiniApps\n"
         "  capture [out.png]         Capture 800x254 viewport screenshot\n"
+        "  tap <x> <y>               Inject logical viewport tap\n"
+        "  swipe <x1> <y1> <x2> <y2> Inject logical viewport swipe\n"
         "  memoryUsage               Query QuickJS and process memory statistics\n"
         "  trimImageCache            Trim decoded image cache and run GC\n");
 }
@@ -141,6 +143,13 @@ int main(int argc, char **argv) {
         std::string out = pickArg(2);
         if (out.empty()) out = "/tmp/miniapp_capture.png";
         body = "{\"path\":\"" + jsonEsc(out) + "\"}";
+    } else if (cmd == "tap" && argc >= 4) {
+        uri = "/touch";
+        body = std::string("{\"action\":\"tap\",\"x\":") + argv[2] + ",\"y\":" + argv[3] + "}";
+    } else if (cmd == "swipe" && argc >= 6) {
+        uri = "/touch";
+        body = std::string("{\"action\":\"swipe\",\"x1\":") + argv[2] + ",\"y1\":" + argv[3] +
+               ",\"x2\":" + argv[4] + ",\"y2\":" + argv[5] + "}";
     } else if (cmd == "memoryUsage") {
         method = "GET";
         uri = "/memoryUsage";
