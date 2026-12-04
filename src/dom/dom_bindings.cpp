@@ -1,0 +1,988 @@
+// SPDX-License-Identifier: MIT
+#include "openfalcon/dom_bridge.h"
+#include "jsfm_bootstrap.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sys/stat.h>
+
+namespace openfalcon {
+
+namespace {
+
+static DomBridge *g_activeBridge = nullptr;
+static std::string g_storageFilePath;
+static std::map<std::string, std::string> g_kvStore;
+static std::set<int> g_cancelledTimers;
+
+void drainPendingMicrotasks(JSContext *ctx) {
+    if (!ctx) return;
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    JSContext *ctx1 = nullptr;
+    while (JS_ExecutePendingJob(rt, &ctx1) > 0) {}
+}
+
+std::string jsonEscape(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+void saveKvStore() {
+    if (g_storageFilePath.empty()) return;
+    std::string tmp = g_storageFilePath + ".tmp";
+    FILE *fp = fopen(tmp.c_str(), "wb");
+    if (!fp) return;
+    fputs("{\n", fp);
+    size_t idx = 0;
+    for (const auto &kv : g_kvStore) {
+        fprintf(fp, "  \"%s\": \"%s\"%s\n",
+                jsonEscape(kv.first).c_str(),
+                jsonEscape(kv.second).c_str(),
+                (++idx < g_kvStore.size()) ? "," : "");
+    }
+    fputs("}\n", fp);
+    fclose(fp);
+    rename(tmp.c_str(), g_storageFilePath.c_str());
+}
+
+void loadKvStore(JSContext *ctx, const std::string &path) {
+    g_kvStore.clear();
+    g_storageFilePath = path;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return;
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (content.empty() || !ctx) return;
+    JSValue parsed = JS_ParseJSON(ctx, content.c_str(), content.size(), "<kv>");
+    if (JS_IsObject(parsed)) {
+        JSPropertyEnum *tab = nullptr;
+        uint32_t len = 0;
+        if (JS_GetOwnPropertyNames(ctx, &tab, &len, parsed, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+            for (uint32_t i = 0; i < len; ++i) {
+                const char *k = JS_AtomToCString(ctx, tab[i].atom);
+                JSValue v = JS_GetProperty(ctx, parsed, tab[i].atom);
+                const char *vs = JS_ToCString(ctx, v);
+                if (k && vs) g_kvStore[k] = vs;
+                if (vs) JS_FreeCString(ctx, vs);
+                if (k) JS_FreeCString(ctx, k);
+                JS_FreeValue(ctx, v);
+                JS_FreeAtom(ctx, tab[i].atom);
+            }
+            js_free(ctx, tab);
+        }
+    }
+    JS_FreeValue(ctx, parsed);
+}
+
+void mkdirsRecursive(const std::string &dir) {
+    std::string cur;
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if (dir[i] == '/' && cur.size() > 1) {
+            mkdir(cur.c_str(), 0755);
+        }
+    }
+    if (!cur.empty()) mkdir(cur.c_str(), 0755);
+}
+
+class JsTimerTask : public JQuick::Task {
+public:
+    JSContext *mCtx;
+    int mTimerId;
+    int64_t mIntervalMs;
+    bool mRepeat;
+
+    JsTimerTask(JSContext *ctx, int id, int64_t ms, bool repeat)
+        : mCtx(ctx), mTimerId(id), mIntervalMs(ms), mRepeat(repeat) {}
+
+    void run() override {
+        if (!g_activeBridge || g_activeBridge->context() != mCtx) return;
+        if (g_cancelledTimers.count(mTimerId)) {
+            g_cancelledTimers.erase(mTimerId);
+            return;
+        }
+        JSValue global = JS_GetGlobalObject(mCtx);
+        JSValue fn = JS_GetPropertyStr(mCtx, global, "__of_fire_timer");
+        if (JS_IsFunction(mCtx, fn)) {
+            JSValue arg = JS_NewInt32(mCtx, mTimerId);
+            JSValue ret = JS_Call(mCtx, fn, global, 1, &arg);
+            JS_FreeValue(mCtx, ret);
+            JS_FreeValue(mCtx, arg);
+            drainPendingMicrotasks(mCtx);
+        }
+        JS_FreeValue(mCtx, fn);
+        JS_FreeValue(mCtx, global);
+
+        if (mRepeat && !g_cancelledTimers.count(mTimerId)) {
+            auto looper = JQuick::getJSLooper(JS_GetRuntime(mCtx));
+            if (looper.get()) {
+                looper->enqueueAt(new JsTimerTask(mCtx, mTimerId, mIntervalMs, true),
+                                  jquick_get_current_time() + mIntervalMs, mTimerId);
+            }
+        } else {
+            g_cancelledTimers.erase(mTimerId);
+        }
+    }
+};
+
+// QuickJS C bindings
+JSValue js_of_log(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const char *lvl = argc > 0 ? JS_ToCString(ctx, argv[0]) : nullptr;
+    const char *msg = argc > 1 ? JS_ToCString(ctx, argv[1]) : nullptr;
+    fprintf(stderr, "[JS/%s] %s\n", lvl ? lvl : "I", msg ? msg : "");
+    if (lvl) JS_FreeCString(ctx, lvl);
+    if (msg) JS_FreeCString(ctx, msg);
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_schedule_timer(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    int32_t id = 0, ms = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    JS_ToInt32(ctx, &ms, argv[1]);
+    bool repeat = argc > 2 && JS_ToBool(ctx, argv[2]);
+    g_cancelledTimers.erase(id);
+    auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+    if (looper.get()) {
+        looper->enqueueAt(new JsTimerTask(ctx, id, std::max(0, ms), repeat),
+                          jquick_get_current_time() + std::max(0, ms), id);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_cancel_timer(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    if (id > 0) g_cancelledTimers.insert(id);
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_create_node(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_NewInt32(ctx, 0);
+    const char *tag = JS_ToCString(ctx, argv[0]);
+    int id = g_activeBridge->createNode(tag ? tag : "div");
+    if (tag) JS_FreeCString(ctx, tag);
+    return JS_NewInt32(ctx, id);
+}
+
+JSValue js_of_create_text(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_NewInt32(ctx, 0);
+    const char *txt = JS_ToCString(ctx, argv[0]);
+    int id = g_activeBridge->createNode("#text");
+    if (DomNode *n = g_activeBridge->getNode(id)) {
+        n->text = txt ? txt : "";
+    }
+    if (txt) JS_FreeCString(ctx, txt);
+    return JS_NewInt32(ctx, id);
+}
+
+JSValue js_of_create_comment(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_NewInt32(ctx, 0);
+    int id = g_activeBridge->createNode("#comment");
+    const char *txt = JS_ToCString(ctx, argv[0]);
+    if (DomNode *n = g_activeBridge->getNode(id)) {
+        n->text = txt ? txt : "";
+    }
+    if (txt) JS_FreeCString(ctx, txt);
+    return JS_NewInt32(ctx, id);
+}
+
+JSValue js_of_insert_before(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_UNDEFINED;
+    int32_t pid = 0, cid = 0, rid = 0;
+    JS_ToInt32(ctx, &pid, argv[0]);
+    JS_ToInt32(ctx, &cid, argv[1]);
+    JS_ToInt32(ctx, &rid, argv[2]);
+    DomNode *p = g_activeBridge->getNode(pid);
+    DomNode *c = g_activeBridge->getNode(cid);
+    DomNode *r = rid > 0 ? g_activeBridge->getNode(rid) : nullptr;
+    if (!p || !c) return JS_UNDEFINED;
+
+    if (c->parent) {
+        auto &sibs = c->parent->children;
+        sibs.erase(std::remove(sibs.begin(), sibs.end(), c), sibs.end());
+    }
+    c->parent = p;
+    if (r) {
+        auto it = std::find(p->children.begin(), p->children.end(), r);
+        p->children.insert(it, c);
+    } else {
+        p->children.push_back(c);
+    }
+    g_activeBridge->window()->markDirty();
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_remove_child(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_UNDEFINED;
+    int32_t pid = 0, cid = 0;
+    JS_ToInt32(ctx, &pid, argv[0]);
+    JS_ToInt32(ctx, &cid, argv[1]);
+    DomNode *p = g_activeBridge->getNode(pid);
+    DomNode *c = g_activeBridge->getNode(cid);
+    if (p && c) {
+        p->children.erase(std::remove(p->children.begin(), p->children.end(), c), p->children.end());
+        if (c->parent == p) c->parent = nullptr;
+        g_activeBridge->window()->markDirty();
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_UNDEFINED;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    DomNode *n = g_activeBridge->getNode(id);
+    if (!n) return JS_UNDEFINED;
+    const char *k = JS_ToCString(ctx, argv[1]);
+    const char *v = JS_ToCString(ctx, argv[2]);
+    if (k) {
+        std::string ks(k);
+        std::string vs(v ? v : "");
+        if (vs.empty()) n->attrs.erase(ks);
+        else n->attrs[ks] = vs;
+        if (ks == "src") {
+            n->attrs.erase("__natW");
+            n->attrs.erase("__natH");
+        }
+        g_activeBridge->window()->markDirty();
+    }
+    if (k) JS_FreeCString(ctx, k);
+    if (v) JS_FreeCString(ctx, v);
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_set_text(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_UNDEFINED;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    DomNode *n = g_activeBridge->getNode(id);
+    if (!n) return JS_UNDEFINED;
+    const char *t = JS_ToCString(ctx, argv[1]);
+    n->text = t ? t : "";
+    if (t) JS_FreeCString(ctx, t);
+    g_activeBridge->window()->markDirty();
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_UNDEFINED;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    DomNode *n = g_activeBridge->getNode(id);
+    if (!n || !JS_IsObject(argv[1])) return JS_UNDEFINED;
+
+    ComputedStyle fresh;
+    // Scrollable containers default to column flex; text nodes inherit sensible defaults
+    float vw = static_cast<float>(g_activeBridge->window()->logicalWidth());
+    float vh = static_cast<float>(g_activeBridge->window()->logicalHeight());
+
+    JSPropertyEnum *tab = nullptr;
+    uint32_t len = 0;
+    if (JS_GetOwnPropertyNames(ctx, &tab, &len, argv[1], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+        for (uint32_t i = 0; i < len; ++i) {
+            const char *k = JS_AtomToCString(ctx, tab[i].atom);
+            JSValue v = JS_GetProperty(ctx, argv[1], tab[i].atom);
+            const char *vs = JS_ToCString(ctx, v);
+            if (k && vs) {
+                applyStyleProp(fresh, k, vs, vw, vh);
+            }
+            if (vs) JS_FreeCString(ctx, vs);
+            if (k) JS_FreeCString(ctx, k);
+            JS_FreeValue(ctx, v);
+            JS_FreeAtom(ctx, tab[i].atom);
+        }
+        js_free(ctx, tab);
+    }
+    n->style = fresh;
+    g_activeBridge->window()->markDirty();
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_UNDEFINED;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    DomNode *n = g_activeBridge->getNode(id);
+    if (!n) return JS_UNDEFINED;
+    const char *t = JS_ToCString(ctx, argv[1]);
+    bool en = JS_ToBool(ctx, argv[2]);
+    if (t) {
+        if (strcmp(t, "click") == 0 || strcmp(t, "tap") == 0) n->hasEventClick = en;
+        else if (strcmp(t, "scroll") == 0) n->hasEventScroll = en;
+        else if (strncmp(t, "touch", 5) == 0) n->hasEventTouch = en;
+        else if (strcmp(t, "input") == 0 || strcmp(t, "change") == 0) n->hasEventInput = en;
+        JS_FreeCString(ctx, t);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_get_rect(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    DomNode *n = g_activeBridge ? g_activeBridge->getNode(id) : nullptr;
+    JSValue obj = JS_NewObject(ctx);
+    float x = 0, y = 0, w = 0, h = 0;
+    if (n) {
+        w = n->layout.w;
+        h = n->layout.h;
+        for (DomNode *cur = n; cur; cur = cur->parent) {
+            x += cur->layout.x;
+            y += cur->layout.y;
+            if (cur->parent && cur->parent->isScrollable()) {
+                x -= cur->parent->scrollX;
+                y -= cur->parent->scrollY;
+            }
+            if (cur->style.position == PositionType::Fixed) break;
+        }
+    }
+    JS_SetPropertyStr(ctx, obj, "x", JS_NewFloat64(ctx, x));
+    JS_SetPropertyStr(ctx, obj, "y", JS_NewFloat64(ctx, y));
+    JS_SetPropertyStr(ctx, obj, "left", JS_NewFloat64(ctx, x));
+    JS_SetPropertyStr(ctx, obj, "top", JS_NewFloat64(ctx, y));
+    JS_SetPropertyStr(ctx, obj, "width", JS_NewFloat64(ctx, w));
+    JS_SetPropertyStr(ctx, obj, "height", JS_NewFloat64(ctx, h));
+    JS_SetPropertyStr(ctx, obj, "right", JS_NewFloat64(ctx, x + w));
+    JS_SetPropertyStr(ctx, obj, "bottom", JS_NewFloat64(ctx, y + h));
+    return obj;
+}
+
+JSValue js_of_set_active_root(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    if (g_activeBridge) g_activeBridge->setActiveRoot(id);
+    return JS_UNDEFINED;
+}
+
+struct CanvasDrawState {
+    ColorRGBA fill{1, 1, 1, 1};
+    ColorRGBA stroke{1, 1, 1, 1};
+    double lineWidth = 1.0;
+    double fontSize = 18.0;
+    double alpha = 1.0;
+    cairo_t *cr = nullptr;
+};
+static std::unordered_map<int, CanvasDrawState> g_canvasStates;
+
+JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_activeBridge || argc < 2) return JS_UNDEFINED;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    DomNode *n = g_activeBridge->getNode(id);
+    if (!n) return JS_UNDEFINED;
+
+    int cw = n->attrs.count("width") ? std::max(1, std::atoi(n->attrs["width"].c_str()))
+                                     : std::max(1, static_cast<int>(n->layout.w > 0 ? n->layout.w : 300));
+    int ch = n->attrs.count("height") ? std::max(1, std::atoi(n->attrs["height"].c_str()))
+                                      : std::max(1, static_cast<int>(n->layout.h > 0 ? n->layout.h : 150));
+    if (!n->canvasSurface ||
+        cairo_image_surface_get_width(n->canvasSurface) != cw ||
+        cairo_image_surface_get_height(n->canvasSurface) != ch) {
+        if (g_canvasStates[id].cr) {
+            cairo_destroy(g_canvasStates[id].cr);
+            g_canvasStates[id].cr = nullptr;
+        }
+        if (n->canvasSurface) cairo_surface_destroy(n->canvasSurface);
+        n->canvasSurface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cw, ch);
+        g_canvasStates[id].cr = cairo_create(n->canvasSurface);
+    }
+    CanvasDrawState &st = g_canvasStates[id];
+    cairo_t *cr = st.cr;
+    const char *op = JS_ToCString(ctx, argv[1]);
+    if (!op) return JS_UNDEFINED;
+
+    auto argD = [&](int idx) -> double {
+        double d = 0.0;
+        if (idx < argc) JS_ToFloat64(ctx, &d, argv[idx]);
+        return d;
+    };
+
+    if (strcmp(op, "state") == 0 && argc >= 8) {
+        const char *fs = JS_ToCString(ctx, argv[2]);
+        const char *ss = JS_ToCString(ctx, argv[3]);
+        const char *fnt = JS_ToCString(ctx, argv[5]);
+        if (fs) { st.fill = parseCssColor(fs); JS_FreeCString(ctx, fs); }
+        if (ss) { st.stroke = parseCssColor(ss); JS_FreeCString(ctx, ss); }
+        st.lineWidth = argD(4);
+        if (fnt) {
+            double px = std::strtod(fnt, nullptr);
+            if (px > 1.0) st.fontSize = px;
+            JS_FreeCString(ctx, fnt);
+        }
+        st.alpha = std::clamp(argD(7), 0.0, 1.0);
+    } else if (strcmp(op, "save") == 0) {
+        cairo_save(cr);
+    } else if (strcmp(op, "restore") == 0) {
+        cairo_restore(cr);
+    } else if (strcmp(op, "scale") == 0) {
+        cairo_scale(cr, argD(2), argD(3));
+    } else if (strcmp(op, "translate") == 0) {
+        cairo_translate(cr, argD(2), argD(3));
+    } else if (strcmp(op, "clearRect") == 0) {
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
+        cairo_fill(cr);
+        cairo_restore(cr);
+        g_activeBridge->window()->markDirty();
+    } else if (strcmp(op, "fillRect") == 0) {
+        cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
+        cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
+        cairo_fill(cr);
+        g_activeBridge->window()->markDirty();
+    } else if (strcmp(op, "strokeRect") == 0) {
+        cairo_set_source_rgba(cr, st.stroke.r, st.stroke.g, st.stroke.b, st.stroke.a * st.alpha);
+        cairo_set_line_width(cr, st.lineWidth);
+        cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
+        cairo_stroke(cr);
+        g_activeBridge->window()->markDirty();
+    } else if (strcmp(op, "beginPath") == 0) {
+        cairo_new_path(cr);
+    } else if (strcmp(op, "closePath") == 0) {
+        cairo_close_path(cr);
+    } else if (strcmp(op, "moveTo") == 0) {
+        cairo_move_to(cr, argD(2), argD(3));
+    } else if (strcmp(op, "lineTo") == 0) {
+        cairo_line_to(cr, argD(2), argD(3));
+    } else if (strcmp(op, "arc") == 0) {
+        if (argc > 7 && JS_ToBool(ctx, argv[7]))
+            cairo_arc_negative(cr, argD(2), argD(3), argD(4), argD(5), argD(6));
+        else
+            cairo_arc(cr, argD(2), argD(3), argD(4), argD(5), argD(6));
+    } else if (strcmp(op, "fill") == 0) {
+        cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
+        cairo_fill(cr);
+        g_activeBridge->window()->markDirty();
+    } else if (strcmp(op, "stroke") == 0) {
+        cairo_set_source_rgba(cr, st.stroke.r, st.stroke.g, st.stroke.b, st.stroke.a * st.alpha);
+        cairo_set_line_width(cr, st.lineWidth);
+        cairo_stroke(cr);
+        g_activeBridge->window()->markDirty();
+    } else if (strcmp(op, "fillText") == 0 && argc >= 5) {
+        const char *txt = JS_ToCString(ctx, argv[2]);
+        if (txt) {
+            cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, st.fontSize);
+            cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
+            cairo_move_to(cr, argD(3), argD(4));
+            cairo_show_text(cr, txt);
+            JS_FreeCString(ctx, txt);
+            g_activeBridge->window()->markDirty();
+        }
+    }
+    JS_FreeCString(ctx, op);
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_storage_get(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    const char *k = JS_ToCString(ctx, argv[0]);
+    if (!k) return JS_NULL;
+    auto it = g_kvStore.find(k);
+    JS_FreeCString(ctx, k);
+    if (it == g_kvStore.end()) return JS_NULL;
+    return JS_NewString(ctx, it->second.c_str());
+}
+
+JSValue js_of_storage_set(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    const char *k = JS_ToCString(ctx, argv[0]);
+    const char *v = JS_ToCString(ctx, argv[1]);
+    if (k) {
+        g_kvStore[k] = v ? v : "";
+        saveKvStore();
+    }
+    if (k) JS_FreeCString(ctx, k);
+    if (v) JS_FreeCString(ctx, v);
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_storage_remove(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    const char *k = JS_ToCString(ctx, argv[0]);
+    if (k) {
+        g_kvStore.erase(k);
+        saveKvStore();
+        JS_FreeCString(ctx, k);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_storage_clear(JSContext *, JSValueConst, int, JSValueConst *) {
+    g_kvStore.clear();
+    saveKvStore();
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_show_toast(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_activeBridge) return JS_UNDEFINED;
+    const char *msg = JS_ToCString(ctx, argv[0]);
+    int32_t dur = 2200;
+    if (argc > 1) JS_ToInt32(ctx, &dur, argv[1]);
+    if (msg) {
+        g_activeBridge->window()->showToast(msg, dur);
+        JS_FreeCString(ctx, msg);
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_is_ime_active(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewBool(ctx, g_activeBridge && g_activeBridge->window()->isImeActive());
+}
+
+JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_activeBridge || argc < 4) return JS_UNDEFINED;
+    int32_t nid = 0, maxLen = -1;
+    JS_ToInt32(ctx, &nid, argv[0]);
+    const char *val = JS_ToCString(ctx, argv[1]);
+    const char *ph = JS_ToCString(ctx, argv[2]);
+    JS_ToInt32(ctx, &maxLen, argv[3]);
+
+    std::string initVal = val ? val : "";
+    std::string placeholder = ph ? ph : "";
+    if (val) JS_FreeCString(ctx, val);
+    if (ph) JS_FreeCString(ctx, ph);
+
+    g_activeBridge->window()->openIme(
+        "dom-ime-" + std::to_string(nid), initVal, placeholder, maxLen,
+        [ctx, nid](const std::string &, const std::string &finalText, bool confirmed) {
+            if (!confirmed || !g_activeBridge || g_activeBridge->context() != ctx) return;
+            if (DomNode *n = g_activeBridge->getNode(nid)) {
+                n->attrs["value"] = finalText;
+                g_activeBridge->window()->markDirty();
+            }
+            JSValue global = JS_GetGlobalObject(ctx);
+            JSValue fn = JS_GetPropertyStr(ctx, global, "__of_dispatch_dom_event");
+            if (JS_IsFunction(ctx, fn)) {
+                for (const char *evType : {"input", "change"}) {
+                    JSValue extra = JS_NewObject(ctx);
+                    JS_SetPropertyStr(ctx, extra, "value", JS_NewString(ctx, finalText.c_str()));
+                    JSValue args[6] = {
+                        JS_NewInt32(ctx, nid),
+                        JS_NewString(ctx, evType),
+                        JS_NewFloat64(ctx, 0),
+                        JS_NewFloat64(ctx, 0),
+                        JS_NewBool(ctx, false),
+                        extra
+                    };
+                    JSValue r = JS_Call(ctx, fn, global, 6, args);
+                    JS_FreeValue(ctx, r);
+                    for (int i = 0; i < 6; ++i) JS_FreeValue(ctx, args[i]);
+                }
+                drainPendingMicrotasks(ctx);
+            }
+            JS_FreeValue(ctx, fn);
+            JS_FreeValue(ctx, global);
+        });
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_require_jsapi(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    const char *name = JS_ToCString(ctx, argv[0]);
+    if (!name || !name[0]) {
+        if (name) JS_FreeCString(ctx, name);
+        return JS_UNDEFINED;
+    }
+    std::string modName(name);
+    JS_FreeCString(ctx, name);
+
+    // Only attempt import if registered in CModuleLoader
+    if (!JQuick::findCModuleLoader(modName.c_str())) {
+        return JS_UNDEFINED;
+    }
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue cache = JS_GetPropertyStr(ctx, global, "__of_cmod_cache");
+    if (!JS_IsObject(cache)) {
+        JS_FreeValue(ctx, cache);
+        cache = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, global, "__of_cmod_cache", JS_DupValue(ctx, cache));
+    }
+    JSValue hit = JS_GetPropertyStr(ctx, cache, modName.c_str());
+    if (!JS_IsUndefined(hit)) {
+        JS_FreeValue(ctx, cache);
+        JS_FreeValue(ctx, global);
+        return hit;
+    }
+    JS_FreeValue(ctx, hit);
+
+    std::string snippet =
+        "import * as _m from '" + modName + "';\n"
+        "globalThis.__of_cmod_cache['" + modName + "'] = (_m && _m.default) ? Object.assign({}, _m, _m.default) : _m;\n";
+    JSValue evalRes = JS_Eval(ctx, snippet.c_str(), snippet.size(), "<require_jsapi>", JS_EVAL_TYPE_MODULE);
+    if (JS_IsException(evalRes)) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+    }
+    JS_FreeValue(ctx, evalRes);
+    drainPendingMicrotasks(ctx);
+
+    JSValue out = JS_GetPropertyStr(ctx, cache, modName.c_str());
+    JS_FreeValue(ctx, cache);
+    JS_FreeValue(ctx, global);
+    return out;
+}
+
+JSValue js_of_launch_app(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    const char *appId = argc > 0 ? JS_ToCString(ctx, argv[0]) : nullptr;
+    const char *page = argc > 1 ? JS_ToCString(ctx, argv[1]) : nullptr;
+    bool ok = false;
+    if (g_activeBridge && appId) {
+        // Defer cross-app switch onto Looper so current JS stack unwinds cleanly!
+        std::string aid(appId);
+        std::string pg(page ? page : "index");
+        auto *bridge = g_activeBridge;
+        class SwitchAppTask : public JQuick::Task {
+        public:
+            DomBridge *b;
+            std::string a, p;
+            SwitchAppTask(DomBridge *br, std::string ai, std::string pg_)
+                : b(br), a(std::move(ai)), p(std::move(pg_)) {}
+            void run() override {
+                // Invoked outside JS stack via main runtime callback
+            }
+        };
+        (void)bridge;
+        // Signal via global property read by RuntimeHost after draining JS
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue req = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, req, "appId", JS_NewString(ctx, aid.c_str()));
+        JS_SetPropertyStr(ctx, req, "page", JS_NewString(ctx, pg.c_str()));
+        JS_SetPropertyStr(ctx, global, "__of_pending_launch", req);
+        JS_FreeValue(ctx, global);
+        ok = true;
+    }
+    if (appId) JS_FreeCString(ctx, appId);
+    if (page) JS_FreeCString(ctx, page);
+    return JS_NewBool(ctx, ok);
+}
+
+JSValue js_of_exit_app(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "__of_pending_exit", JS_TRUE);
+    JS_FreeValue(ctx, global);
+    return JS_UNDEFINED;
+}
+
+} // namespace
+
+DomBridge::DomBridge(WlCairoWindow *window) : mWindow(window) {}
+
+DomBridge::~DomBridge() {
+    detachContext();
+}
+
+void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
+                              const std::string &appId, const std::string &workspaceDir,
+                              const std::string &dataDir) {
+    detachContext();
+    mCtx = ctx;
+    g_activeBridge = this;
+    g_cancelledTimers.clear();
+    mWindow->setAppWorkspace(workspaceDir);
+
+    mkdirsRecursive(dataDir);
+    loadKvStore(ctx, dataDir + "/kv_storage.json");
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "$appid", JS_NewString(ctx, appId.c_str()));
+    JS_SetPropertyStr(ctx, global, "$workspace", JS_NewString(ctx, workspaceDir.c_str()));
+    JS_SetPropertyStr(ctx, global, "$dataDir", JS_NewString(ctx, dataDir.c_str()));
+
+    auto regFn = [&](const char *name, JSCFunction *fn, int nargs) {
+        JS_SetPropertyStr(ctx, global, name, JS_NewCFunction(ctx, fn, name, nargs));
+    };
+    regFn("__of_log", js_of_log, 2);
+    regFn("__of_schedule_timer", js_of_schedule_timer, 3);
+    regFn("__of_cancel_timer", js_of_cancel_timer, 1);
+    regFn("__of_create_node", js_of_create_node, 1);
+    regFn("__of_create_text", js_of_create_text, 1);
+    regFn("__of_create_comment", js_of_create_comment, 1);
+    regFn("__of_insert_before", js_of_insert_before, 3);
+    regFn("__of_remove_child", js_of_remove_child, 2);
+    regFn("__of_set_attr", js_of_set_attr, 3);
+    regFn("__of_set_text", js_of_set_text, 2);
+    regFn("__of_apply_style_Batch", js_of_apply_style_batch, 2);
+    regFn("__of_set_event_flag", js_of_set_event_flag, 3);
+    regFn("__of_get_rect", js_of_get_rect, 1);
+    regFn("__of_set_active_root", js_of_set_active_root, 1);
+    regFn("__of_canvas_cmd", js_of_canvas_cmd, 8);
+    regFn("__of_storage_get", js_of_storage_get, 1);
+    regFn("__of_storage_set", js_of_storage_set, 2);
+    regFn("__of_storage_remove", js_of_storage_remove, 1);
+    regFn("__of_storage_clear", js_of_storage_clear, 0);
+    regFn("__of_show_toast", js_of_show_toast, 2);
+    regFn("__of_is_ime_active", js_of_is_ime_active, 0);
+    regFn("__of_open_element_ime", js_of_open_element_ime, 4);
+    regFn("__of_require_jsapi", js_of_require_jsapi, 1);
+    regFn("__of_launch_app", js_of_launch_app, 2);
+    regFn("__of_exit_app", js_of_exit_app, 0);
+    JS_FreeValue(ctx, global);
+
+    auto evalChecked = [&](const char *src, size_t len, const char *fname) {
+        JSValue r = JS_Eval(ctx, src, len, fname, JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(r)) {
+            JSValue exc = JS_GetException(ctx);
+            const char *es = JS_ToCString(ctx, exc);
+            fprintf(stderr, "[OpenFalcon] Bootstrap exception in %s: %s\n", fname, es ? es : "?");
+            if (es) JS_FreeCString(ctx, es);
+            JS_FreeValue(ctx, exc);
+        }
+        JS_FreeValue(ctx, r);
+    };
+
+    evalChecked(kPreVueBootstrapJs, strlen(kPreVueBootstrapJs), "<pre_vue>");
+
+    // Evaluate CommonJS Vue 2 runtime inside an isolated function scope so minified `var` names cannot shadow outer vars!
+    std::string vueWrapped =
+        "(function(){ var __m = { exports: {} }; (function(module, exports){\n" +
+        vueRuntimeJs +
+        "\n})(__m, __m.exports); globalThis.Vue = __m.exports.default || __m.exports; })();";
+    evalChecked(vueWrapped.c_str(), vueWrapped.size(), "<vue2_runtime>");
+    evalChecked(kPostVueBootstrapJs, strlen(kPostVueBootstrapJs), "<post_vue>");
+    drainPendingMicrotasks(ctx);
+}
+
+void DomBridge::detachContext() {
+    for (auto &kv : g_canvasStates) {
+        if (kv.second.cr) cairo_destroy(kv.second.cr);
+    }
+    g_canvasStates.clear();
+    destroyAllNodes();
+    g_cancelledTimers.clear();
+    if (g_activeBridge == this) g_activeBridge = nullptr;
+    mCtx = nullptr;
+}
+
+int DomBridge::createNode(const std::string &tag) {
+    int id = mNextNodeId++;
+    auto node = std::make_unique<DomNode>();
+    node->id = id;
+    node->tag = tag;
+    mNodes[id] = std::move(node);
+    return id;
+}
+
+DomNode *DomBridge::getNode(int id) const {
+    auto it = mNodes.find(id);
+    return (it != mNodes.end()) ? it->second.get() : nullptr;
+}
+
+void DomBridge::setActiveRoot(int nodeId) {
+    mActiveRoot = getNode(nodeId);
+    if (mWindow) mWindow->markDirty();
+}
+
+void DomBridge::destroyAllNodes() {
+    mActiveRoot = nullptr;
+    mNodes.clear();
+    mNextNodeId = 1;
+}
+
+DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, float offsetY) {
+    if (!node || node->style.displayNone || node->tag == "#comment" || node->tag == "#text") {
+        return nullptr;
+    }
+    float nx = (node->style.position == PositionType::Fixed) ? node->layout.x : (offsetX + node->layout.x);
+    float ny = (node->style.position == PositionType::Fixed) ? node->layout.y : (offsetY + node->layout.y);
+    float nw = node->layout.w;
+    float nh = node->layout.h;
+
+    bool insideSelf = (px >= nx && px <= nx + nw && py >= ny && py <= ny + nh);
+    if ((node->style.overflowHidden || node->isScrollable()) && !insideSelf) {
+        return nullptr;
+    }
+
+    float childOffX = nx - (node->isScrollable() ? node->scrollX : 0.0f);
+    float childOffY = ny - (node->isScrollable() ? node->scrollY : 0.0f);
+
+    for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
+        DomNode *hit = hitTest(*it, px, py, childOffX, childOffY);
+        if (hit) return hit;
+    }
+    return insideSelf ? node : nullptr;
+}
+
+DomNode *DomBridge::findScrollableAncestor(DomNode *node) {
+    for (DomNode *cur = node; cur; cur = cur->parent) {
+        if (cur->isScrollable() &&
+            (cur->layout.contentH > cur->layout.h + 1.0f || cur->layout.contentW > cur->layout.w + 1.0f)) {
+            return cur;
+        }
+    }
+    return nullptr;
+}
+
+void DomBridge::emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble) {
+    if (!mCtx || nodeId <= 0) return;
+    JSValue global = JS_GetGlobalObject(mCtx);
+    JSValue fn = JS_GetPropertyStr(mCtx, global, "__of_dispatch_dom_event");
+    if (JS_IsFunction(mCtx, fn)) {
+        JSValue extra = JS_NewObject(mCtx);
+        if (strcmp(type, "scroll") == 0) {
+            if (DomNode *sc = getNode(nodeId)) {
+                JSValue co = JS_NewObject(mCtx);
+                JS_SetPropertyStr(mCtx, co, "x", JS_NewFloat64(mCtx, -sc->scrollX));
+                JS_SetPropertyStr(mCtx, co, "y", JS_NewFloat64(mCtx, -sc->scrollY));
+                JS_SetPropertyStr(mCtx, extra, "contentOffset", co);
+                JSValue det = JS_NewObject(mCtx);
+                JS_SetPropertyStr(mCtx, det, "scrollLeft", JS_NewFloat64(mCtx, sc->scrollX));
+                JS_SetPropertyStr(mCtx, det, "scrollTop", JS_NewFloat64(mCtx, sc->scrollY));
+                JS_SetPropertyStr(mCtx, extra, "detail", det);
+            }
+        }
+        JSValue args[6] = {
+            JS_NewInt32(mCtx, nodeId),
+            JS_NewString(mCtx, type),
+            JS_NewFloat64(mCtx, x),
+            JS_NewFloat64(mCtx, y),
+            JS_NewBool(mCtx, bubble),
+            extra
+        };
+        JSValue ret = JS_Call(mCtx, fn, global, 6, args);
+        JS_FreeValue(mCtx, ret);
+        for (int i = 0; i < 6; ++i) JS_FreeValue(mCtx, args[i]);
+        drainPendingMicrotasks(mCtx);
+    }
+    JS_FreeValue(mCtx, fn);
+    JS_FreeValue(mCtx, global);
+}
+
+void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
+    if (!mActiveRoot) return;
+    // Ensure layout boxes are fresh before hit testing
+    computeFlexLayout(mActiveRoot,
+                      static_cast<float>(mWindow->logicalWidth()),
+                      static_cast<float>(mWindow->logicalHeight()),
+                      mWindow->getMeasureContext());
+
+    if (phase == TouchPhase::Down) {
+        mPointerDown = true;
+        mDragging = false;
+        mDownX = mLastX = lx;
+        mDownY = mLastY = ly;
+        DomNode *hit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
+        mDownNodeId = hit ? hit->id : 0;
+        DomNode *sc = findScrollableAncestor(hit);
+        mScrollNodeId = sc ? sc->id : 0;
+        if (mDownNodeId > 0) {
+            emitDomEvent(mDownNodeId, "touchstart", lx, ly, true);
+        }
+    } else if (phase == TouchPhase::Move) {
+        if (!mPointerDown) return;
+        float dx = lx - mLastX;
+        float dy = ly - mLastY;
+        mLastX = lx;
+        mLastY = ly;
+        if (!mDragging && (std::fabs(lx - mDownX) > 9.0f || std::fabs(ly - mDownY) > 9.0f)) {
+            mDragging = true;
+        }
+        if (mDragging && mScrollNodeId > 0) {
+            if (DomNode *sc = getNode(mScrollNodeId)) {
+                float maxY = std::max(0.0f, sc->layout.contentH - sc->layout.h);
+                float maxX = std::max(0.0f, sc->layout.contentW - sc->layout.w);
+                sc->scrollY = std::clamp(sc->scrollY - dy, 0.0f, maxY);
+                sc->scrollX = std::clamp(sc->scrollX - dx, 0.0f, maxX);
+                mWindow->markDirty();
+                if (sc->hasEventScroll) {
+                    emitDomEvent(sc->id, "scroll", lx, ly, false);
+                }
+            }
+        }
+        if (mDownNodeId > 0) {
+            emitDomEvent(mDownNodeId, "touchmove", lx, ly, true);
+        }
+    } else if (phase == TouchPhase::Up) {
+        if (!mPointerDown) return;
+        mPointerDown = false;
+        if (mDownNodeId > 0) {
+            emitDomEvent(mDownNodeId, "touchend", lx, ly, true);
+        }
+        if (!mDragging) {
+            DomNode *upHit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
+            int clickTarget = upHit ? upHit->id : mDownNodeId;
+            if (clickTarget > 0) {
+                emitDomEvent(clickTarget, "click", lx, ly, true);
+            }
+        }
+        mDownNodeId = 0;
+        mScrollNodeId = 0;
+        mDragging = false;
+    }
+}
+
+bool DomBridge::dispatchNavigateBack() {
+    if (!mCtx) return false;
+    JSValue global = JS_GetGlobalObject(mCtx);
+    JSValue fn = JS_GetPropertyStr(mCtx, global, "__of_handle_back");
+    bool handled = false;
+    if (JS_IsFunction(mCtx, fn)) {
+        JSValue ret = JS_Call(mCtx, fn, global, 0, nullptr);
+        handled = JS_ToBool(mCtx, ret) > 0;
+        JS_FreeValue(mCtx, ret);
+        drainPendingMicrotasks(mCtx);
+    }
+    JS_FreeValue(mCtx, fn);
+    JS_FreeValue(mCtx, global);
+    return handled;
+}
+
+void DomBridge::dispatchHardwareKey(const std::string &keyName, int action) {
+    if (!mCtx) return;
+    JSValue global = JS_GetGlobalObject(mCtx);
+    JSValue falcon = JS_GetPropertyStr(mCtx, global, "$falcon");
+    if (JS_IsObject(falcon)) {
+        JSValue trig = JS_GetPropertyStr(mCtx, falcon, "trigger");
+        if (JS_IsFunction(mCtx, trig)) {
+            JSValue payload = JS_NewObject(mCtx);
+            JS_SetPropertyStr(mCtx, payload, "key", JS_NewString(mCtx, keyName.c_str()));
+            JS_SetPropertyStr(mCtx, payload, "action", JS_NewInt32(mCtx, action));
+            JSValue args[2] = { JS_NewString(mCtx, "buttonEvent"), payload };
+            JSValue r = JS_Call(mCtx, trig, falcon, 2, args);
+            JS_FreeValue(mCtx, r);
+            JS_FreeValue(mCtx, args[0]);
+            JS_FreeValue(mCtx, args[1]);
+            drainPendingMicrotasks(mCtx);
+        }
+        JS_FreeValue(mCtx, trig);
+    }
+    JS_FreeValue(mCtx, falcon);
+    JS_FreeValue(mCtx, global);
+}
+
+void DomBridge::dispatchLifecycleAppShow(bool visible) {
+    if (!mCtx) return;
+    JSValue global = JS_GetGlobalObject(mCtx);
+    JSValue fn = JS_GetPropertyStr(mCtx, global, "__of_notify_visibility");
+    if (JS_IsFunction(mCtx, fn)) {
+        JSValue arg = JS_NewBool(mCtx, visible);
+        JSValue r = JS_Call(mCtx, fn, global, 1, &arg);
+        JS_FreeValue(mCtx, r);
+        JS_FreeValue(mCtx, arg);
+        drainPendingMicrotasks(mCtx);
+    }
+    JS_FreeValue(mCtx, fn);
+    JS_FreeValue(mCtx, global);
+}
+
+} // namespace openfalcon

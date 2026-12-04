@@ -1,0 +1,970 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+namespace openfalcon {
+
+// Phase 1: Evaluated BEFORE third_party/vue2/vue.runtime.common.prod.js
+static const char *const kPreVueBootstrapJs = R"JS(
+(function(g) {
+  g.global = g;
+  g.window = g;
+  g.self = g;
+
+  if (!g.process) {
+    g.process = { env: { NODE_ENV: "production" }, nextTick: function(fn) { Promise.resolve().then(fn); } };
+  }
+  if (!g.navigator) {
+    g.navigator = { userAgent: "OpenFalcon/1.0 (Linux; aarch64; X3S)", language: "zh-CN", platform: "Linux aarch64" };
+  }
+  if (!g.location) {
+    g.location = { href: "falcon://app/index", protocol: "falcon:", host: "app", pathname: "/index", search: "", hash: "" };
+  }
+  if (!g.performance) {
+    g.performance = { now: function() { return Date.now(); } };
+  }
+
+  // Console wired to native stderr logger (can be wrapped by PStore's hookConsole)
+  function fmtArgs(args) {
+    var out = [];
+    for (var i = 0; i < args.length; i++) {
+      var a = args[i];
+      if (typeof a === "string") out.push(a);
+      else if (a && (typeof a === "object" || typeof a === "function") && (a.stack || a.message)) {
+        out.push((a.message || String(a)) + (a.stack ? "\n" + a.stack : ""));
+      } else {
+        try {
+          var js = JSON.stringify(a);
+          out.push(js !== undefined ? js : String(a));
+        } catch (_) { out.push(String(a)); }
+      }
+    }
+    return out.join(" ");
+  }
+  g.console = {
+    log:   function() { __of_log("I", fmtArgs(arguments)); },
+    info:  function() { __of_log("I", fmtArgs(arguments)); },
+    debug: function() { __of_log("D", fmtArgs(arguments)); },
+    warn:  function() { __of_log("W", fmtArgs(arguments)); },
+    error: function() { __of_log("E", fmtArgs(arguments)); }
+  };
+
+  // Window-level event listeners (e.g. PStore unhandledrejection / error hooks)
+  var winListeners = {};
+  g.addEventListener = function(type, fn) {
+    if (!winListeners[type]) winListeners[type] = [];
+    winListeners[type].push(fn);
+  };
+  g.removeEventListener = function(type, fn) {
+    var arr = winListeners[type];
+    if (!arr) return;
+    var idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  };
+  g.dispatchEvent = function(evt) {
+    var arr = evt && winListeners[evt.type];
+    if (!arr) return true;
+    for (var i = 0; i < arr.length; i++) {
+      try { arr[i](evt); } catch (_) {}
+    }
+    return true;
+  };
+  g.innerWidth = 800;
+  g.innerHeight = 254;
+  g.screen = { width: 800, height: 254, availWidth: 800, availHeight: 254 };
+  g.devicePixelRatio = 1;
+  g.HTMLElement = function() {};
+  g.HTMLUnknownElement = function() {};
+  g.SVGElement = function() {};
+  g.getComputedStyle = function(el) { return (el && el._inlineStyle) || {}; };
+
+  // Timers backed by C++ JQuick::Looper
+  var nextTimerId = 1;
+  var timerMap = {};
+  g.__of_fire_timer = function(id) {
+    var entry = timerMap[id];
+    if (!entry) return;
+    if (!entry.repeat) delete timerMap[id];
+    try {
+      entry.fn.apply(null, entry.args);
+    } catch (e) {
+      g.console.error("Timer exception:", e);
+    }
+  };
+  g.setTimeout = function(fn, ms) {
+    if (typeof fn !== "function") return 0;
+    var id = nextTimerId++;
+    var args = Array.prototype.slice.call(arguments, 2);
+    timerMap[id] = { fn: fn, args: args, repeat: false };
+    __of_schedule_timer(id, Math.max(0, Number(ms) || 0), false);
+    return id;
+  };
+  g.clearTimeout = function(id) {
+    if (timerMap[id]) {
+      delete timerMap[id];
+      __of_cancel_timer(Number(id) || 0);
+    }
+  };
+  g.setInterval = function(fn, ms) {
+    if (typeof fn !== "function") return 0;
+    var id = nextTimerId++;
+    var args = Array.prototype.slice.call(arguments, 2);
+    var interval = Math.max(4, Number(ms) || 16);
+    timerMap[id] = { fn: fn, args: args, repeat: true };
+    __of_schedule_timer(id, interval, true);
+    return id;
+  };
+  g.clearInterval = g.clearTimeout;
+  g.requestAnimationFrame = function(fn) {
+    return g.setTimeout(function() { fn(Date.now()); }, 16);
+  };
+  g.cancelAnimationFrame = g.clearTimeout;
+
+  // Active Vue VM stack so created elements capture component style maps automatically
+  g.__of_vm_stack = [];
+  g.__of_global_styles = {};
+  var nodeRegistry = {};
+  g.__of_node_registry = nodeRegistry;
+
+  function createCanvas2D(el) {
+    var state = {
+      fillStyle: "#ffffff",
+      strokeStyle: "#ffffff",
+      lineWidth: 1,
+      font: "18px sans-serif",
+      textAlign: "left",
+      globalAlpha: 1
+    };
+    function sync() {
+      __of_canvas_cmd(el._nid, "state", state.fillStyle, state.strokeStyle,
+                      Number(state.lineWidth) || 1, state.font, state.textAlign, Number(state.globalAlpha) || 1);
+    }
+    return {
+      canvas: el,
+      get fillStyle() { return state.fillStyle; },
+      set fillStyle(v) { state.fillStyle = String(v); },
+      get strokeStyle() { return state.strokeStyle; },
+      set strokeStyle(v) { state.strokeStyle = String(v); },
+      get lineWidth() { return state.lineWidth; },
+      set lineWidth(v) { state.lineWidth = Number(v) || 1; },
+      get font() { return state.font; },
+      set font(v) { state.font = String(v); },
+      get textAlign() { return state.textAlign; },
+      set textAlign(v) { state.textAlign = String(v); },
+      get globalAlpha() { return state.globalAlpha; },
+      set globalAlpha(v) { state.globalAlpha = Number(v); },
+      save: function() { __of_canvas_cmd(el._nid, "save"); },
+      restore: function() { __of_canvas_cmd(el._nid, "restore"); },
+      scale: function(x, y) { __of_canvas_cmd(el._nid, "scale", Number(x)||1, Number(y)||1); },
+      translate: function(x, y) { __of_canvas_cmd(el._nid, "translate", Number(x)||0, Number(y)||0); },
+      clearRect: function(x, y, w, h) { __of_canvas_cmd(el._nid, "clearRect", +x||0, +y||0, +w||0, +h||0); },
+      fillRect: function(x, y, w, h) { sync(); __of_canvas_cmd(el._nid, "fillRect", +x||0, +y||0, +w||0, +h||0); },
+      strokeRect: function(x, y, w, h) { sync(); __of_canvas_cmd(el._nid, "strokeRect", +x||0, +y||0, +w||0, +h||0); },
+      beginPath: function() { __of_canvas_cmd(el._nid, "beginPath"); },
+      closePath: function() { __of_canvas_cmd(el._nid, "closePath"); },
+      moveTo: function(x, y) { __of_canvas_cmd(el._nid, "moveTo", +x||0, +y||0); },
+      lineTo: function(x, y) { __of_canvas_cmd(el._nid, "lineTo", +x||0, +y||0); },
+      arc: function(x, y, r, s, e, ccw) { __of_canvas_cmd(el._nid, "arc", +x||0, +y||0, +r||0, +s||0, +e||0, !!ccw); },
+      fill: function() { sync(); __of_canvas_cmd(el._nid, "fill"); },
+      stroke: function() { sync(); __of_canvas_cmd(el._nid, "stroke"); },
+      fillText: function(t, x, y) { sync(); __of_canvas_cmd(el._nid, "fillText", String(t), +x||0, +y||0); },
+      measureText: function(t) { return { width: String(t || "").length * 12 }; }
+    };
+  }
+
+  function recomputeElementStyle(el) {
+    var merged = {};
+    var classes = el._classList || [];
+    var maps = el._styleMaps || [];
+    for (var c = 0; c < classes.length; c++) {
+      var cname = classes[c];
+      if (!cname) continue;
+      if (g.__of_global_styles && g.__of_global_styles[cname]) {
+        Object.assign(merged, g.__of_global_styles[cname]);
+      }
+      for (var m = maps.length - 1; m >= 0; m--) {
+        var sm = maps[m];
+        if (sm && sm[cname]) Object.assign(merged, sm[cname]);
+      }
+    }
+    Object.assign(merged, el._inlineStyle);
+    __of_apply_style_Batch(el._nid, merged);
+  }
+
+  function DomNodeJS(nid, tag, nodeType, textVal) {
+    this._nid = nid;
+    this.nodeType = nodeType;
+    this.tagName = tag.toUpperCase();
+    this.localName = tag;
+    this.parentNode = null;
+    this.childNodes = [];
+    this._attrs = {};
+    this._inlineStyle = {};
+    this._classList = [];
+    this._listeners = {};
+    this._text = textVal || "";
+    this._styleMaps = [];
+
+    // Capture style maps from current rendering VM chain
+    var stk = g.__of_vm_stack;
+    if (stk.length > 0) {
+      var cur = stk[stk.length - 1];
+      while (cur) {
+        if (cur.$options && cur.$options.style) {
+          this._styleMaps.push(cur.$options.style);
+        }
+        cur = cur.$parent;
+      }
+    }
+
+    var selfEl = this;
+    this.style = new Proxy(this._inlineStyle, {
+      has: function(_target, prop) {
+        return typeof prop === "string";
+      },
+      set: function(target, prop, value) {
+        if (typeof prop === "string") {
+          if (value === "" || value === null || value === undefined) {
+            delete target[prop];
+          } else {
+            target[prop] = String(value);
+          }
+          recomputeElementStyle(selfEl);
+        }
+        return true;
+      },
+      get: function(target, prop) {
+        if (prop === "setProperty") {
+          return function(k, v) {
+            if (v === "" || v === null || v === undefined) delete target[k];
+            else target[k] = String(v);
+            recomputeElementStyle(selfEl);
+          };
+        }
+        if (prop === "removeProperty") {
+          return function(k) { delete target[k]; recomputeElementStyle(selfEl); };
+        }
+        return target[prop] || "";
+      }
+    });
+
+    nodeRegistry[nid] = this;
+  }
+
+  Object.defineProperties(DomNodeJS.prototype, {
+    nextSibling: {
+      get: function() {
+        if (!this.parentNode) return null;
+        var s = this.parentNode.childNodes;
+        var idx = s.indexOf(this);
+        return (idx >= 0 && idx + 1 < s.length) ? s[idx + 1] : null;
+      }
+    },
+    previousSibling: {
+      get: function() {
+        if (!this.parentNode) return null;
+        var s = this.parentNode.childNodes;
+        var idx = s.indexOf(this);
+        return idx > 0 ? s[idx - 1] : null;
+      }
+    },
+    firstChild: {
+      get: function() { return this.childNodes.length ? this.childNodes[0] : null; }
+    },
+    children: {
+      get: function() { return this.childNodes.filter(function(n) { return n.nodeType === 1; }); }
+    },
+    textContent: {
+      get: function() { return this._text; },
+      set: function(v) {
+        this._text = v == null ? "" : String(v);
+        __of_set_text(this._nid, this._text);
+      }
+    },
+    nodeValue: {
+      get: function() { return this._text; },
+      set: function(v) {
+        this._text = v == null ? "" : String(v);
+        __of_set_text(this._nid, this._text);
+      }
+    },
+    data: {
+      get: function() { return this._text; },
+      set: function(v) {
+        this._text = v == null ? "" : String(v);
+        __of_set_text(this._nid, this._text);
+      }
+    },
+    value: {
+      get: function() { return this._attrs.value || ""; },
+      set: function(v) {
+        var sv = v == null ? "" : String(v);
+        this._attrs.value = sv;
+        __of_set_attr(this._nid, "value", sv);
+      }
+    },
+    className: {
+      get: function() { return this._classList.join(" "); },
+      set: function(v) { this.setAttribute("class", v); }
+    }
+  });
+
+  DomNodeJS.prototype.insertBefore = function(newChild, refChild) {
+    if (!newChild) return null;
+    if (newChild.parentNode) {
+      newChild.parentNode.removeChild(newChild);
+    }
+    var idx = refChild ? this.childNodes.indexOf(refChild) : -1;
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 0, newChild);
+    } else {
+      this.childNodes.push(newChild);
+      refChild = null;
+    }
+    newChild.parentNode = this;
+    __of_insert_before(this._nid, newChild._nid, refChild ? refChild._nid : 0);
+    return newChild;
+  };
+
+  DomNodeJS.prototype.appendChild = function(child) {
+    return this.insertBefore(child, null);
+  };
+
+  DomNodeJS.prototype.removeChild = function(child) {
+    if (!child) return null;
+    var idx = this.childNodes.indexOf(child);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+      __of_remove_child(this._nid, child._nid);
+    }
+    return child;
+  };
+
+  DomNodeJS.prototype.setAttribute = function(key, val) {
+    var sv = val == null ? "" : String(val);
+    if (key === "class") {
+      this._classList = sv.split(/[\s,]+/).filter(Boolean);
+      recomputeElementStyle(this);
+      return;
+    }
+    this._attrs[key] = sv;
+    __of_set_attr(this._nid, key, sv);
+  };
+
+  DomNodeJS.prototype.removeAttribute = function(key) {
+    if (key === "class") {
+      this._classList = [];
+      recomputeElementStyle(this);
+      return;
+    }
+    delete this._attrs[key];
+    __of_set_attr(this._nid, key, "");
+  };
+
+  DomNodeJS.prototype.getAttribute = function(key) {
+    return Object.prototype.hasOwnProperty.call(this._attrs, key) ? this._attrs[key] : null;
+  };
+
+  DomNodeJS.prototype.hasAttribute = function(key) {
+    return Object.prototype.hasOwnProperty.call(this._attrs, key);
+  };
+
+  DomNodeJS.prototype.addEventListener = function(type, fn) {
+    if (!type || typeof fn !== "function") return;
+    if (!this._listeners[type]) this._listeners[type] = [];
+    this._listeners[type].push(fn);
+    __of_set_event_flag(this._nid, type, true);
+  };
+
+  DomNodeJS.prototype.removeEventListener = function(type, fn) {
+    var arr = this._listeners[type];
+    if (!arr) return;
+    var idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+    if (arr.length === 0) __of_set_event_flag(this._nid, type, false);
+  };
+
+  DomNodeJS.prototype.focus = function() {
+    if (this.localName === "textarea" || this.localName === "input") {
+      // Allow component @click / NativeTextEditor to run first on current tick
+      var selfEl = this;
+      g.setTimeout(function() {
+        if (!__of_is_ime_active() && selfEl._listeners && (selfEl._listeners.input || selfEl._listeners.change)) {
+          __of_open_element_ime(selfEl._nid, selfEl._attrs.value || "", selfEl._attrs.placeholder || "",
+                                Number(selfEl._attrs.maxlength) || -1);
+        }
+      }, 30);
+    }
+  };
+  DomNodeJS.prototype.blur = function() {};
+
+  DomNodeJS.prototype.getBoundingClientRect = function() {
+    return __of_get_rect(this._nid);
+  };
+
+  DomNodeJS.prototype.getContext = function(kind) {
+    if (kind === "2d") {
+      if (!this._ctx2d) this._ctx2d = createCanvas2D(this);
+      return this._ctx2d;
+    }
+    return null;
+  };
+
+  g.__of_dispatch_dom_event = function(nid, type, x, y, bubble, extra) {
+    var target = nodeRegistry[nid];
+    if (!target) return;
+    var stopped = false;
+    var evt = Object.assign({
+      type: type,
+      target: target,
+      currentTarget: target,
+      clientX: x,
+      clientY: y,
+      pageX: x,
+      pageY: y,
+      touches: [{ clientX: x, clientY: y, pageX: x, pageY: y, identifier: 0 }],
+      changedTouches: [{ clientX: x, clientY: y, pageX: x, pageY: y, identifier: 0 }],
+      stopPropagation: function() { stopped = true; },
+      preventDefault: function() {}
+    }, extra || {});
+
+    if (type === "input" || type === "change") {
+      if (extra && typeof extra.value === "string") {
+        target._attrs.value = extra.value;
+      }
+      evt.detail = Object.assign({ value: target._attrs.value || "" }, evt.detail || {});
+    }
+
+    var cur = target;
+    while (cur) {
+      evt.currentTarget = cur;
+      var list = cur._listeners && cur._listeners[type];
+      if (list && list.length) {
+        var copy = list.slice();
+        for (var i = 0; i < copy.length; i++) {
+          try { copy[i].call(cur, evt); } catch (e) { g.console.error("Event handler error:", e); }
+        }
+      }
+      if (!bubble || stopped) break;
+      cur = cur.parentNode;
+    }
+
+    // Auto-open pure-black keyboard on <input>/<textarea> tap if app didn't already open IME
+    if (type === "click" && (target.localName === "input" || target.localName === "textarea")) {
+      target.focus();
+    }
+  };
+
+  var docBody = null;
+  g.document = {
+    nodeType: 9,
+    createElement: function(tag) {
+      var t = String(tag || "div").toLowerCase();
+      var nid = __of_create_node(t);
+      return new DomNodeJS(nid, t, 1, "");
+    },
+    createElementNS: function(_ns, tag) {
+      return g.document.createElement(tag);
+    },
+    createTextNode: function(text) {
+      var s = text == null ? "" : String(text);
+      var nid = __of_create_text(s);
+      return new DomNodeJS(nid, "#text", 3, s);
+    },
+    createComment: function(text) {
+      var s = text == null ? "" : String(text);
+      var nid = __of_create_comment(s);
+      return new DomNodeJS(nid, "#comment", 8, s);
+    },
+    createEvent: function(type) {
+      return {
+        type: String(type || "Event"),
+        timeStamp: Date.now(),
+        initEvent: function(t, b, c) { this.type = t; this.bubbles = !!b; this.cancelable = !!c; }
+      };
+    },
+    activeElement: null,
+    getElementById: function() { return null; },
+    querySelector: function() { return docBody; },
+    addEventListener: g.addEventListener,
+    removeEventListener: g.removeEventListener
+  };
+  docBody = g.document.createElement("div");
+  g.document.body = docBody;
+  g.document.documentElement = docBody;
+})(globalThis);
+)JS";
+
+// Phase 2: Evaluated AFTER third_party/vue2/vue.runtime.common.prod.js
+static const char *const kPostVueBootstrapJs = R"JS(
+(function(g) {
+  var Vue = g.Vue || (g.module && g.module.exports);
+  if (!Vue) throw new Error("Vue 2 runtime failed to initialize");
+  g.Vue = Vue;
+
+  Vue.config.silent = true;
+  Vue.config.productionTip = false;
+  Vue.config.devtools = false;
+  var kReserved = {
+    div:1, text:1, image:1, img:1, scroller:1, list:1, cell:1, header:1,
+    textarea:1, input:1, richtext:1, canvas:1, span:1, p:1, a:1, button:1,
+    switch:1, slider:1, indicator:1, loading:1, refresh:1, waterfall:1
+  };
+  Vue.config.isReservedTag = function(tag) {
+    return !!kReserved[String(tag || "").toLowerCase()];
+  };
+  Vue.config.parsePlatformTagName = function(tag) { return tag; };
+  Vue.config.mustUseProp = function(tag, _type, name) {
+    return name === "value" && (tag === "input" || tag === "textarea");
+  };
+
+  // Normalize Falcon's staticClass Array (e.g. ["cover-boot"]) into space-separated string!
+  var origCreateElement = Vue.prototype.$createElement;
+  function wrapVNodeData(data) {
+    if (data && Array.isArray(data.staticClass)) {
+      data.staticClass = data.staticClass.join(" ");
+    }
+    return data;
+  }
+
+  var origRender = Vue.prototype._render;
+  Vue.prototype._render = function() {
+    var vm = this;
+    if (!vm._ofWrappedC && typeof vm._c === "function") {
+      var origC = vm._c;
+      vm._c = function(a, b, c, d) {
+        if (b && typeof b === "object" && !Array.isArray(b)) wrapVNodeData(b);
+        return origC.call(vm, a, b, c, d);
+      };
+      var origDollarC = vm.$createElement;
+      vm.$createElement = function(a, b, c, d) {
+        if (b && typeof b === "object" && !Array.isArray(b)) wrapVNodeData(b);
+        return origDollarC.call(vm, a, b, c, d);
+      };
+      vm._ofWrappedC = true;
+    }
+    return origRender.call(vm);
+  };
+
+  var origUpdate = Vue.prototype._update;
+  Vue.prototype._update = function(vnode, hydrating) {
+    g.__of_vm_stack.push(this);
+    try {
+      return origUpdate.call(this, vnode, hydrating);
+    } finally {
+      g.__of_vm_stack.pop();
+    }
+  };
+
+  // Persistent storage API compatible with both Web Storage and Falcon async storage
+  var storageApi = {
+    getItem: function(key) {
+      if (key && typeof key === "object") {
+        var v = __of_storage_get(String(key.key || ""));
+        if (typeof key.success === "function") key.success(v != null ? v : (key.default || ""));
+        if (typeof key.complete === "function") key.complete();
+        return v;
+      }
+      return __of_storage_get(String(key));
+    },
+    setItem: function(key, val) {
+      if (key && typeof key === "object") {
+        __of_storage_set(String(key.key || ""), key.value == null ? "" : String(key.value));
+        if (typeof key.success === "function") key.success();
+        if (typeof key.complete === "function") key.complete();
+        return;
+      }
+      __of_storage_set(String(key), val == null ? "" : String(val));
+    },
+    removeItem: function(key) {
+      if (key && typeof key === "object") {
+        __of_storage_remove(String(key.key || ""));
+        if (typeof key.success === "function") key.success();
+        return;
+      }
+      __of_storage_remove(String(key));
+    },
+    clear: function() {
+      __of_storage_clear();
+    },
+    getItemSync: function(k) { return storageApi.getItem(k); },
+    setItemSync: function(k, v) { return storageApi.setItem(k, v); },
+    removeItemSync: function(k) { return storageApi.removeItem(k); },
+    get: function(opts) {
+      if (typeof opts === "string") return __of_storage_get(opts);
+      var k = opts && opts.key != null ? String(opts.key) : "";
+      var v = __of_storage_get(k);
+      if (opts && typeof opts.success === "function") opts.success(v != null ? v : (opts.default || ""));
+      if (opts && typeof opts.complete === "function") opts.complete();
+      return Promise.resolve(v);
+    },
+    set: function(opts, maybeVal) {
+      if (typeof opts === "string") {
+        __of_storage_set(opts, maybeVal == null ? "" : String(maybeVal));
+        return Promise.resolve(true);
+      }
+      if (opts && opts.key != null) {
+        __of_storage_set(String(opts.key), opts.value == null ? "" : String(opts.value));
+      }
+      if (opts && typeof opts.success === "function") opts.success();
+      if (opts && typeof opts.complete === "function") opts.complete();
+      return Promise.resolve(true);
+    },
+    remove: function(opts) {
+      var k = typeof opts === "string" ? opts : (opts && opts.key ? String(opts.key) : "");
+      __of_storage_remove(k);
+      if (opts && typeof opts.success === "function") opts.success();
+      return Promise.resolve(true);
+    }
+  };
+  g.localStorage = storageApi;
+
+  // FalconBaseApp & FalconBasePage
+  function FalconApp() {
+    this.$options = {};
+  }
+  FalconApp.prototype.onLaunch = function() {};
+  FalconApp.prototype.onShow = function() {};
+  FalconApp.prototype.onHide = function() {};
+  FalconApp.prototype.onDestroy = function() {};
+  FalconApp.prototype.setBasePage = function(cls) { if (typeof cls === "function") $falcon.Page = cls; };
+  FalconApp.prototype.finish = function() { $falcon.finish(); };
+
+  function FalconPage(compOrOpts, maybeOpts) {
+    if (compOrOpts && (compOrOpts.render || compOrOpts._compiled || compOrOpts.methods || compOrOpts.template)) {
+      this._comp = compOrOpts;
+      this.options = maybeOpts || {};
+    } else {
+      this._comp = this.vueOptions || null;
+      this.options = compOrOpts || {};
+    }
+    this.pageName = "";
+    this.$vm = null;
+    this._rootContainer = null;
+    this._listeners = {};
+  }
+  FalconPage.prototype.on = function(evt, fn) {
+    if (!this._listeners[evt]) this._listeners[evt] = [];
+    this._listeners[evt].push(fn);
+  };
+  FalconPage.prototype.off = function(evt, fn) {
+    var a = this._listeners[evt];
+    if (!a) return;
+    if (!fn) { delete this._listeners[evt]; return; }
+    var i = a.indexOf(fn);
+    if (i >= 0) a.splice(i, 1);
+  };
+  FalconPage.prototype.emit = function(evt, data) {
+    var a = this._listeners[evt];
+    if (!a) return;
+    for (var i = 0; i < a.length; i++) {
+      try { a[i].call(this, data); } catch (_) {}
+    }
+  };
+  FalconPage.prototype.beforeVueInstantiate = function(_Vue) {};
+  FalconPage.prototype.onLoad = function(_opts) {};
+  FalconPage.prototype.onReady = function() {};
+  FalconPage.prototype.onShow = function() {};
+  FalconPage.prototype.onHide = function() {};
+  FalconPage.prototype.onUnload = function() {};
+  FalconPage.prototype.finish = function(res) { $falcon.finish(res); };
+
+  var pageStack = [];
+  var appInstance = null;
+
+  function normalizePageKey(rawUrl) {
+    var u = String(rawUrl || "index").trim();
+    var qIdx = u.indexOf("?");
+    var query = {};
+    if (qIdx >= 0) {
+      var qs = u.slice(qIdx + 1);
+      u = u.slice(0, qIdx);
+      qs.split("&").forEach(function(kv) {
+        if (!kv) return;
+        var eq = kv.indexOf("=");
+        if (eq >= 0) query[decodeURIComponent(kv.slice(0, eq))] = decodeURIComponent(kv.slice(eq + 1));
+        else query[decodeURIComponent(kv)] = "";
+      });
+    }
+    u = u.replace(/^\.\//, "").replace(/^\//, "");
+    if ($falcon.__AppClazz && $falcon.__AppClazz.meta && $falcon.__AppClazz.meta.pages) {
+      var pages = $falcon.__AppClazz.meta.pages;
+      if (pages[u]) return { key: u, query: query };
+      for (var k in pages) {
+        if (pages[k] === u || pages[k] === u + ".vue" || ("pages/" + k + "/" + k) === u) {
+          return { key: k, query: query };
+        }
+      }
+    }
+    u = u.replace(/\.vue$/, "").replace(/\.js(\.bin)?$/, "");
+    return { key: u || "index", query: query };
+  }
+
+  Vue.mixin({
+    beforeCreate: function() {
+      if (this.$options && this.$options.$page) {
+        this.$page = this.$options.$page;
+        this.$app = this.$options.$app;
+      } else if (this.$parent) {
+        this.$page = this.$parent.$page;
+        this.$app = this.$parent.$app;
+      }
+      this.$falcon = g.$falcon;
+    }
+  });
+
+  async function openPageInternal(rawUrl, extraOpts, replaceTop) {
+    var parsed = normalizePageKey(rawUrl);
+    var pageKey = parsed.key;
+    var pageOpts = Object.assign({}, parsed.query, extraOpts || {});
+
+    var loader = $falcon.__loadModuleDefault;
+    var PageDef = null;
+    if (typeof loader === "function") {
+      PageDef = await loader(pageKey);
+    }
+    if (!PageDef) {
+      var mod = await import("./" + pageKey + ".js");
+      PageDef = mod && (mod.default || mod);
+    }
+    if (!PageDef) {
+      g.console.error("[OpenFalcon] Page module not found:", pageKey);
+      return;
+    }
+
+    var prev = pageStack.length ? pageStack[pageStack.length - 1] : null;
+    if (prev) {
+      try { prev.onHide(); } catch (_) {}
+      try { if (prev.$vm && typeof prev.$vm.onHide === "function") prev.$vm.onHide(); } catch (_) {}
+      if (replaceTop) {
+        pageStack.pop();
+        try { prev.onUnload(); } catch (_) {}
+        try { if (prev.$vm) prev.$vm.$destroy(); } catch (_) {}
+      }
+    }
+
+    var pageInst;
+    var vueComp = null;
+    if (typeof PageDef === "function") {
+      pageInst = new PageDef(pageOpts);
+      vueComp = pageInst._comp || pageInst.vueOptions || PageDef.vueOptions || null;
+    } else {
+      var PageCtor = $falcon.Page || FalconPage;
+      pageInst = new PageCtor(PageDef, pageOpts);
+      pageInst._comp = PageDef;
+      vueComp = PageDef;
+    }
+    pageInst.pageName = pageKey;
+    pageInst.options = pageOpts;
+    pageInst.$app = appInstance;
+
+    try { pageInst.beforeVueInstantiate(Vue); } catch (e) { g.console.error("beforeVueInstantiate err:", e); }
+    try { pageInst.onLoad(pageOpts); } catch (e) { g.console.error("onLoad err:", e); }
+
+    var rootWrap = g.document.createElement("div");
+    rootWrap.style.width = "800px";
+    rootWrap.style.height = "254px";
+    rootWrap.style.backgroundColor = "#000000";
+    var mountEl = g.document.createElement("div");
+    rootWrap.appendChild(mountEl);
+    pageInst._rootContainer = rootWrap;
+    __of_set_active_root(rootWrap._nid);
+    pageStack.push(pageInst);
+
+    if (vueComp) {
+      var vmOpts = Object.assign({}, vueComp, {
+        $page: pageInst,
+        $app: appInstance
+      });
+      var vm = new Vue(vmOpts);
+      pageInst.$vm = vm;
+      if (typeof vm.onLoad === "function") {
+        try { vm.onLoad(pageOpts); } catch (e) { g.console.error("vm.onLoad err:", e); }
+      }
+      vm.$mount(mountEl);
+    }
+
+    try { pageInst.onShow(); } catch (e) { g.console.error("page.onShow err:", e); }
+    try { if (pageInst.$vm && typeof pageInst.$vm.onShow === "function") pageInst.$vm.onShow(); } catch (e) { g.console.error("vm.onShow err:", e); }
+    try { pageInst.onReady(); } catch (e) { g.console.error("page.onReady err:", e); }
+  }
+
+  var eventMap = {};
+  var jsapiProxy = new Proxy({ storage: storageApi }, {
+    get: function(target, prop) {
+      if (prop in target) return target[prop];
+      if (typeof prop === "string") {
+        var mod = __of_require_jsapi(prop);
+        if (mod) {
+          target[prop] = mod;
+          return mod;
+        }
+      }
+      return undefined;
+    }
+  });
+
+  g.require = function(name) {
+    return __of_require_jsapi(String(name));
+  };
+
+  var $falcon = {
+    App: FalconApp,
+    Page: FalconPage,
+    setBasePage: function(cls) {
+      if (typeof cls === "function") $falcon.Page = cls;
+    },
+    __AppClazz: null,
+    __loadModuleDefault: null,
+    eventMap: eventMap,
+    storage: storageApi,
+    jsapi: jsapiProxy,
+    env: {
+      appid: g.$appid || "",
+      workspace: g.$workspace || "",
+      dataDir: g.$dataDir || "",
+      platform: "x3s_platform",
+      deviceModel: "Youdao Dictionary Pen X3S",
+      osName: "OpenPenOS",
+      screenWidth: 800,
+      screenHeight: 254,
+      deviceWidth: 800,
+      deviceHeight: 254
+    },
+    on: function(evt, fn) {
+      if (!evt || typeof fn !== "function") return null;
+      if (!eventMap[evt]) eventMap[evt] = [];
+      eventMap[evt].push(fn);
+      return fn;
+    },
+    off: function(evt, fn) {
+      if (!evt || !eventMap[evt]) return;
+      if (!fn) { delete eventMap[evt]; return; }
+      var idx = eventMap[evt].indexOf(fn);
+      if (idx >= 0) eventMap[evt].splice(idx, 1);
+    },
+    trigger: function(evt, payload) {
+      var list = eventMap[evt];
+      if (list && list.length) {
+        var copy = list.slice();
+        for (var i = 0; i < copy.length; i++) {
+          try { copy[i](payload); } catch (e) { g.console.error("$falcon.trigger err:", e); }
+        }
+      }
+    },
+    toast: function(opts) {
+      var msg = "";
+      var dur = 2200;
+      if (typeof opts === "string") msg = opts;
+      else if (opts && typeof opts === "object") {
+        msg = String(opts.message || opts.title || opts.content || opts.text || "");
+        if (opts.duration) dur = Number(opts.duration) || 2200;
+      }
+      if (msg) __of_show_toast(msg, dur);
+    },
+    navTo: function(url, opts) {
+      if (typeof url === "object" && url !== null) {
+        opts = url.query || url.params || opts;
+        url = url.url || url.page || "index";
+      }
+      if (typeof url === "string" && url.indexOf("falcon://") === 0) {
+        // Cross-app launch URI: falcon://<appid>/<page>
+        var rest = url.slice(9).replace(/^\/+/, "");
+        var slash = rest.indexOf("/");
+        var targetApp = slash >= 0 ? rest.slice(0, slash) : rest;
+        var targetPage = slash >= 0 ? rest.slice(slash + 1) : "index";
+        if (targetApp && targetApp !== g.$appid) {
+          __of_launch_app(targetApp, targetPage || "index");
+          return Promise.resolve();
+        }
+        url = targetPage || "index";
+      }
+      return openPageInternal(url, opts, false);
+    },
+    redirectTo: function(url, opts) {
+      if (typeof url === "object" && url !== null) {
+        opts = url.query || url.params || opts;
+        url = url.url || url.page || "index";
+      }
+      return openPageInternal(url, opts, true);
+    },
+    navigateBack: function() {
+      $falcon.finish();
+    },
+    finish: function(res) {
+      if (pageStack.length > 1) {
+        var top = pageStack.pop();
+        try { top.onHide(); } catch (_) {}
+        try { if (top.$vm && typeof top.$vm.onHide === "function") top.$vm.onHide(); } catch (_) {}
+        try { top.onUnload(); } catch (_) {}
+        try { if (top.$vm && typeof top.$vm.onUnload === "function") top.$vm.onUnload(); } catch (_) {}
+        try { if (top.$vm) top.$vm.$destroy(); } catch (_) {}
+
+        var prev = pageStack[pageStack.length - 1];
+        if (prev && prev._rootContainer) {
+          __of_set_active_root(prev._rootContainer._nid);
+          try { prev.onShow(res); } catch (_) {}
+          try { if (prev.$vm && typeof prev.$vm.onShow === "function") prev.$vm.onShow(res); } catch (_) {}
+        }
+        return;
+      }
+      __of_exit_app();
+    },
+    getCurrentPages: function() {
+      return pageStack.slice();
+    }
+  };
+  g.$falcon = $falcon;
+
+  g.__of_boot_app = async function(entryPage) {
+    try {
+      await import("./app.js");
+      var AppCtor = $falcon.__AppClazz || FalconApp;
+      if (AppCtor.meta && AppCtor.meta.styles) {
+        g.__of_global_styles = AppCtor.meta.styles;
+      }
+      appInstance = new AppCtor();
+      g.$app = appInstance;
+      try { appInstance.onLaunch({ page: entryPage || "index" }); } catch (e) { g.console.error("app.onLaunch err:", e); }
+      try { appInstance.onShow({ page: entryPage || "index" }); } catch (e) { g.console.error("app.onShow err:", e); }
+      await openPageInternal(entryPage || "index", {}, false);
+    } catch (e) {
+      g.console.error("[OpenFalcon] Boot app error:", e);
+    }
+  };
+
+  g.__of_handle_back = function() {
+    var top = pageStack.length ? pageStack[pageStack.length - 1] : null;
+    if (top) {
+      if (typeof top.onBackPress === "function" && top.onBackPress() === true) return true;
+      if (top.$vm && typeof top.$vm.onBackPress === "function" && top.$vm.onBackPress() === true) return true;
+      if (top.$vm && typeof top.$vm.back === "function" && pageStack.length > 1) {
+        top.$vm.back();
+        return true;
+      }
+    }
+    if (pageStack.length > 1) {
+      $falcon.finish();
+      return true;
+    }
+    return false;
+  };
+
+  g.__of_notify_visibility = function(visible) {
+    var top = pageStack.length ? pageStack[pageStack.length - 1] : null;
+    if (visible) {
+      try { if (appInstance) appInstance.onShow({}); } catch (_) {}
+      try { if (top) top.onShow(); } catch (_) {}
+      try { if (top && top.$vm && typeof top.$vm.onShow === "function") top.$vm.onShow(); } catch (_) {}
+      $falcon.trigger("appShow", {});
+    } else {
+      try { if (top) top.onHide(); } catch (_) {}
+      try { if (top && top.$vm && typeof top.$vm.onHide === "function") top.$vm.onHide(); } catch (_) {}
+      try { if (appInstance) appInstance.onHide(); } catch (_) {}
+      $falcon.trigger("appHide", {});
+    }
+  };
+})(globalThis);
+)JS";
+
+} // namespace openfalcon

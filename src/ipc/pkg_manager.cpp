@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: MIT
+#include "openfalcon/pkg_manager.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace openfalcon {
+
+namespace {
+
+const char *kUserPkgRoot = "/userdisk/miniapp/data/mini_app/pkg";
+const char *kUserDataRoot = "/userdisk/miniapp/data/mini_app/data";
+const char *kUserPackagesJson = "/userdisk/miniapp/data/mini_app/pkg/packages.json";
+const char *kSysPackagesJson = "/etc/miniapp/resources/local_packages.json";
+const char *kSysCfgJson = "/etc/miniapp/resources/cfg.json";
+
+void mkdirp(const std::string &dir) {
+    std::string cur;
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if (dir[i] == '/' && cur.size() > 1) {
+            mkdir(cur.c_str(), 0755);
+        }
+    }
+    if (!cur.empty()) mkdir(cur.c_str(), 0755);
+}
+
+void rmrf(const std::string &path) {
+    struct stat st{};
+    if (lstat(path.c_str(), &st) != 0) return;
+    if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
+        DIR *d = opendir(path.c_str());
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != nullptr) {
+                if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+                rmrf(path + "/" + ent->d_name);
+            }
+            closedir(d);
+        }
+        rmdir(path.c_str());
+    } else {
+        unlink(path.c_str());
+    }
+}
+
+std::string readFileText(const std::string &path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return {};
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+bool writeFileAtomic(const std::string &path, const std::string &content) {
+    size_t slash = path.rfind('/');
+    if (slash != std::string::npos) mkdirp(path.substr(0, slash));
+    std::string tmp = path + ".tmp";
+    FILE *fp = fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    size_t wr = fwrite(content.data(), 1, content.size(), fp);
+    fflush(fp);
+    fsync(fileno(fp));
+    fclose(fp);
+    if (wr != content.size()) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    return rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+uint16_t rdLe16(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t rdLe32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool isSafeRelativePath(const std::string &rel) {
+    if (rel.empty() || rel[0] == '/') return false;
+    if (rel.find("..") != std::string::npos) return false;
+    return true;
+}
+
+std::string jsPropStr(JSContext *ctx, JSValueConst obj, const char *key, const std::string &def = "") {
+    if (!JS_IsObject(obj)) return def;
+    JSValue v = JS_GetPropertyStr(ctx, obj, key);
+    std::string out = def;
+    if (JS_IsString(v)) {
+        const char *s = JS_ToCString(ctx, v);
+        if (s) { out = s; JS_FreeCString(ctx, s); }
+    }
+    JS_FreeValue(ctx, v);
+    return out;
+}
+
+bool evaluateDesktopVisibility(JSContext *ctx, JSValueConst propsObj) {
+    if (!JS_IsObject(propsObj)) return true;
+    JSValue addDesk = JS_GetPropertyStr(ctx, propsObj, "addDesktop");
+    bool vis = true;
+    if (JS_IsBool(addDesk)) {
+        vis = JS_ToBool(ctx, addDesk) != 0;
+    } else if (JS_IsObject(addDesk)) {
+        JSValue x3s = JS_GetPropertyStr(ctx, addDesk, "x3s_platform");
+        if (JS_IsBool(x3s)) {
+            vis = JS_ToBool(ctx, x3s) != 0;
+        }
+        JS_FreeValue(ctx, x3s);
+    }
+    JS_FreeValue(ctx, addDesk);
+    return vis;
+}
+
+std::string resolvePreferredIcon(JSContext *ctx, JSValueConst propsObj,
+                                 const std::string &pkgDir, const std::string &defaultIcon) {
+    if (JS_IsObject(propsObj)) {
+        JSValue icons = JS_GetPropertyStr(ctx, propsObj, "Icons");
+        if (JS_IsObject(icons)) {
+            for (const char *k : {"x3s_platform", "theme-coco", "default"}) {
+                std::string cand = jsPropStr(ctx, icons, k);
+                if (!cand.empty()) {
+                    std::string full = (cand[0] == '/') ? cand : (pkgDir + "/" + cand);
+                    struct stat st{};
+                    if (stat(full.c_str(), &st) == 0) {
+                        JS_FreeValue(ctx, icons);
+                        return full;
+                    }
+                }
+            }
+        }
+        JS_FreeValue(ctx, icons);
+    }
+    if (!defaultIcon.empty()) {
+        std::string full = (defaultIcon[0] == '/') ? defaultIcon : (pkgDir + "/" + defaultIcon);
+        struct stat st{};
+        if (stat(full.c_str(), &st) == 0) return full;
+    }
+    for (const char *fb : {"icon.png", "assets/icons/pstore.png", "assets/icon.png"}) {
+        std::string full = pkgDir + "/" + fb;
+        struct stat st{};
+        if (stat(full.c_str(), &st) == 0) return full;
+    }
+    return {};
+}
+
+} // namespace
+
+PackageManager::PackageManager() = default;
+PackageManager::~PackageManager() = default;
+
+bool PackageManager::extractZipArchive(const std::string &zipPath, const std::string &destDir, std::string &outErr) {
+    FILE *fp = fopen(zipPath.c_str(), "rb");
+    if (!fp) {
+        outErr = "Cannot open archive: " + zipPath;
+        return false;
+    }
+    fseek(fp, 0, SEEK_END);
+    long fileSize = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fileSize < 22 || fileSize > 256L * 1024L * 1024L) {
+        fclose(fp);
+        outErr = "Invalid archive size";
+        return false;
+    }
+
+    std::vector<uint8_t> data(static_cast<size_t>(fileSize));
+    if (fread(data.data(), 1, data.size(), fp) != data.size()) {
+        fclose(fp);
+        outErr = "Failed reading archive";
+        return false;
+    }
+    fclose(fp);
+
+    // Locate End of Central Directory (0x06054b50)
+    long eocdPos = -1;
+    long minSearch = std::max(0L, fileSize - 65558L);
+    for (long p = fileSize - 22; p >= minSearch; --p) {
+        if (rdLe32(&data[p]) == 0x06054b50u) {
+            eocdPos = p;
+            break;
+        }
+    }
+    if (eocdPos < 0) {
+        outErr = "Not a valid ZIP/.amr archive (missing EOCD)";
+        return false;
+    }
+
+    uint16_t totalEntries = rdLe16(&data[eocdPos + 10]);
+    uint32_t cdSize = rdLe32(&data[eocdPos + 12]);
+    uint32_t cdOffset = rdLe32(&data[eocdPos + 16]);
+    if (static_cast<uint64_t>(cdOffset) + cdSize > data.size()) {
+        outErr = "Corrupt ZIP central directory";
+        return false;
+    }
+
+    mkdirp(destDir);
+    size_t pos = cdOffset;
+    for (uint16_t i = 0; i < totalEntries && pos + 46 <= data.size(); ++i) {
+        if (rdLe32(&data[pos]) != 0x02014b50u) {
+            outErr = "Corrupt central directory entry";
+            return false;
+        }
+        uint16_t method = rdLe16(&data[pos + 10]);
+        uint32_t compSize = rdLe32(&data[pos + 20]);
+        uint32_t uncompSize = rdLe32(&data[pos + 24]);
+        uint16_t nameLen = rdLe16(&data[pos + 28]);
+        uint16_t extraLen = rdLe16(&data[pos + 30]);
+        uint16_t commentLen = rdLe16(&data[pos + 32]);
+        uint32_t localHdrOff = rdLe32(&data[pos + 42]);
+
+        if (pos + 46 + nameLen + extraLen + commentLen > data.size()) break;
+        std::string entryName(reinterpret_cast<const char *>(&data[pos + 46]), nameLen);
+        pos += 46 + nameLen + extraLen + commentLen;
+
+        while (!entryName.empty() && entryName[0] == '/') entryName.erase(0, 1);
+        if (entryName.empty() || !isSafeRelativePath(entryName)) continue;
+
+        std::string outPath = destDir + "/" + entryName;
+        if (entryName.back() == '/') {
+            mkdirp(outPath);
+            continue;
+        }
+
+        size_t slash = outPath.rfind('/');
+        if (slash != std::string::npos) mkdirp(outPath.substr(0, slash));
+
+        if (localHdrOff + 30 > data.size() || rdLe32(&data[localHdrOff]) != 0x04034b50u) {
+            outErr = "Corrupt local file header for " + entryName;
+            return false;
+        }
+        uint16_t lfNameLen = rdLe16(&data[localHdrOff + 26]);
+        uint16_t lfExtraLen = rdLe16(&data[localHdrOff + 28]);
+        size_t payloadOff = localHdrOff + 30 + lfNameLen + lfExtraLen;
+        if (payloadOff + compSize > data.size()) {
+            outErr = "Truncated entry data for " + entryName;
+            return false;
+        }
+
+        std::vector<uint8_t> outBuf(uncompSize);
+        if (method == 0) {
+            if (compSize != uncompSize) {
+                outErr = "Stored size mismatch in " + entryName;
+                return false;
+            }
+            if (uncompSize > 0) memcpy(outBuf.data(), &data[payloadOff], uncompSize);
+        } else if (method == 8) {
+            z_stream strm{};
+            if (inflateInit2(&strm, -MAX_WBITS) != Z_OK) {
+                outErr = "zlib init failed";
+                return false;
+            }
+            strm.next_in = const_cast<Bytef *>(&data[payloadOff]);
+            strm.avail_in = compSize;
+            strm.next_out = outBuf.data();
+            strm.avail_out = uncompSize;
+            int zrc = inflate(&strm, Z_FINISH);
+            inflateEnd(&strm);
+            if (zrc != Z_STREAM_END && !(uncompSize == 0 && zrc == Z_OK)) {
+                outErr = "zlib inflate failed on " + entryName;
+                return false;
+            }
+        } else {
+            outErr = "Unsupported ZIP compression method " + std::to_string(method);
+            return false;
+        }
+
+        FILE *ofp = fopen(outPath.c_str(), "wb");
+        if (!ofp) {
+            outErr = "Cannot write file " + outPath;
+            return false;
+        }
+        if (!outBuf.empty()) fwrite(outBuf.data(), 1, outBuf.size(), ofp);
+        fclose(ofp);
+
+        if (entryName.size() > 3 && entryName.substr(entryName.size() - 3) == ".so") {
+            chmod(outPath.c_str(), 0755);
+        }
+    }
+    return true;
+}
+
+bool PackageManager::readManifestFile(JSContext *ctx, const std::string &pkgDir, MiniAppInfo &outInfo) {
+    std::string txt = readFileText(pkgDir + "/manifest.json");
+    if (txt.empty() || !ctx) return false;
+    JSValue m = JS_ParseJSON(ctx, txt.c_str(), txt.size(), "manifest.json");
+    if (!JS_IsObject(m)) {
+        JS_FreeValue(ctx, m);
+        return false;
+    }
+    outInfo.appid = jsPropStr(ctx, m, "appid");
+    outInfo.appName = jsPropStr(ctx, m, "appName", outInfo.appid);
+    outInfo.version = jsPropStr(ctx, m, "version", "1.0.0");
+    outInfo.pkgDir = pkgDir;
+    std::string rawIcon = jsPropStr(ctx, m, "icon", "icon.png");
+
+    JSValue props = JS_GetPropertyStr(ctx, m, "props");
+    outInfo.showOnDesktop = evaluateDesktopVisibility(ctx, props);
+    outInfo.iconPath = resolvePreferredIcon(ctx, props, pkgDir, rawIcon);
+    if (JS_IsObject(props)) {
+        JSValue su = JS_GetPropertyStr(ctx, props, "supportUnInstall");
+        if (JS_IsBool(su)) outInfo.supportUninstall = JS_ToBool(ctx, su) != 0;
+        JS_FreeValue(ctx, su);
+    }
+    JS_FreeValue(ctx, props);
+    JS_FreeValue(ctx, m);
+    return !outInfo.appid.empty();
+}
+
+void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
+    mkdirp(kUserPkgRoot);
+    mkdirp(kUserDataRoot);
+    mkdirp("/userdisk/pstore");
+    mkdirp("/userdisk/loli/datas");
+    mkdirp("/userdata/cfg");
+    mkdirp("/userdata/applog");
+    mkdirp("/etc/miniapp/resources");
+
+    struct stat st{};
+    if (stat(kSysCfgJson, &st) != 0) {
+        writeFileAtomic(kSysCfgJson,
+            "{\n"
+            "  \"width\": 800,\n"
+            "  \"height\": 254,\n"
+            "  \"screen\": { \"width\": 800, \"height\": 254 },\n"
+            "  \"platform\": \"x3s_platform\"\n"
+            "}\n");
+    }
+    if (stat(kSysPackagesJson, &st) != 0) {
+        writeFileAtomic(kSysPackagesJson, "{\n  \"packages\": []\n}\n");
+    }
+
+    if (!parseCtx) return;
+
+    // Synchronize packages.json with any unpacked directories in /userdisk/miniapp/data/mini_app/pkg/
+    // while preserving any existing entries/props (such as PStore icon preferences or hidden flags)!
+    std::string regTxt = readFileText(kUserPackagesJson);
+    JSValue rootObj = regTxt.empty() ? JS_UNDEFINED : JS_ParseJSON(parseCtx, regTxt.c_str(), regTxt.size(), "packages.json");
+    if (!JS_IsObject(rootObj)) {
+        JS_FreeValue(parseCtx, rootObj);
+        rootObj = JS_NewObject(parseCtx);
+    }
+    JSValue pkgsArr = JS_GetPropertyStr(parseCtx, rootObj, "packages");
+    if (!JS_IsArray(parseCtx, pkgsArr)) {
+        JS_FreeValue(parseCtx, pkgsArr);
+        pkgsArr = JS_NewArray(parseCtx);
+        JS_SetPropertyStr(parseCtx, rootObj, "packages", JS_DupValue(parseCtx, pkgsArr));
+    }
+
+    std::map<std::string, uint32_t> existingIds;
+    uint32_t arrLen = 0;
+    JSValue lenVal = JS_GetPropertyStr(parseCtx, pkgsArr, "length");
+    JS_ToUint32(parseCtx, &arrLen, lenVal);
+    JS_FreeValue(parseCtx, lenVal);
+
+    for (uint32_t i = 0; i < arrLen; ++i) {
+        JSValue item = JS_GetPropertyUint32(parseCtx, pkgsArr, i);
+        std::string id = jsPropStr(parseCtx, item, "appid");
+        if (!id.empty()) existingIds[id] = i;
+        JS_FreeValue(parseCtx, item);
+    }
+
+    bool modified = (regTxt.empty());
+    DIR *d = opendir(kUserPkgRoot);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != nullptr) {
+            if (ent->d_name[0] == '.') continue;
+            std::string subDir = std::string(kUserPkgRoot) + "/" + ent->d_name;
+            std::string mfTxt = readFileText(subDir + "/manifest.json");
+            if (mfTxt.empty()) continue;
+
+            JSValue mf = JS_ParseJSON(parseCtx, mfTxt.c_str(), mfTxt.size(), "manifest.json");
+            if (!JS_IsObject(mf)) {
+                JS_FreeValue(parseCtx, mf);
+                continue;
+            }
+            std::string id = jsPropStr(parseCtx, mf, "appid");
+            if (!id.empty() && !existingIds.count(id)) {
+                JSValue entry = JS_NewObject(parseCtx);
+                JS_SetPropertyStr(parseCtx, entry, "appid", JS_NewString(parseCtx, id.c_str()));
+                JS_SetPropertyStr(parseCtx, entry, "appName", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "appName", id).c_str()));
+                JS_SetPropertyStr(parseCtx, entry, "version", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "version", "1.0.0").c_str()));
+                JS_SetPropertyStr(parseCtx, entry, "icon", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "icon", "icon.png").c_str()));
+                JS_SetPropertyStr(parseCtx, entry, "path", JS_NewString(parseCtx, subDir.c_str()));
+                JSValue props = JS_GetPropertyStr(parseCtx, mf, "props");
+                if (JS_IsObject(props)) {
+                    JS_SetPropertyStr(parseCtx, entry, "props", props);
+                } else {
+                    JS_FreeValue(parseCtx, props);
+                }
+                JS_SetPropertyUint32(parseCtx, pkgsArr, arrLen++, entry);
+                existingIds[id] = arrLen - 1;
+                modified = true;
+            }
+            JS_FreeValue(parseCtx, mf);
+        }
+        closedir(d);
+    }
+
+    if (modified) {
+        JSValue jsonStr = JS_JSONStringify(parseCtx, rootObj, JS_UNDEFINED, JS_NewInt32(parseCtx, 2));
+        const char *cs = JS_ToCString(parseCtx, jsonStr);
+        if (cs) {
+            writeFileAtomic(kUserPackagesJson, std::string(cs) + "\n");
+            JS_FreeCString(parseCtx, cs);
+        }
+        JS_FreeValue(parseCtx, jsonStr);
+    }
+
+    JS_FreeValue(parseCtx, pkgsArr);
+    JS_FreeValue(parseCtx, rootObj);
+}
+
+std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, bool includeHidden) {
+    ensureDirectoriesAndRegistry(parseCtx);
+    std::vector<MiniAppInfo> result;
+    if (!parseCtx) return result;
+
+    std::map<std::string, MiniAppInfo> byId;
+
+    auto scanRegistry = [&](const std::string &jsonPath, bool isSys) {
+        std::string txt = readFileText(jsonPath);
+        if (txt.empty()) return;
+        JSValue root = JS_ParseJSON(parseCtx, txt.c_str(), txt.size(), jsonPath.c_str());
+        JSValue arr = JS_IsArray(parseCtx, root) ? JS_DupValue(parseCtx, root)
+                    : (JS_IsObject(root) ? JS_GetPropertyStr(parseCtx, root, "packages") : JS_UNDEFINED);
+        if (JS_IsArray(parseCtx, arr)) {
+            uint32_t len = 0;
+            JSValue lv = JS_GetPropertyStr(parseCtx, arr, "length");
+            JS_ToUint32(parseCtx, &len, lv);
+            JS_FreeValue(parseCtx, lv);
+
+            for (uint32_t i = 0; i < len; ++i) {
+                JSValue item = JS_GetPropertyUint32(parseCtx, arr, i);
+                std::string id = jsPropStr(parseCtx, item, "appid");
+                if (id.empty()) id = jsPropStr(parseCtx, item, "id");
+                std::string pkgDir = jsPropStr(parseCtx, item, "path");
+                if (pkgDir.empty() && !id.empty()) {
+                    pkgDir = std::string(kUserPkgRoot) + "/" + id;
+                }
+                struct stat st{};
+                if (!id.empty() && stat((pkgDir + "/app.js.bin").c_str(), &st) != 0 &&
+                    stat((pkgDir + "/app.js").c_str(), &st) != 0) {
+                    JS_FreeValue(parseCtx, item);
+                    continue;
+                }
+
+                MiniAppInfo info;
+                if (!readManifestFile(parseCtx, pkgDir, info)) {
+                    info.appid = id;
+                    info.pkgDir = pkgDir;
+                }
+                std::string regName = jsPropStr(parseCtx, item, "appName");
+                if (!regName.empty()) info.appName = regName;
+                std::string regVer = jsPropStr(parseCtx, item, "version");
+                if (!regVer.empty()) info.version = regVer;
+
+                // Registry props override manifest props (e.g. PStore desktop visibility & icon preferences!)
+                JSValue regProps = JS_GetPropertyStr(parseCtx, item, "props");
+                if (JS_IsObject(regProps)) {
+                    info.showOnDesktop = evaluateDesktopVisibility(parseCtx, regProps);
+                    std::string ovrIcon = resolvePreferredIcon(parseCtx, regProps, pkgDir, jsPropStr(parseCtx, item, "icon"));
+                    if (!ovrIcon.empty()) info.iconPath = ovrIcon;
+                }
+                JS_FreeValue(parseCtx, regProps);
+
+                info.isSystem = isSys;
+                if (!info.appid.empty()) {
+                    byId[info.appid] = info;
+                }
+                JS_FreeValue(parseCtx, item);
+            }
+        }
+        JS_FreeValue(parseCtx, arr);
+        JS_FreeValue(parseCtx, root);
+    };
+
+    scanRegistry(kSysPackagesJson, true);
+    scanRegistry(kUserPackagesJson, false);
+
+    for (const auto &kv : byId) {
+        if (includeHidden || kv.second.showOnDesktop) {
+            result.push_back(kv.second);
+        }
+    }
+    return result;
+}
+
+bool PackageManager::findApp(JSContext *parseCtx, const std::string &appId, MiniAppInfo &outInfo) {
+    auto all = listInstalledApps(parseCtx, true);
+    for (const auto &a : all) {
+        if (a.appid == appId) {
+            outInfo = a;
+            return true;
+        }
+    }
+    // Direct fallback check in pkg root
+    std::string dir = std::string(kUserPkgRoot) + "/" + appId;
+    if (readManifestFile(parseCtx, dir, outInfo)) {
+        return true;
+    }
+    return false;
+}
+
+bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,
+                                std::string &outAppId, std::string &outErr) {
+    if (!parseCtx) {
+        outErr = "No JS parser context";
+        return false;
+    }
+    std::string stageDir = std::string(kUserPkgRoot) + "/.installing_" + std::to_string(getpid());
+    rmrf(stageDir);
+    if (!extractZipArchive(amrPath, stageDir, outErr)) {
+        rmrf(stageDir);
+        return false;
+    }
+
+    MiniAppInfo info;
+    if (!readManifestFile(parseCtx, stageDir, info) || info.appid.empty()) {
+        rmrf(stageDir);
+        outErr = "Invalid or missing manifest.json in .amr package";
+        return false;
+    }
+    outAppId = info.appid;
+
+    std::string finalDir = std::string(kUserPkgRoot) + "/" + info.appid;
+    std::string backupDir = finalDir + ".old";
+    rmrf(backupDir);
+    struct stat st{};
+    if (stat(finalDir.c_str(), &st) == 0) {
+        rename(finalDir.c_str(), backupDir.c_str());
+    }
+    if (rename(stageDir.c_str(), finalDir.c_str()) != 0) {
+        if (stat(backupDir.c_str(), &st) == 0) rename(backupDir.c_str(), finalDir.c_str());
+        rmrf(stageDir);
+        outErr = "Failed moving extracted package into " + finalDir;
+        return false;
+    }
+    rmrf(backupDir);
+    mkdirp(std::string(kUserDataRoot) + "/" + info.appid);
+
+    // Update /userdisk/miniapp/data/mini_app/pkg/packages.json
+    ensureDirectoriesAndRegistry(parseCtx);
+    std::string regTxt = readFileText(kUserPackagesJson);
+    JSValue root = JS_ParseJSON(parseCtx, regTxt.c_str(), regTxt.size(), "packages.json");
+    if (!JS_IsObject(root)) {
+        JS_FreeValue(parseCtx, root);
+        root = JS_NewObject(parseCtx);
+    }
+    JSValue arr = JS_GetPropertyStr(parseCtx, root, "packages");
+    if (!JS_IsArray(parseCtx, arr)) {
+        JS_FreeValue(parseCtx, arr);
+        arr = JS_NewArray(parseCtx);
+        JS_SetPropertyStr(parseCtx, root, "packages", JS_DupValue(parseCtx, arr));
+    }
+
+    std::string mfTxt = readFileText(finalDir + "/manifest.json");
+    JSValue mf = JS_ParseJSON(parseCtx, mfTxt.c_str(), mfTxt.size(), "manifest.json");
+
+    uint32_t len = 0;
+    JSValue lv = JS_GetPropertyStr(parseCtx, arr, "length");
+    JS_ToUint32(parseCtx, &len, lv);
+    JS_FreeValue(parseCtx, lv);
+
+    JSValue newEntry = JS_NewObject(parseCtx);
+    JS_SetPropertyStr(parseCtx, newEntry, "appid", JS_NewString(parseCtx, info.appid.c_str()));
+    JS_SetPropertyStr(parseCtx, newEntry, "appName", JS_NewString(parseCtx, info.appName.c_str()));
+    JS_SetPropertyStr(parseCtx, newEntry, "version", JS_NewString(parseCtx, info.version.c_str()));
+    JS_SetPropertyStr(parseCtx, newEntry, "icon", JS_NewString(parseCtx, jsPropStr(parseCtx, mf, "icon", "icon.png").c_str()));
+    JS_SetPropertyStr(parseCtx, newEntry, "path", JS_NewString(parseCtx, finalDir.c_str()));
+    JSValue mfProps = JS_GetPropertyStr(parseCtx, mf, "props");
+    if (JS_IsObject(mfProps)) {
+        JS_SetPropertyStr(parseCtx, newEntry, "props", mfProps);
+    } else {
+        JS_FreeValue(parseCtx, mfProps);
+    }
+
+    bool replaced = false;
+    for (uint32_t i = 0; i < len; ++i) {
+        JSValue it = JS_GetPropertyUint32(parseCtx, arr, i);
+        if (jsPropStr(parseCtx, it, "appid") == info.appid) {
+            JS_SetPropertyUint32(parseCtx, arr, i, JS_DupValue(parseCtx, newEntry));
+            replaced = true;
+            JS_FreeValue(parseCtx, it);
+            break;
+        }
+        JS_FreeValue(parseCtx, it);
+    }
+    if (!replaced) {
+        JS_SetPropertyUint32(parseCtx, arr, len, JS_DupValue(parseCtx, newEntry));
+    }
+    JS_FreeValue(parseCtx, newEntry);
+    JS_FreeValue(parseCtx, mf);
+
+    JSValue outJson = JS_JSONStringify(parseCtx, root, JS_UNDEFINED, JS_NewInt32(parseCtx, 2));
+    const char *cs = JS_ToCString(parseCtx, outJson);
+    if (cs) {
+        writeFileAtomic(kUserPackagesJson, std::string(cs) + "\n");
+        JS_FreeCString(parseCtx, cs);
+    }
+    JS_FreeValue(parseCtx, outJson);
+    JS_FreeValue(parseCtx, arr);
+    JS_FreeValue(parseCtx, root);
+    sync();
+    return true;
+}
+
+bool PackageManager::uninstallApp(JSContext *parseCtx, const std::string &appId, std::string &outErr) {
+    if (appId.empty() || appId.find('/') != std::string::npos || appId.find("..") != std::string::npos) {
+        outErr = "Invalid appID";
+        return false;
+    }
+    std::string pkgDir = std::string(kUserPkgRoot) + "/" + appId;
+    rmrf(pkgDir);
+
+    if (parseCtx) {
+        std::string regTxt = readFileText(kUserPackagesJson);
+        if (!regTxt.empty()) {
+            JSValue root = JS_ParseJSON(parseCtx, regTxt.c_str(), regTxt.size(), "packages.json");
+            if (JS_IsObject(root)) {
+                JSValue arr = JS_GetPropertyStr(parseCtx, root, "packages");
+                if (JS_IsArray(parseCtx, arr)) {
+                    JSValue filtered = JS_NewArray(parseCtx);
+                    uint32_t len = 0, outIdx = 0;
+                    JSValue lv = JS_GetPropertyStr(parseCtx, arr, "length");
+                    JS_ToUint32(parseCtx, &len, lv);
+                    JS_FreeValue(parseCtx, lv);
+                    for (uint32_t i = 0; i < len; ++i) {
+                        JSValue it = JS_GetPropertyUint32(parseCtx, arr, i);
+                        if (jsPropStr(parseCtx, it, "appid") != appId) {
+                            JS_SetPropertyUint32(parseCtx, filtered, outIdx++, it);
+                        } else {
+                            JS_FreeValue(parseCtx, it);
+                        }
+                    }
+                    JS_SetPropertyStr(parseCtx, root, "packages", filtered);
+                    JSValue outJson = JS_JSONStringify(parseCtx, root, JS_UNDEFINED, JS_NewInt32(parseCtx, 2));
+                    const char *cs = JS_ToCString(parseCtx, outJson);
+                    if (cs) {
+                        writeFileAtomic(kUserPackagesJson, std::string(cs) + "\n");
+                        JS_FreeCString(parseCtx, cs);
+                    }
+                    JS_FreeValue(parseCtx, outJson);
+                }
+                JS_FreeValue(parseCtx, arr);
+            }
+            JS_FreeValue(parseCtx, root);
+        }
+    }
+    sync();
+    return true;
+}
+
+// ControlSocketServer
+ControlSocketServer::ControlSocketServer() = default;
+ControlSocketServer::~ControlSocketServer() {
+    stop();
+}
+
+bool ControlSocketServer::start(const std::string &socketPath) {
+    stop();
+    mSocketPath = socketPath;
+    size_t slash = socketPath.rfind('/');
+    if (slash != std::string::npos) mkdirp(socketPath.substr(0, slash));
+    unlink(socketPath.c_str());
+
+    mListenFd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (mListenFd < 0) return false;
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, socketPath.c_str(), sizeof(addr.sun_path) - 1);
+
+    if (bind(mListenFd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+        close(mListenFd);
+        mListenFd = -1;
+        return false;
+    }
+    chmod(socketPath.c_str(), 0666);
+    if (listen(mListenFd, 8) != 0) {
+        close(mListenFd);
+        mListenFd = -1;
+        return false;
+    }
+    return true;
+}
+
+void ControlSocketServer::stop() {
+    if (mListenFd >= 0) {
+        close(mListenFd);
+        mListenFd = -1;
+    }
+    if (!mSocketPath.empty()) {
+        unlink(mSocketPath.c_str());
+        mSocketPath.clear();
+    }
+}
+
+void ControlSocketServer::acceptAndHandle(const CommandHandler &handler) {
+    if (mListenFd < 0) return;
+    for (;;) {
+        int cfd = accept4(mListenFd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (cfd < 0) break;
+
+        struct timeval tv{2, 0};
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        std::string req;
+        char buf[4096];
+        size_t headerEnd = std::string::npos;
+        size_t contentLen = 0;
+        while (req.size() < 65536) {
+            ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, static_cast<size_t>(n));
+            if (headerEnd == std::string::npos) {
+                headerEnd = req.find("\r\n\r\n");
+                if (headerEnd != std::string::npos) {
+                    std::string hdrs = req.substr(0, headerEnd);
+                    for (char &c : hdrs) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+                    size_t clPos = hdrs.find("content-length:");
+                    if (clPos != std::string::npos) {
+                        contentLen = static_cast<size_t>(std::strtoul(hdrs.c_str() + clPos + 15, nullptr, 10));
+                    }
+                }
+            }
+            if (headerEnd != std::string::npos && req.size() >= headerEnd + 4 + contentLen) {
+                break;
+            }
+        }
+
+        std::string method = "GET";
+        std::string path = "/";
+        std::string body;
+        size_t firstLineEnd = req.find("\r\n");
+        if (firstLineEnd != std::string::npos) {
+            std::string firstLine = req.substr(0, firstLineEnd);
+            size_t sp1 = firstLine.find(' ');
+            size_t sp2 = (sp1 != std::string::npos) ? firstLine.find(' ', sp1 + 1) : std::string::npos;
+            if (sp1 != std::string::npos && sp2 != std::string::npos) {
+                method = firstLine.substr(0, sp1);
+                path = firstLine.substr(sp1 + 1, sp2 - sp1 - 1);
+            }
+        }
+        if (headerEnd != std::string::npos) {
+            body = req.substr(headerEnd + 4, contentLen);
+        }
+
+        std::string respJson = handler ? handler(method, path, body) : "{\"code\":-1,\"message\":\"no handler\"}";
+        std::string httpResp =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            "Connection: close\r\n"
+            "Content-Length: " + std::to_string(respJson.size()) + "\r\n\r\n" +
+            respJson;
+        (void)send(cfd, httpResp.data(), httpResp.size(), MSG_NOSIGNAL);
+        close(cfd);
+    }
+}
+
+} // namespace openfalcon

@@ -1,0 +1,10 @@
+{
+  "appName": "OpenPen 桌面",
+  "appid": "openpen-home",
+  "version": "1.0.0",
+  "icon": "",
+  "props": {
+    "addDesktop": false,
+    "supportUnInstall": false
+  }
+}

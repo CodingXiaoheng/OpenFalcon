@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MIT
+#include "openfalcon/power_manager.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <dirent.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace openfalcon {
+
+namespace {
+
+const char *kBacklightPath = "/sys/class/backlight/backlight/brightness";
+const int64_t kDimTimeoutMs = 20000;       // 20s idle -> dim to 12/255
+const int64_t kScreenOffTimeoutMs = 45000; // 45s idle -> 0/255 + 0fps freeze
+const int64_t kPowerHoldMs = 750;
+const int64_t kBackHoldMs = 650;
+
+int64_t nowMonotonicMs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+} // namespace
+
+PowerManager::PowerManager(WlCairoWindow *window, DomBridge *domBridge)
+    : mWindow(window), mDomBridge(domBridge) {}
+
+PowerManager::~PowerManager() {
+    shutdown();
+}
+
+int PowerManager::readBacklight() const {
+    FILE *fp = fopen(kBacklightPath, "r");
+    if (!fp) return 65;
+    int v = 65;
+    if (fscanf(fp, "%d", &v) != 1) v = 65;
+    fclose(fp);
+    return std::clamp(v, 0, 255);
+}
+
+void PowerManager::writeBacklight(int val) {
+    val = std::clamp(val, 0, 255);
+    FILE *fp = fopen(kBacklightPath, "w");
+    if (!fp) return;
+    fprintf(fp, "%d\n", val);
+    fclose(fp);
+}
+
+void PowerManager::init() {
+    int cur = readBacklight();
+    mActiveBrightness = (cur >= 10 && cur <= 255) ? cur : 65;
+    writeBacklight(mActiveBrightness);
+    mLastActivityMs = nowMonotonicMs();
+
+    DIR *d = opendir("/dev/input");
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (strncmp(ent->d_name, "event", 5) != 0) continue;
+        std::string p = std::string("/dev/input/") + ent->d_name;
+        int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+
+        unsigned long evbits = 0;
+        unsigned long absbits = 0;
+        ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), &evbits);
+        ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absbits)), &absbits);
+        // Only attach pure hardware button devices here (touch goes via Wayland seat)
+        if ((evbits & (1UL << EV_KEY)) && !(evbits & (1UL << EV_ABS))) {
+            mEvdevFds.push_back(fd);
+        } else {
+            close(fd);
+        }
+    }
+    closedir(d);
+}
+
+void PowerManager::shutdown() {
+    for (int fd : mEvdevFds) {
+        if (fd >= 0) close(fd);
+    }
+    mEvdevFds.clear();
+}
+
+void PowerManager::appendPollFds(std::vector<struct pollfd> &pfds) const {
+    for (int fd : mEvdevFds) {
+        pfds.push_back(pollfd{fd, POLLIN, 0});
+    }
+}
+
+void PowerManager::notifyUserActivity() {
+    mLastActivityMs = nowMonotonicMs();
+    if (mScreenOff) {
+        setScreenOff(false);
+        return;
+    }
+    if (mDimmed) {
+        mDimmed = false;
+        writeBacklight(mActiveBrightness);
+    }
+}
+
+void PowerManager::setScreenOff(bool off) {
+    if (mScreenOff == off) return;
+    mScreenOff = off;
+    if (off) {
+        mDimmed = false;
+        writeBacklight(0);
+        if (mDomBridge) mDomBridge->dispatchLifecycleAppShow(false);
+    } else {
+        mLastActivityMs = nowMonotonicMs();
+        mDimmed = false;
+        writeBacklight(mActiveBrightness);
+        if (mDomBridge) mDomBridge->dispatchLifecycleAppShow(true);
+        if (mWindow) mWindow->markDirty();
+    }
+}
+
+void PowerManager::setBrightness(int level) {
+    mActiveBrightness = std::clamp(level, 8, 255);
+    mDimmed = false;
+    mLastActivityMs = nowMonotonicMs();
+    if (!mScreenOff) {
+        writeBacklight(mActiveBrightness);
+    }
+}
+
+void PowerManager::executePowerAction(PowerAction action) {
+    switch (action) {
+        case PowerAction::ScreenOff:
+            setScreenOff(true);
+            break;
+        case PowerAction::SwitchStock:
+            sync();
+            if (access("/usr/local/sbin/openpenos-kexec-stock", X_OK) == 0) {
+                (void)system("/usr/local/sbin/openpenos-kexec-stock &");
+            } else if (access("/usr/sbin/openpenos-kexec-stock", X_OK) == 0) {
+                (void)system("/usr/sbin/openpenos-kexec-stock &");
+            } else {
+                // In OpenPenOS dual-boot, regular reboot boots stock unless OpenPenOS trigger is held
+                (void)system("systemctl reboot");
+            }
+            break;
+        case PowerAction::Reboot:
+            sync();
+            (void)system("systemctl reboot");
+            break;
+        case PowerAction::PowerOff:
+            writeBacklight(0);
+            sync();
+            (void)system("systemctl poweroff");
+            break;
+        case PowerAction::Cancel:
+        default:
+            break;
+    }
+}
+
+void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, size_t startIdx) {
+    int64_t now = nowMonotonicMs();
+    for (size_t i = 0; i < mEvdevFds.size() && (startIdx + i) < pfds.size(); ++i) {
+        if (!(pfds[startIdx + i].revents & POLLIN)) continue;
+        struct input_event ev{};
+        while (read(mEvdevFds[i], &ev, sizeof(ev)) == sizeof(ev)) {
+            if (ev.type != EV_KEY) continue;
+            if (ev.value == 2) continue; // kernel key auto-repeat
+
+            int code = ev.code;
+            bool down = (ev.value == 1);
+
+            if (down) {
+                mHeldKeyCode = code;
+                mKeyDownMs = now;
+                mKeyHoldTriggered = false;
+            } else {
+                int64_t heldMs = (mHeldKeyCode == code) ? (now - mKeyDownMs) : 0;
+                bool alreadyHandled = mKeyHoldTriggered;
+                mHeldKeyCode = 0;
+                mKeyHoldTriggered = false;
+                if (alreadyHandled) continue;
+
+                if (code == KEY_POWER) {
+                    if (mWindow && mWindow->isPowerMenuActive()) {
+                        mWindow->closePowerMenu();
+                    } else if (mScreenOff) {
+                        setScreenOff(false);
+                    } else if (heldMs >= kPowerHoldMs) {
+                        mWindow->openPowerMenu([this](PowerAction act) { executePowerAction(act); });
+                    } else {
+                        setScreenOff(true);
+                    }
+                    continue;
+                }
+
+                // Non-power button wakes screen first
+                if (mScreenOff) {
+                    setScreenOff(false);
+                    continue;
+                }
+                notifyUserActivity();
+
+                if (code == KEY_VOLUMEUP || code == KEY_ESC || code == KEY_BACK) {
+                    if (mWindow && mWindow->isPowerMenuActive()) {
+                        mWindow->closePowerMenu();
+                    } else if (mWindow && mWindow->isImeActive()) {
+                        mWindow->closeIme("", true);
+                    } else if (heldMs >= kBackHoldMs) {
+                        if (mGoHomeCb) mGoHomeCb();
+                    } else {
+                        if (!mDomBridge || !mDomBridge->dispatchNavigateBack()) {
+                            if (mGoHomeCb) mGoHomeCb();
+                        }
+                    }
+                } else {
+                    std::string kname = "KEY_" + std::to_string(code);
+                    if (code == KEY_VOLUMEDOWN) kname = "VOLUMEDOWN";
+                    else if (code == KEY_F13) kname = "PEN_TIP";
+                    else if (code == KEY_F14) kname = "PEN_BTN";
+                    if (mDomBridge) mDomBridge->dispatchHardwareKey(kname, 0);
+                }
+            }
+        }
+    }
+}
+
+int64_t PowerManager::checkIdleAndHoldTimers(int64_t nowMs) {
+    int64_t nextWake = -1;
+
+    // Long-press detection while button is still held down
+    if (mHeldKeyCode != 0 && !mKeyHoldTriggered) {
+        int64_t threshold = (mHeldKeyCode == KEY_POWER) ? kPowerHoldMs : kBackHoldMs;
+        int64_t elapsed = nowMs - mKeyDownMs;
+        if (elapsed >= threshold) {
+            mKeyHoldTriggered = true;
+            if (mHeldKeyCode == KEY_POWER) {
+                if (mScreenOff) setScreenOff(false);
+                if (mWindow) {
+                    mWindow->openPowerMenu([this](PowerAction act) { executePowerAction(act); });
+                }
+            } else if (mHeldKeyCode == KEY_VOLUMEUP || mHeldKeyCode == KEY_ESC || mHeldKeyCode == KEY_BACK) {
+                if (!mScreenOff && mGoHomeCb) {
+                    notifyUserActivity();
+                    mGoHomeCb();
+                }
+            }
+        } else {
+            nextWake = threshold - elapsed;
+        }
+    }
+
+    // Screen idle dim / off policy
+    if (!mScreenOff) {
+        int64_t idle = nowMs - mLastActivityMs;
+        if (idle >= kScreenOffTimeoutMs) {
+            setScreenOff(true);
+        } else if (idle >= kDimTimeoutMs) {
+            if (!mDimmed) {
+                mDimmed = true;
+                writeBacklight(std::min(12, mActiveBrightness));
+            }
+            int64_t rem = kScreenOffTimeoutMs - idle;
+            nextWake = (nextWake < 0) ? rem : std::min(nextWake, rem);
+        } else {
+            int64_t rem = kDimTimeoutMs - idle;
+            nextWake = (nextWake < 0) ? rem : std::min(nextWake, rem);
+        }
+    }
+    return nextWake;
+}
+
+} // namespace openfalcon

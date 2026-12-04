@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "openfalcon/dom_node.h"
+
+#include <cairo/cairo.h>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct wl_display;
+struct wl_registry;
+struct wl_compositor;
+struct wl_shm;
+struct wl_buffer;
+struct wl_seat;
+struct wl_pointer;
+struct wl_touch;
+struct wl_surface;
+struct xdg_wm_base;
+struct xdg_surface;
+struct xdg_toplevel;
+
+namespace openfalcon {
+
+struct ShmBuffer {
+    struct wl_buffer *buffer = nullptr;
+    void *data = nullptr;
+    size_t size = 0;
+    int width = 0;
+    int height = 0;
+    int stride = 0;
+    bool busy = false;
+    cairo_surface_t *cairoSurface = nullptr;
+};
+
+enum class TouchPhase : uint8_t {
+    Down = 0,
+    Move = 1,
+    Up = 2
+};
+
+enum class PowerAction : uint8_t {
+    Cancel = 0,
+    ScreenOff = 1,
+    SwitchStock = 2,
+    Reboot = 3,
+    PowerOff = 4
+};
+
+class WlCairoWindow {
+public:
+    using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly)>;
+    using ImeFinishCallback = std::function<void(const std::string &uuid, const std::string &text, bool confirmed)>;
+    using PowerActionCallback = std::function<void(PowerAction action)>;
+    using AsyncWakeCallback = std::function<void()>;
+
+    WlCairoWindow();
+    ~WlCairoWindow();
+
+    bool init(bool x3sStripMode, int logicalW = 800, int logicalH = 254, int stripOffsetY = 113);
+    void shutdown();
+
+    int getDisplayFd() const;
+    bool dispatchPending();
+    void flush();
+
+    void setAppWorkspace(const std::string &workspaceDir);
+    void setTouchCallback(TouchCallback cb) { mTouchCb = std::move(cb); }
+    void setAsyncWakeCallback(AsyncWakeCallback cb) { mAsyncWakeCb = std::move(cb); }
+
+    cairo_t *getMeasureContext() const { return mMeasureCr; }
+    int logicalWidth() const { return mLogicalW; }
+    int logicalHeight() const { return mLogicalH; }
+
+    void markDirty() { mDirty = true; }
+    bool isDirty() const { return mDirty; }
+
+    void showToast(const std::string &msg, int64_t durationMs = 2200);
+    int64_t checkTimers(int64_t nowMs);
+
+    // Pure-black On-Screen Keyboard (IME) for global.startTextEdit & <textarea>/<input>
+    void openIme(const std::string &uuid, const std::string &initialText,
+                 const std::string &placeholder, int maxLen, ImeFinishCallback cb);
+    void closeIme(const std::string &uuid, bool invokeCancel = false);
+    bool isImeActive() const { return mIme.active; }
+
+    // Pure-black Hardware Power Menu
+    void openPowerMenu(PowerActionCallback cb);
+    void closePowerMenu();
+    bool isPowerMenuActive() const { return mPowerMenu.active; }
+
+    // Render active DOM tree + overlays into SHM buffer and present to Wayland
+    void renderAndPresent(DomNode *root);
+
+    // Save current 800x254 logical viewport to PNG
+    bool captureViewportPng(const std::string &outPath, DomNode *root);
+
+    // Image cache management (for miniapp_cli trimImageCache)
+    void trimImageCache();
+    size_t imageCacheCount() const { return mImageCache.size(); }
+
+    // Public Wayland listener hooks
+    void onGlobal(uint32_t name, const char *interface, uint32_t version);
+    void onSeatCapabilities(uint32_t caps);
+    void onSurfaceInput(TouchPhase phase, double sx, double sy);
+
+    struct xdg_wm_base *wmBase() const { return mWmBase; }
+    bool configured() const { return mConfigured; }
+    void setConfigured(bool c) { mConfigured = c; mDirty = true; }
+
+private:
+    bool createShmBuffer(ShmBuffer &buf, int w, int h);
+    void destroyShmBuffer(ShmBuffer &buf);
+    void paintScene(cairo_t *cr, DomNode *root);
+    void paintNode(cairo_t *cr, DomNode *node);
+    void paintImeOverlay(cairo_t *cr);
+    void paintPowerMenuOverlay(cairo_t *cr);
+    void paintToastOverlay(cairo_t *cr);
+
+    bool handleImeTouch(TouchPhase phase, float lx, float ly);
+    bool handlePowerMenuTouch(TouchPhase phase, float lx, float ly);
+
+    cairo_surface_t *resolveImageSurface(const std::string &src, DomNode *ownerNode);
+
+    struct wl_display *mDisplay = nullptr;
+    struct wl_registry *mRegistry = nullptr;
+    struct wl_compositor *mCompositor = nullptr;
+    struct wl_shm *mShm = nullptr;
+    struct wl_seat *mSeat = nullptr;
+    struct wl_pointer *mPointer = nullptr;
+    struct wl_touch *mTouch = nullptr;
+    struct wl_surface *mSurface = nullptr;
+    struct xdg_wm_base *mWmBase = nullptr;
+    struct xdg_surface *mXdgSurface = nullptr;
+    struct xdg_toplevel *mXdgToplevel = nullptr;
+
+    bool mStripMode = true;
+    int mBufW = 800;
+    int mBufH = 480;
+    int mLogicalW = 800;
+    int mLogicalH = 254;
+    int mOffsetY = 113;
+
+    bool mConfigured = false;
+    bool mDirty = true;
+    double mPointerX = 0.0;
+    double mPointerY = 0.0;
+    bool mPointerDown = false;
+
+    ShmBuffer mBuffers[2];
+    int mCurBuf = 0;
+
+    cairo_surface_t *mMeasureSurface = nullptr;
+    cairo_t *mMeasureCr = nullptr;
+
+    std::string mWorkspaceDir;
+    std::unordered_map<std::string, cairo_surface_t *> mImageCache;
+    std::unordered_map<std::string, bool> mPendingDownloads;
+
+    TouchCallback mTouchCb;
+    AsyncWakeCallback mAsyncWakeCb;
+
+    struct ToastState {
+        std::string text;
+        int64_t expireMs = 0;
+    } mToast;
+
+    struct KeyRect {
+        float x, y, w, h;
+        std::string label;
+        std::string action;
+    };
+
+    struct ImeState {
+        bool active = false;
+        std::string uuid;
+        std::string initialText;
+        std::string text;
+        std::string placeholder;
+        int maxLen = -1;
+        int page = 0; // 0 = lower, 1 = upper, 2 = num/sym
+        std::string pressedAction;
+        ImeFinishCallback cb;
+        std::vector<KeyRect> keys;
+    } mIme;
+
+    struct PowerMenuState {
+        bool active = false;
+        PowerActionCallback cb;
+        std::vector<KeyRect> buttons;
+    } mPowerMenu;
+};
+
+} // namespace openfalcon
