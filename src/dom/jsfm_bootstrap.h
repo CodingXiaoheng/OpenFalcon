@@ -628,6 +628,8 @@ static const char *const kPostVueBootstrapJs = R"JS(
   FalconApp.prototype.onHide = function() {};
   FalconApp.prototype.onDestroy = function() {};
   FalconApp.prototype.setBasePage = function(cls) { if (typeof cls === "function") $falcon.Page = cls; };
+  FalconApp.prototype.useDefaultBasePageClass = function(cls) { if (typeof cls === "function") $falcon.Page = cls; };
+  FalconApp.prototype.setViewPort = function(_vp) {};
   FalconApp.prototype.finish = function() { $falcon.finish(); };
 
   function FalconPage(compOrOpts, maybeOpts) {
@@ -812,6 +814,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
     App: FalconApp,
     Page: FalconPage,
     setBasePage: function(cls) {
+      if (typeof cls === "function") $falcon.Page = cls;
+    },
+    useDefaultBasePageClass: function(cls) {
       if (typeof cls === "function") $falcon.Page = cls;
     },
     __AppClazz: null,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/system_jsapis.h"
+#include "openfalcon/device_identity.h"
 #include "openfalcon/power_manager.h"
 
 #include <algorithm>
@@ -8,8 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sstream>
+#include <sys/statvfs.h>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -51,16 +54,7 @@ std::string runCmdCapture(const std::string &cmd) {
 }
 
 std::string readDeviceSerial() {
-    std::string cmdline = readSysLine("/proc/cmdline");
-    for (const char *tag : {"androidboot.serialno=", "serialno="}) {
-        size_t pos = cmdline.find(tag);
-        if (pos != std::string::npos) {
-            pos += strlen(tag);
-            size_t end = cmdline.find(' ', pos);
-            return cmdline.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
-        }
-    }
-    return readSysLine("/sys/firmware/devicetree/base/serial-number", "OPENPENOS-X3S");
+    return queryDeviceSerial();
 }
 
 std::string escapeJson(const std::string &s) {
@@ -283,20 +277,72 @@ JSValue js_global_openPowerMenu(JSContext *, JSValueConst, int, JSValueConst *) 
 // ======================= "systemInfo" module =======================
 JSValue js_sysinfo_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     JSValue obj = JS_NewObject(ctx);
-    std::string sn = readDeviceSerial();
-    std::string mac = readSysLine("/sys/class/net/wlan0/address", "00:00:00:00:00:00");
+    std::string sn = queryDeviceSerial();
+    std::string sku = queryDeviceSku();
+    std::string mac = queryDeviceWifiMac();
     JS_SetPropertyStr(ctx, obj, "sn", JS_NewString(ctx, sn.c_str()));
     JS_SetPropertyStr(ctx, obj, "SN", JS_NewString(ctx, sn.c_str()));
     JS_SetPropertyStr(ctx, obj, "deviceId", JS_NewString(ctx, sn.c_str()));
+    JS_SetPropertyStr(ctx, obj, "uuid", JS_NewString(ctx, sn.c_str()));
     JS_SetPropertyStr(ctx, obj, "mac", JS_NewString(ctx, mac.c_str()));
     JS_SetPropertyStr(ctx, obj, "model", JS_NewString(ctx, "Youdao X3S"));
-    JS_SetPropertyStr(ctx, obj, "sku", JS_NewString(ctx, "x3s_platform"));
+    JS_SetPropertyStr(ctx, obj, "deviceName", JS_NewString(ctx, "Youdao Dictionary Pen X3S"));
+    JS_SetPropertyStr(ctx, obj, "deviceType", JS_NewString(ctx, "Youdao Dictionary Pen X3S"));
+    JS_SetPropertyStr(ctx, obj, "sku", JS_NewString(ctx, sku.c_str()));
+    JS_SetPropertyStr(ctx, obj, "SKU", JS_NewString(ctx, sku.c_str()));
     JS_SetPropertyStr(ctx, obj, "platform", JS_NewString(ctx, "x3s_platform"));
     JS_SetPropertyStr(ctx, obj, "version", JS_NewString(ctx, "OpenPenOS 1.0"));
     JS_SetPropertyStr(ctx, obj, "screenWidth", JS_NewInt32(ctx, 800));
     JS_SetPropertyStr(ctx, obj, "screenHeight", JS_NewInt32(ctx, 254));
     invokeSuccessIfPresent(ctx, argc, argv, obj);
     return obj;
+}
+
+JSValue js_sysinfo_getSNInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewString(ctx, queryDeviceSerial().c_str());
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_sysinfo_getSKU(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewString(ctx, queryDeviceSku().c_str());
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_sysinfo_getMacInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewString(ctx, queryDeviceWifiMac().c_str());
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_sysinfo_getVersion(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewString(ctx, "OpenPenOS 1.0");
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_sysinfo_getDeviceName(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewString(ctx, "Youdao Dictionary Pen X3S");
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_sysinfo_getSystemTime(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue v = JS_NewInt64(ctx, static_cast<int64_t>(std::time(nullptr)) * 1000LL);
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
+}
+
+JSValue js_sysinfo_getAvailableSpace(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    struct statvfs vfs{};
+    int64_t avail = 0;
+    if (statvfs("/userdisk", &vfs) == 0 || statvfs("/", &vfs) == 0) {
+        avail = static_cast<int64_t>(vfs.f_bavail) * static_cast<int64_t>(vfs.f_frsize);
+    }
+    JSValue v = JS_NewInt64(ctx, avail);
+    invokeSuccessIfPresent(ctx, argc, argv, v);
+    return v;
 }
 
 // ======================= "batteryInfo" module =======================
@@ -866,13 +912,49 @@ struct ModSpec {
 };
 static std::unordered_map<std::string, ModSpec> g_modSpecs;
 
+JSValue js_jqsignal_on(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv,
+                       int /*magic*/, JSValue *funcData) {
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_UNDEFINED;
+    JSValueConst args[2] = {funcData[0], argv[0]};
+    return js_global_on(ctx, thisVal, 2, args);
+}
+
+JSValue js_jqsignal_off(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv,
+                        int /*magic*/, JSValue *funcData) {
+    if (argc < 1) {
+        JSValueConst args[1] = {funcData[0]};
+        return js_global_off(ctx, thisVal, 1, args);
+    }
+    JSValueConst args[2] = {funcData[0], argv[0]};
+    return js_global_off(ctx, thisVal, 2, args);
+}
+
+JSValue createJqSignalObject(JSContext *ctx, const char *eventName) {
+    JSValue sig = JS_NewObject(ctx);
+    JSValue evStr = JS_NewString(ctx, eventName);
+    JSValue onFn = JS_NewCFunctionData(ctx, js_jqsignal_on, 1, 0, 1, &evStr);
+    JSValue offFn = JS_NewCFunctionData(ctx, js_jqsignal_off, 1, 0, 1, &evStr);
+    JS_FreeValue(ctx, evStr);
+    JS_SetPropertyStr(ctx, sig, "on", JS_DupValue(ctx, onFn));
+    JS_SetPropertyStr(ctx, sig, "connect", onFn);
+    JS_SetPropertyStr(ctx, sig, "off", JS_DupValue(ctx, offFn));
+    JS_SetPropertyStr(ctx, sig, "disconnect", offFn);
+    return sig;
+}
+
+JSValue js_cmod_alias_ctor(JSContext *ctx, JSValueConst /*thisVal*/, int /*argc*/,
+                           JSValueConst * /*argv*/, int /*magic*/, JSValue *funcData) {
+    return JS_NewObjectProto(ctx, funcData[0]);
+}
+
 int genericCModuleInit(JSContext *c, JSModuleDef *m) {
     JSAtom nameAtom = JS_GetModuleName(c, m);
     const char *mname = JS_AtomToCString(c, nameAtom);
     JS_FreeAtom(c, nameAtom);
     if (!mname) return -1;
-    auto it = g_modSpecs.find(mname);
+    std::string modNameStr(mname);
     JS_FreeCString(c, mname);
+    auto it = g_modSpecs.find(modNameStr);
     if (it == g_modSpecs.end()) return -1;
 
     const ModSpec &spec = it->second;
@@ -882,8 +964,21 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
         JS_SetPropertyStr(c, defObj, spec.list[i].name, JS_DupValue(c, fnVal));
         JS_SetModuleExport(c, m, spec.list[i].name, fnVal);
     }
+    if (modNameStr == "global") {
+        JSValue sig = createJqSignalObject(c, "textEditFinished");
+        JS_SetPropertyStr(c, defObj, "textEditFinished", JS_DupValue(c, sig));
+        JS_SetModuleExport(c, m, "textEditFinished", sig);
+    }
     if (spec.alias) {
-        JS_SetModuleExport(c, m, spec.alias, JS_DupValue(c, defObj));
+        JSValue ctor = JS_NewCFunctionData(c, js_cmod_alias_ctor, 0, 0, 1, &defObj);
+        JS_SetConstructorBit(c, ctor, 1);
+        JS_SetConstructor(c, ctor, defObj);
+        for (size_t i = 0; i < spec.count; ++i) {
+            JSValue prop = JS_GetPropertyStr(c, defObj, spec.list[i].name);
+            JS_SetPropertyStr(c, ctor, spec.list[i].name, prop);
+        }
+        JS_SetPropertyStr(c, defObj, spec.alias, JS_DupValue(c, ctor));
+        JS_SetModuleExport(c, m, spec.alias, ctor);
     }
     JS_SetModuleExport(c, m, "default", defObj);
     return 0;
@@ -897,6 +992,9 @@ JSModuleDef *buildSimpleCModule(JSContext *ctx, const char *modName,
     if (!m) return nullptr;
     for (size_t i = 0; i < N; ++i) {
         JS_AddModuleExport(ctx, m, entries[i].name);
+    }
+    if (strcmp(modName, "global") == 0) {
+        JS_AddModuleExport(ctx, m, "textEditFinished");
     }
     if (extraAlias) JS_AddModuleExport(ctx, m, extraAlias);
     JS_AddModuleExport(ctx, m, "default");
@@ -921,6 +1019,19 @@ JSModuleDef *loadSystemInfoModule(JSContext *ctx, const char *name) {
         {"getSystemInfo", js_sysinfo_get, 1},
         {"getInfo", js_sysinfo_get, 1},
         {"getDeviceInfo", js_sysinfo_get, 1},
+        {"getCommonParams", js_sysinfo_get, 1},
+        {"storeInfo", js_sysinfo_get, 1},
+        {"getSNInfo", js_sysinfo_getSNInfo, 1},
+        {"getUUIDInfo", js_sysinfo_getSNInfo, 1},
+        {"getSKU", js_sysinfo_getSKU, 1},
+        {"getSKUSerial", js_sysinfo_getSKU, 1},
+        {"getSKUCfg", js_sysinfo_getSKU, 1},
+        {"getMacInfo", js_sysinfo_getMacInfo, 1},
+        {"getVersion", js_sysinfo_getVersion, 1},
+        {"getDeviceName", js_sysinfo_getDeviceName, 1},
+        {"getDeviceType", js_sysinfo_getDeviceName, 1},
+        {"getSystemTime", js_sysinfo_getSystemTime, 1},
+        {"getAvailableSpace", js_sysinfo_getAvailableSpace, 1},
     };
     return buildSimpleCModule(ctx, name, kEntries, "SystemInfo");
 }

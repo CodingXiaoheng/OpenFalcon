@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/pkg_manager.h"
+#include "openfalcon/device_identity.h"
 
 #include <zlib.h>
 
@@ -326,8 +327,10 @@ void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
     mkdirp("/userdisk/pstore");
     mkdirp("/userdisk/loli/datas");
     mkdirp("/userdata/cfg");
+    mkdirp("/userdata/pstore");
     mkdirp("/userdata/applog");
     mkdirp("/etc/miniapp/resources");
+    ensureSysConfigFile();
 
     struct stat st{};
     if (stat(kSysCfgJson, &st) != 0) {

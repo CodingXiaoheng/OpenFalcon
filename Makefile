@@ -92,13 +92,13 @@ $(BUILD_DIR)/wl_cairo_window.o: src/renderer/wl_cairo_window.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/dom_bindings.o: src/dom/dom_bindings.cpp src/dom/jsfm_bootstrap.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/pkg_manager.o: src/ipc/pkg_manager.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/pkg_manager.o: src/ipc/pkg_manager.cpp include/openfalcon/device_identity.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/power_manager.o: src/runtime/power_manager.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/system_jsapis.o: src/jsapi/system_jsapis.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/system_jsapis.o: src/jsapi/system_jsapis.cpp include/openfalcon/device_identity.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/main.o: src/runtime/main.cpp | $(BUILD_DIR)
