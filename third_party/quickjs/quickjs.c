@@ -29286,13 +29286,17 @@ static int js_resolve_module(JSContext *ctx, JSModuleDef *m)
         m1 = js_host_resolve_imported_module_atom(ctx, m->module_name,
                                                   rme->module_name,
                                                   rme->attributes);
-        if (!m1)
+        if (!m1) {
+            m->resolved = FALSE;
             return -1;
+        }
         rme->module = m1;
         /* already done in js_host_resolve_imported_module() except if
            the module was loaded with JS_EvalBinary() */
-        if (js_resolve_module(ctx, m1) < 0)
+        if (js_resolve_module(ctx, m1) < 0) {
+            m->resolved = FALSE;
             return -1;
+        }
     }
     return 0;
 }
@@ -29399,7 +29403,7 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
 
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
-        if (js_create_module_function(ctx, rme->module) < 0)
+        if (!rme->module || js_create_module_function(ctx, rme->module) < 0)
             return -1;
     }
 

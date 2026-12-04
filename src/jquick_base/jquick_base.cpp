@@ -273,6 +273,26 @@ int64_t Looper::drainDueTasks() {
     }
 }
 
+void Looper::clearPendingTasks() {
+    if (mWakeEventFd >= 0) {
+        uint64_t val = 0;
+        while (read(mWakeEventFd, &val, sizeof(val)) > 0) {}
+    }
+    std::deque<ScheduledTask> drained;
+    jquick_mutex_lock(mQueueMutex);
+    auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
+    if (q) {
+        drained.swap(q->tasks);
+    }
+    jquick_mutex_unlock(mQueueMutex);
+
+    for (auto &st : drained) {
+        if (st.task) {
+            st.task->tryCleanup();
+        }
+    }
+}
+
 Handler::Handler()
     : mLooper(tls_looper),
       mMutex(jquick_mutex_create()),

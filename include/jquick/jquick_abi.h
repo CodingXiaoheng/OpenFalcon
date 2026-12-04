@@ -178,6 +178,7 @@ public:
     int getWakeFd() const { return mWakeEventFd; }
     void enqueueAt(Task *task, int64_t due_ms, int what);
     int64_t drainDueTasks(); // executes due tasks and returns ms until next timer (-1 if empty)
+    void clearPendingTasks();
 };
 
 class Handler : public REF_BASE {
@@ -217,6 +218,18 @@ struct RuntimeOpaque {
     sp<Looper> mainLooper;
     sp<Handler> mainHandlerSp;
 };
+
+enum LifecycleState : int {
+    LifecycleOnCreate = 0,
+    LifecycleOnLaunch = 1,
+    LifecycleOnShow = 2,
+    LifecycleOnHide = 3,
+    LifecycleOnDestroy = 4,
+};
+
+using AppLifecycleCallback = void (*)(LifecycleState, const std::string &);
+void registerAppLifecycle(AppLifecycleCallback cb);
+void notifyAppLifecycle(LifecycleState state, const std::string &appid);
 
 std::string getAppid(JSContext *ctx);
 std::string getDataDir(JSContext *ctx);

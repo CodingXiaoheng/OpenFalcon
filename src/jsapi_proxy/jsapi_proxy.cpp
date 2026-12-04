@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_abi.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <dlfcn.h>
 #include <map>
 #include <mutex>
+#include <vector>
 
 namespace {
 std::mutex g_cmod_mutex;
 std::map<std::string, JQuickCModuleLoaderFn> g_cmod_loaders;
+std::mutex g_lifecycle_mutex;
+std::vector<JQuick::AppLifecycleCallback> g_lifecycle_cbs;
 } // namespace
 
 extern "C" void registerCModuleLoader(const char *module_name, JQuickCModuleLoaderFn loader) {
@@ -34,6 +38,25 @@ static std::string readGlobalStrProp(JSContext *ctx, const char *prop_name) {
     JS_FreeValue(ctx, val);
     JS_FreeValue(ctx, global);
     return out;
+}
+
+void registerAppLifecycle(AppLifecycleCallback cb) {
+    if (!cb) return;
+    std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+    if (std::find(g_lifecycle_cbs.begin(), g_lifecycle_cbs.end(), cb) == g_lifecycle_cbs.end()) {
+        g_lifecycle_cbs.push_back(cb);
+    }
+}
+
+void notifyAppLifecycle(LifecycleState state, const std::string &appid) {
+    std::vector<AppLifecycleCallback> copy;
+    {
+        std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+        copy = g_lifecycle_cbs;
+    }
+    for (auto fn : copy) {
+        if (fn) fn(state, appid);
+    }
 }
 
 std::string getAppid(JSContext *ctx) {
