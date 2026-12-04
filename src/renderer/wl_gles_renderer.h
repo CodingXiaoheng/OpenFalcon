@@ -36,6 +36,7 @@ public:
     int64_t lastFrameUs() const { return mLastFrameUs; }
 
     void clearCaches();
+    void setWorkspaceDir(const std::string &ws) { mWorkspaceDir = ws; }
 
     void renderAndPresent(DomNode *root,
                           bool stripMode,
@@ -95,6 +96,7 @@ private:
         int w = 0;
         int h = 0;
         uint32_t gen = 0;
+        uintptr_t surfacePtr = 0;
     };
 
     void renderTargetPass(int targetW,
@@ -196,6 +198,7 @@ private:
     int mToastOverlayW = 0;
     int mToastOverlayH = 0;
     std::string mToastOverlaySig;
+    std::string mWorkspaceDir;
 };
 
 } // namespace openfalcon

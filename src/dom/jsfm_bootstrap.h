@@ -782,6 +782,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
   FalconApp.prototype.useDefaultBasePageClass = function(cls) { if (typeof cls === "function") $falcon.Page = cls; };
   FalconApp.prototype.setViewPort = function(_vp) {};
   FalconApp.prototype.finish = function() { $falcon.finish(); };
+  FalconApp.prototype.closeApp = function() { $falcon.closeApp(); };
 
   function FalconPage(compOrOpts, maybeOpts) {
     if (compOrOpts && (compOrOpts.render || compOrOpts._compiled || compOrOpts.methods || compOrOpts.template)) {
@@ -934,6 +935,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
         try { fn.call(p.$vm, arg); } catch (e) { g.console.error("vm.onShow err:", e); }
       }
     }
+    try { p.emit("show", arg); } catch (_) {}
   }
   function callPageHide(p) {
     if (!p) return;
@@ -944,6 +946,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
         try { fn.call(p.$vm); } catch (_) {}
       }
     }
+    try { p.emit("hide"); } catch (_) {}
   }
   function callPageUnload(p) {
     if (!p) return;
@@ -954,6 +957,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
         try { fn.call(p.$vm); } catch (_) {}
       }
     }
+    try { p.emit("unload"); } catch (_) {}
   }
 
   async function openPageInternal(rawUrl, extraOpts, replaceTop) {
@@ -1178,6 +1182,12 @@ static const char *const kPostVueBootstrapJs = R"JS(
         return;
       }
       __of_exit_app();
+    },
+    closeApp: function() {
+      __of_close_app();
+    },
+    exitApp: function() {
+      __of_close_app();
     },
     getCurrentPages: function() {
       return pageStack.slice();

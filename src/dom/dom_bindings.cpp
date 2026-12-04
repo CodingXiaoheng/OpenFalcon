@@ -7,18 +7,30 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <map>
-#include <set>
+#include <mutex>
 #include <sys/stat.h>
 
 namespace openfalcon {
 
 namespace {
 
-static DomBridge *g_activeBridge = nullptr;
-static std::string g_storageFilePath;
-static std::map<std::string, std::string> g_kvStore;
-static std::set<int> g_cancelledTimers;
+std::mutex g_bridgeRegistryMutex;
+std::unordered_map<JSContext *, DomBridge *> g_bridgeRegistry;
+
+void registerBridgeContext(JSContext *ctx, DomBridge *bridge) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
+    g_bridgeRegistry[ctx] = bridge;
+}
+
+void unregisterBridgeContext(JSContext *ctx, DomBridge *bridge) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
+    auto it = g_bridgeRegistry.find(ctx);
+    if (it != g_bridgeRegistry.end() && it->second == bridge) {
+        g_bridgeRegistry.erase(it);
+    }
+}
 
 void drainPendingMicrotasks(JSContext *ctx) {
     if (!ctx) return;
@@ -52,82 +64,6 @@ std::string jsonEscape(const std::string &s) {
     return out;
 }
 
-static bool g_kvDirty = false;
-static bool g_kvFlushScheduled = false;
-
-void saveKvStore() {
-    if (g_storageFilePath.empty()) return;
-    std::string tmp = g_storageFilePath + ".tmp";
-    FILE *fp = fopen(tmp.c_str(), "wb");
-    if (!fp) return;
-    fputs("{\n", fp);
-    size_t idx = 0;
-    for (const auto &kv : g_kvStore) {
-        fprintf(fp, "  \"%s\": \"%s\"%s\n",
-                jsonEscape(kv.first).c_str(),
-                jsonEscape(kv.second).c_str(),
-                (++idx < g_kvStore.size()) ? "," : "");
-    }
-    fputs("}\n", fp);
-    fclose(fp);
-    rename(tmp.c_str(), g_storageFilePath.c_str());
-    g_kvDirty = false;
-}
-
-void flushKvStoreNow() {
-    g_kvFlushScheduled = false;
-    if (g_kvDirty) {
-        saveKvStore();
-    }
-}
-
-void scheduleKvFlush(JSContext *ctx) {
-    g_kvDirty = true;
-    if (g_kvFlushScheduled || !ctx) return;
-    auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
-    if (!looper.get()) {
-        flushKvStoreNow();
-        return;
-    }
-    g_kvFlushScheduled = true;
-    class FlushKvTask : public JQuick::Task {
-    public:
-        void run() override { flushKvStoreNow(); }
-    };
-    looper->enqueueAt(new FlushKvTask(), jquick_get_current_time() + 300, 0);
-}
-
-void loadKvStore(JSContext *ctx, const std::string &path) {
-    flushKvStoreNow();
-    g_kvStore.clear();
-    g_kvDirty = false;
-    g_kvFlushScheduled = false;
-    g_storageFilePath = path;
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return;
-    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (content.empty() || !ctx) return;
-    JSValue parsed = JS_ParseJSON(ctx, content.c_str(), content.size(), "<kv>");
-    if (JS_IsObject(parsed)) {
-        JSPropertyEnum *tab = nullptr;
-        uint32_t len = 0;
-        if (JS_GetOwnPropertyNames(ctx, &tab, &len, parsed, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
-            for (uint32_t i = 0; i < len; ++i) {
-                const char *k = JS_AtomToCString(ctx, tab[i].atom);
-                JSValue v = JS_GetProperty(ctx, parsed, tab[i].atom);
-                const char *vs = JS_ToCString(ctx, v);
-                if (k && vs) g_kvStore[k] = vs;
-                if (vs) JS_FreeCString(ctx, vs);
-                if (k) JS_FreeCString(ctx, k);
-                JS_FreeValue(ctx, v);
-                JS_FreeAtom(ctx, tab[i].atom);
-            }
-            js_free(ctx, tab);
-        }
-    }
-    JS_FreeValue(ctx, parsed);
-}
-
 void mkdirsRecursive(const std::string &dir) {
     std::string cur;
     for (size_t i = 0; i < dir.size(); ++i) {
@@ -150,9 +86,9 @@ public:
         : mCtx(ctx), mTimerId(id), mIntervalMs(ms), mRepeat(repeat) {}
 
     void run() override {
-        if (!g_activeBridge || g_activeBridge->context() != mCtx) return;
-        if (g_cancelledTimers.count(mTimerId)) {
-            g_cancelledTimers.erase(mTimerId);
+        DomBridge *bridge = DomBridge::fromContext(mCtx);
+        if (!bridge) return;
+        if (bridge->consumeCancelledTimer(mTimerId)) {
             return;
         }
         JSValue global = JS_GetGlobalObject(mCtx);
@@ -167,14 +103,14 @@ public:
         JS_FreeValue(mCtx, fn);
         JS_FreeValue(mCtx, global);
 
-        if (mRepeat && !g_cancelledTimers.count(mTimerId)) {
+        bridge = DomBridge::fromContext(mCtx);
+        if (!bridge) return;
+        if (mRepeat && !bridge->consumeCancelledTimer(mTimerId)) {
             auto looper = JQuick::getJSLooper(JS_GetRuntime(mCtx));
             if (looper.get()) {
                 looper->enqueueAt(new JsTimerTask(mCtx, mTimerId, mIntervalMs, true),
                                   jquick_get_current_time() + mIntervalMs, mTimerId);
             }
-        } else {
-            g_cancelledTimers.erase(mTimerId);
         }
     }
 };
@@ -190,11 +126,13 @@ JSValue js_of_log(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
 }
 
 JSValue js_of_schedule_timer(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_UNDEFINED;
     int32_t id = 0, ms = 0;
     JS_ToInt32(ctx, &id, argv[0]);
     JS_ToInt32(ctx, &ms, argv[1]);
     bool repeat = argc > 2 && JS_ToBool(ctx, argv[2]);
-    g_cancelledTimers.erase(id);
+    bridge->uncancelTimer(id);
     auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
     if (looper.get()) {
         looper->enqueueAt(new JsTimerTask(ctx, id, std::max(0, ms), repeat),
@@ -204,25 +142,29 @@ JSValue js_of_schedule_timer(JSContext *ctx, JSValueConst, int argc, JSValueCons
 }
 
 JSValue js_of_cancel_timer(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    if (id > 0) g_cancelledTimers.insert(id);
+    if (id > 0) bridge->cancelTimer(id);
     return JS_UNDEFINED;
 }
 
 JSValue js_of_create_node(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_NewInt32(ctx, 0);
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_NewInt32(ctx, 0);
     const char *tag = JS_ToCString(ctx, argv[0]);
-    int id = g_activeBridge->createNode(tag ? tag : "div");
+    int id = bridge->createNode(tag ? tag : "div");
     if (tag) JS_FreeCString(ctx, tag);
     return JS_NewInt32(ctx, id);
 }
 
 JSValue js_of_create_text(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_NewInt32(ctx, 0);
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_NewInt32(ctx, 0);
     const char *txt = JS_ToCString(ctx, argv[0]);
-    int id = g_activeBridge->createNode("#text");
-    if (DomNode *n = g_activeBridge->getNode(id)) {
+    int id = bridge->createNode("#text");
+    if (DomNode *n = bridge->getNode(id)) {
         n->text = txt ? txt : "";
         n->invalidateTextCache();
     }
@@ -231,10 +173,11 @@ JSValue js_of_create_text(JSContext *ctx, JSValueConst, int, JSValueConst *argv)
 }
 
 JSValue js_of_create_comment(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_NewInt32(ctx, 0);
-    int id = g_activeBridge->createNode("#comment");
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_NewInt32(ctx, 0);
+    int id = bridge->createNode("#comment");
     const char *txt = JS_ToCString(ctx, argv[0]);
-    if (DomNode *n = g_activeBridge->getNode(id)) {
+    if (DomNode *n = bridge->getNode(id)) {
         n->text = txt ? txt : "";
     }
     if (txt) JS_FreeCString(ctx, txt);
@@ -242,14 +185,15 @@ JSValue js_of_create_comment(JSContext *ctx, JSValueConst, int, JSValueConst *ar
 }
 
 JSValue js_of_insert_before(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_UNDEFINED;
     int32_t pid = 0, cid = 0, rid = 0;
     JS_ToInt32(ctx, &pid, argv[0]);
     JS_ToInt32(ctx, &cid, argv[1]);
     JS_ToInt32(ctx, &rid, argv[2]);
-    DomNode *p = g_activeBridge->getNode(pid);
-    DomNode *c = g_activeBridge->getNode(cid);
-    DomNode *r = rid > 0 ? g_activeBridge->getNode(rid) : nullptr;
+    DomNode *p = bridge->getNode(pid);
+    DomNode *c = bridge->getNode(cid);
+    DomNode *r = rid > 0 ? bridge->getNode(rid) : nullptr;
     if (!p || !c) return JS_UNDEFINED;
 
     if (c->parent) {
@@ -268,32 +212,34 @@ JSValue js_of_insert_before(JSContext *ctx, JSValueConst, int, JSValueConst *arg
     }
     p->textCacheValid = false;
     c->markLayoutDirty();
-    g_activeBridge->window()->markDirty();
+    bridge->markWindowDirty();
     return JS_UNDEFINED;
 }
 
 JSValue js_of_remove_child(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_UNDEFINED;
     int32_t pid = 0, cid = 0;
     JS_ToInt32(ctx, &pid, argv[0]);
     JS_ToInt32(ctx, &cid, argv[1]);
-    DomNode *p = g_activeBridge->getNode(pid);
-    DomNode *c = g_activeBridge->getNode(cid);
+    DomNode *p = bridge->getNode(pid);
+    DomNode *c = bridge->getNode(cid);
     if (p && c) {
         p->children.erase(std::remove(p->children.begin(), p->children.end(), c), p->children.end());
         if (c->parent == p) c->parent = nullptr;
         p->textCacheValid = false;
         p->markLayoutDirty();
-        g_activeBridge->window()->markDirty();
+        bridge->markWindowDirty();
     }
     return JS_UNDEFINED;
 }
 
 JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    DomNode *n = g_activeBridge->getNode(id);
+    DomNode *n = bridge->getNode(id);
     if (!n) return JS_UNDEFINED;
     const char *k = JS_ToCString(ctx, argv[1]);
     const char *v = JS_ToCString(ctx, argv[2]);
@@ -324,7 +270,7 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
                     n->invalidateTextCache();
                     n->markLayoutDirty();
                 }
-                g_activeBridge->window()->markDirty();
+                bridge->markWindowDirty();
             }
         }
     }
@@ -334,10 +280,11 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
 }
 
 JSValue js_of_set_text(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    DomNode *n = g_activeBridge->getNode(id);
+    DomNode *n = bridge->getNode(id);
     if (!n) return JS_UNDEFINED;
     const char *t = JS_ToCString(ctx, argv[1]);
     std::string nextTxt(t ? t : "");
@@ -346,33 +293,34 @@ JSValue js_of_set_text(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
         n->text = std::move(nextTxt);
         n->invalidateTextCache();
         n->markLayoutDirty();
-        g_activeBridge->window()->markDirty();
+        bridge->markWindowDirty();
     }
     return JS_UNDEFINED;
 }
 
 JSValue js_of_apply_cached_style(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (!g_activeBridge || argc < 2) return JS_FALSE;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 2) return JS_FALSE;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
     const char *ck = JS_ToCString(ctx, argv[1]);
     if (!ck) return JS_FALSE;
-    bool hit = g_activeBridge->applyCachedStyle(id, ck);
+    bool hit = bridge->applyCachedStyle(id, ck);
     JS_FreeCString(ctx, ck);
     return JS_NewBool(ctx, hit);
 }
 
 JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (!g_activeBridge || argc < 2) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 2) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    DomNode *n = g_activeBridge->getNode(id);
+    DomNode *n = bridge->getNode(id);
     if (!n || !JS_IsObject(argv[1])) return JS_UNDEFINED;
 
     ComputedStyle fresh;
-    // Scrollable containers default to column flex; text nodes inherit sensible defaults
-    float vw = static_cast<float>(g_activeBridge->window()->logicalWidth());
-    float vh = static_cast<float>(g_activeBridge->window()->logicalHeight());
+    float vw = static_cast<float>(bridge->window()->logicalWidth());
+    float vh = static_cast<float>(bridge->window()->logicalHeight());
 
     JSPropertyEnum *tab = nullptr;
     uint32_t len = 0;
@@ -395,7 +343,7 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
     if (argc >= 3 && JS_IsString(argv[2])) {
         const char *ck = JS_ToCString(ctx, argv[2]);
         if (ck && ck[0]) {
-            g_activeBridge->storeCachedStyle(ck, fresh);
+            bridge->storeCachedStyle(ck, fresh);
         }
         if (ck) JS_FreeCString(ctx, ck);
     }
@@ -408,15 +356,16 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
     }
     n->style = fresh;
     n->markLayoutDirty();
-    g_activeBridge->window()->markDirty();
+    bridge->markWindowDirty();
     return JS_UNDEFINED;
 }
 
 JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    DomNode *n = g_activeBridge->getNode(id);
+    DomNode *n = bridge->getNode(id);
     if (!n) return JS_UNDEFINED;
     const char *t = JS_ToCString(ctx, argv[1]);
     bool en = JS_ToBool(ctx, argv[2]);
@@ -427,17 +376,17 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
         else if (strcmp(t, "input") == 0 || strcmp(t, "change") == 0) n->hasEventInput = en;
         else if (strcmp(t, "appear") == 0) {
             n->hasEventAppear = en;
-            g_activeBridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
-            if (en) g_activeBridge->window()->markDirty();
+            bridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
+            if (en) bridge->markWindowDirty();
         } else if (strcmp(t, "disappear") == 0) {
             n->hasEventDisappear = en;
-            g_activeBridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
+            bridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
         } else if (strcmp(t, "load") == 0) {
             n->hasEventLoad = en;
-            if (en) g_activeBridge->window()->markDirty();
+            if (en) bridge->markWindowDirty();
         } else if (strcmp(t, "error") == 0) {
             n->hasEventError = en;
-            if (en) g_activeBridge->window()->markDirty();
+            if (en) bridge->markWindowDirty();
         } else if (strcmp(t, "loadmore") == 0) {
             n->hasEventLoadmore = en;
         }
@@ -447,10 +396,11 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
 }
 
 JSValue js_of_get_rect(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    if (g_activeBridge) g_activeBridge->ensureLayout();
-    DomNode *n = g_activeBridge ? g_activeBridge->getNode(id) : nullptr;
+    if (bridge) bridge->ensureLayout();
+    DomNode *n = bridge ? bridge->getNode(id) : nullptr;
     JSValue obj = JS_NewObject(ctx);
     float x = 0, y = 0, w = 0, h = 0;
     if (n) {
@@ -480,52 +430,46 @@ JSValue js_of_get_rect(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
 JSValue js_of_set_active_root(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    if (g_activeBridge) g_activeBridge->setActiveRoot(id);
+    if (DomBridge *bridge = DomBridge::fromContext(ctx)) {
+        bridge->setActiveRoot(id);
+    }
     return JS_UNDEFINED;
 }
 
 JSValue js_of_scroll_to_node(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (!g_activeBridge || argc < 1) return JS_FALSE;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 1) return JS_FALSE;
     int32_t id = 0;
     double offset = 0.0;
     JS_ToInt32(ctx, &id, argv[0]);
     if (argc > 1) JS_ToFloat64(ctx, &offset, argv[1]);
-    return JS_NewBool(ctx, g_activeBridge->scrollToNode(id, static_cast<float>(offset)));
+    return JS_NewBool(ctx, bridge->scrollToNode(id, static_cast<float>(offset)));
 }
 
-struct CanvasDrawState {
-    ColorRGBA fill{1, 1, 1, 1};
-    ColorRGBA stroke{1, 1, 1, 1};
-    double lineWidth = 1.0;
-    double fontSize = 18.0;
-    double alpha = 1.0;
-    cairo_t *cr = nullptr;
-};
-static std::unordered_map<int, CanvasDrawState> g_canvasStates;
-
 JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (!g_activeBridge || argc < 2) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 2) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
-    DomNode *n = g_activeBridge->getNode(id);
+    DomNode *n = bridge->getNode(id);
     if (!n) return JS_UNDEFINED;
 
     int cw = n->attrs.count("width") ? std::max(1, std::atoi(n->attrs["width"].c_str()))
                                      : std::max(1, static_cast<int>(n->layout.w > 0 ? n->layout.w : 300));
     int ch = n->attrs.count("height") ? std::max(1, std::atoi(n->attrs["height"].c_str()))
                                       : std::max(1, static_cast<int>(n->layout.h > 0 ? n->layout.h : 150));
+    DomBridge::CanvasDrawState &st = bridge->canvasState(id);
     if (!n->canvasSurface ||
         cairo_image_surface_get_width(n->canvasSurface) != cw ||
         cairo_image_surface_get_height(n->canvasSurface) != ch) {
-        if (g_canvasStates[id].cr) {
-            cairo_destroy(g_canvasStates[id].cr);
-            g_canvasStates[id].cr = nullptr;
+        if (st.cr) {
+            cairo_destroy(st.cr);
+            st.cr = nullptr;
         }
         if (n->canvasSurface) cairo_surface_destroy(n->canvasSurface);
         n->canvasSurface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cw, ch);
-        g_canvasStates[id].cr = cairo_create(n->canvasSurface);
+        st.cr = cairo_create(n->canvasSurface);
     }
-    CanvasDrawState &st = g_canvasStates[id];
     cairo_t *cr = st.cr;
     const char *op = JS_ToCString(ctx, argv[1]);
     if (!op) return JS_UNDEFINED;
@@ -564,20 +508,20 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         cairo_fill(cr);
         cairo_restore(cr);
         ++n->canvasGen;
-        g_activeBridge->window()->markDirty();
+        bridge->markWindowDirty();
     } else if (strcmp(op, "fillRect") == 0) {
         cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
         cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
         cairo_fill(cr);
         ++n->canvasGen;
-        g_activeBridge->window()->markDirty();
+        bridge->markWindowDirty();
     } else if (strcmp(op, "strokeRect") == 0) {
         cairo_set_source_rgba(cr, st.stroke.r, st.stroke.g, st.stroke.b, st.stroke.a * st.alpha);
         cairo_set_line_width(cr, st.lineWidth);
         cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
         cairo_stroke(cr);
         ++n->canvasGen;
-        g_activeBridge->window()->markDirty();
+        bridge->markWindowDirty();
     } else if (strcmp(op, "beginPath") == 0) {
         cairo_new_path(cr);
     } else if (strcmp(op, "closePath") == 0) {
@@ -595,13 +539,13 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
         cairo_fill(cr);
         ++n->canvasGen;
-        g_activeBridge->window()->markDirty();
+        bridge->markWindowDirty();
     } else if (strcmp(op, "stroke") == 0) {
         cairo_set_source_rgba(cr, st.stroke.r, st.stroke.g, st.stroke.b, st.stroke.a * st.alpha);
         cairo_set_line_width(cr, st.lineWidth);
         cairo_stroke(cr);
         ++n->canvasGen;
-        g_activeBridge->window()->markDirty();
+        bridge->markWindowDirty();
     } else if (strcmp(op, "fillText") == 0 && argc >= 5) {
         const char *txt = JS_ToCString(ctx, argv[2]);
         if (txt) {
@@ -612,7 +556,7 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
             cairo_show_text(cr, txt);
             JS_FreeCString(ctx, txt);
             ++n->canvasGen;
-            g_activeBridge->window()->markDirty();
+            bridge->markWindowDirty();
         }
     }
     JS_FreeCString(ctx, op);
@@ -620,24 +564,24 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
 }
 
 JSValue js_of_storage_get(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_NULL;
     const char *k = JS_ToCString(ctx, argv[0]);
     if (!k) return JS_NULL;
-    auto it = g_kvStore.find(k);
+    bool found = false;
+    std::string val = bridge->storageGet(k, found);
     JS_FreeCString(ctx, k);
-    if (it == g_kvStore.end()) return JS_NULL;
-    return JS_NewString(ctx, it->second.c_str());
+    if (!found) return JS_NULL;
+    return JS_NewString(ctx, val.c_str());
 }
 
 JSValue js_of_storage_set(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_UNDEFINED;
     const char *k = JS_ToCString(ctx, argv[0]);
     const char *v = JS_ToCString(ctx, argv[1]);
     if (k) {
-        std::string valStr(v ? v : "");
-        auto it = g_kvStore.find(k);
-        if (it == g_kvStore.end() || it->second != valStr) {
-            g_kvStore[k] = std::move(valStr);
-            scheduleKvFlush(ctx);
-        }
+        bridge->storageSet(k, v ? v : "");
     }
     if (k) JS_FreeCString(ctx, k);
     if (v) JS_FreeCString(ctx, v);
@@ -645,42 +589,44 @@ JSValue js_of_storage_set(JSContext *ctx, JSValueConst, int, JSValueConst *argv)
 }
 
 JSValue js_of_storage_remove(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return JS_UNDEFINED;
     const char *k = JS_ToCString(ctx, argv[0]);
     if (k) {
-        if (g_kvStore.erase(k) > 0) {
-            scheduleKvFlush(ctx);
-        }
+        bridge->storageRemove(k);
         JS_FreeCString(ctx, k);
     }
     return JS_UNDEFINED;
 }
 
 JSValue js_of_storage_clear(JSContext *ctx, JSValueConst, int, JSValueConst *) {
-    if (!g_kvStore.empty()) {
-        g_kvStore.clear();
-        scheduleKvFlush(ctx);
+    if (DomBridge *bridge = DomBridge::fromContext(ctx)) {
+        bridge->storageClear();
     }
     return JS_UNDEFINED;
 }
 
 JSValue js_of_show_toast(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || !bridge->isForeground()) return JS_UNDEFINED;
     const char *msg = JS_ToCString(ctx, argv[0]);
     int32_t dur = 2200;
     if (argc > 1) JS_ToInt32(ctx, &dur, argv[1]);
     if (msg) {
-        g_activeBridge->window()->showToast(msg, dur);
+        bridge->window()->showToast(msg, dur);
         JS_FreeCString(ctx, msg);
     }
     return JS_UNDEFINED;
 }
 
 JSValue js_of_is_ime_active(JSContext *ctx, JSValueConst, int, JSValueConst *) {
-    return JS_NewBool(ctx, g_activeBridge && g_activeBridge->window()->isImeActive());
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    return JS_NewBool(ctx, bridge && bridge->isForeground() && bridge->window()->isImeActive());
 }
 
 JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (!g_activeBridge || argc < 4) return JS_UNDEFINED;
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || !bridge->isForeground() || argc < 4) return JS_UNDEFINED;
     int32_t nid = 0, maxLen = -1;
     JS_ToInt32(ctx, &nid, argv[0]);
     const char *val = JS_ToCString(ctx, argv[1]);
@@ -692,13 +638,14 @@ JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueCo
     if (val) JS_FreeCString(ctx, val);
     if (ph) JS_FreeCString(ctx, ph);
 
-    g_activeBridge->window()->openIme(
+    bridge->window()->openIme(
         "dom-ime-" + std::to_string(nid), initVal, placeholder, maxLen,
         [ctx, nid](const std::string &, const std::string &finalText, bool confirmed) {
-            if (!confirmed || !g_activeBridge || g_activeBridge->context() != ctx) return;
-            if (DomNode *n = g_activeBridge->getNode(nid)) {
+            DomBridge *b = DomBridge::fromContext(ctx);
+            if (!confirmed || !b) return;
+            if (DomNode *n = b->getNode(nid)) {
                 n->attrs["value"] = finalText;
-                g_activeBridge->window()->markDirty();
+                b->markWindowDirty();
             }
             JSValue global = JS_GetGlobalObject(ctx);
             JSValue fn = JS_GetPropertyStr(ctx, global, "__of_dispatch_dom_event");
@@ -727,6 +674,7 @@ JSValue js_of_open_element_ime(JSContext *ctx, JSValueConst, int argc, JSValueCo
 }
 
 JSValue js_of_require_jsapi(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
     const char *name = JS_ToCString(ctx, argv[0]);
     if (!name || !name[0]) {
         if (name) JS_FreeCString(ctx, name);
@@ -735,8 +683,9 @@ JSValue js_of_require_jsapi(JSContext *ctx, JSValueConst, int, JSValueConst *arg
     std::string modName(name);
     JS_FreeCString(ctx, name);
 
-    // Only attempt import if registered in CModuleLoader
-    if (!JQuick::findCModuleLoader(modName.c_str())) {
+    JQuickCModuleLoaderFn loader = bridge ? bridge->findCModuleLoader(modName) : nullptr;
+    if (!loader) loader = JQuick::findCModuleLoader(modName.c_str());
+    if (!loader) {
         return JS_UNDEFINED;
     }
 
@@ -773,26 +722,13 @@ JSValue js_of_require_jsapi(JSContext *ctx, JSValueConst, int, JSValueConst *arg
 }
 
 JSValue js_of_launch_app(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
     const char *appId = argc > 0 ? JS_ToCString(ctx, argv[0]) : nullptr;
     const char *page = argc > 1 ? JS_ToCString(ctx, argv[1]) : nullptr;
     bool ok = false;
-    if (g_activeBridge && appId) {
-        // Defer cross-app switch onto Looper so current JS stack unwinds cleanly!
+    if (bridge && appId) {
         std::string aid(appId);
         std::string pg(page ? page : "index");
-        auto *bridge = g_activeBridge;
-        class SwitchAppTask : public JQuick::Task {
-        public:
-            DomBridge *b;
-            std::string a, p;
-            SwitchAppTask(DomBridge *br, std::string ai, std::string pg_)
-                : b(br), a(std::move(ai)), p(std::move(pg_)) {}
-            void run() override {
-                // Invoked outside JS stack via main runtime callback
-            }
-        };
-        (void)bridge;
-        // Signal via global property read by RuntimeHost after draining JS
         JSValue global = JS_GetGlobalObject(ctx);
         JSValue req = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, req, "appId", JS_NewString(ctx, aid.c_str()));
@@ -813,7 +749,21 @@ JSValue js_of_exit_app(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     return JS_UNDEFINED;
 }
 
+JSValue js_of_close_app(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "__of_pending_close", JS_TRUE);
+    JS_FreeValue(ctx, global);
+    return JS_UNDEFINED;
+}
+
 } // namespace
+
+DomBridge *DomBridge::fromContext(JSContext *ctx) {
+    if (!ctx) return nullptr;
+    std::lock_guard<std::mutex> lk(g_bridgeRegistryMutex);
+    auto it = g_bridgeRegistry.find(ctx);
+    return (it != g_bridgeRegistry.end()) ? it->second : nullptr;
+}
 
 DomBridge::DomBridge(WlCairoWindow *window) : mWindow(window) {}
 
@@ -821,14 +771,174 @@ DomBridge::~DomBridge() {
     detachContext();
 }
 
+void DomBridge::setForeground(bool fg) {
+    mIsForeground = fg;
+    if (!fg) {
+        mPointerDown = false;
+        mDragging = false;
+        mDownNodeId = 0;
+        mScrollNodeId = 0;
+        mDownHasTouchListener = false;
+    } else if (mWindow) {
+        mWindow->setAppWorkspace(mWorkspaceDir);
+        if (mActiveRoot) mActiveRoot->markLayoutDirty();
+        mWindow->markDirty();
+    }
+}
+
+void DomBridge::markWindowDirty() {
+    if (mIsForeground && mWindow) {
+        mWindow->markDirty();
+    }
+}
+
+void DomBridge::setCModuleLoaders(std::map<std::string, JQuickCModuleLoaderFn> loaders) {
+    mCModLoaders = std::move(loaders);
+}
+
+JQuickCModuleLoaderFn DomBridge::findCModuleLoader(const std::string &name) const {
+    auto it = mCModLoaders.find(name);
+    return (it != mCModLoaders.end()) ? it->second : nullptr;
+}
+
+void DomBridge::saveKvStore() {
+    if (mStorageFilePath.empty()) return;
+    std::string tmp = mStorageFilePath + ".tmp";
+    FILE *fp = fopen(tmp.c_str(), "wb");
+    if (!fp) return;
+    fputs("{\n", fp);
+    size_t idx = 0;
+    for (const auto &kv : mKvStore) {
+        fprintf(fp, "  \"%s\": \"%s\"%s\n",
+                jsonEscape(kv.first).c_str(),
+                jsonEscape(kv.second).c_str(),
+                (++idx < mKvStore.size()) ? "," : "");
+    }
+    fputs("}\n", fp);
+    fclose(fp);
+    rename(tmp.c_str(), mStorageFilePath.c_str());
+    mKvDirty = false;
+}
+
+void DomBridge::flushKvStoreNow() {
+    mKvFlushScheduled = false;
+    if (mKvDirty) {
+        saveKvStore();
+    }
+}
+
+void DomBridge::scheduleKvFlush() {
+    mKvDirty = true;
+    if (mKvFlushScheduled || !mCtx) return;
+    auto looper = JQuick::getJSLooper(JS_GetRuntime(mCtx));
+    if (!looper.get()) {
+        flushKvStoreNow();
+        return;
+    }
+    mKvFlushScheduled = true;
+    JSContext *ctx = mCtx;
+    class FlushKvTask : public JQuick::Task {
+    public:
+        JSContext *c;
+        explicit FlushKvTask(JSContext *ctx_) : c(ctx_) {}
+        void run() override {
+            if (DomBridge *b = DomBridge::fromContext(c)) {
+                b->flushKvStoreNow();
+            }
+        }
+    };
+    looper->enqueueAt(new FlushKvTask(ctx), jquick_get_current_time() + 300, 0);
+}
+
+void DomBridge::loadKvStore(JSContext *ctx, const std::string &path) {
+    flushKvStoreNow();
+    mKvStore.clear();
+    mKvDirty = false;
+    mKvFlushScheduled = false;
+    mStorageFilePath = path;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return;
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (content.empty() || !ctx) return;
+    JSValue parsed = JS_ParseJSON(ctx, content.c_str(), content.size(), "<kv>");
+    if (JS_IsObject(parsed)) {
+        JSPropertyEnum *tab = nullptr;
+        uint32_t len = 0;
+        if (JS_GetOwnPropertyNames(ctx, &tab, &len, parsed, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+            for (uint32_t i = 0; i < len; ++i) {
+                const char *k = JS_AtomToCString(ctx, tab[i].atom);
+                JSValue v = JS_GetProperty(ctx, parsed, tab[i].atom);
+                const char *vs = JS_ToCString(ctx, v);
+                if (k && vs) mKvStore[k] = vs;
+                if (vs) JS_FreeCString(ctx, vs);
+                if (k) JS_FreeCString(ctx, k);
+                JS_FreeValue(ctx, v);
+                JS_FreeAtom(ctx, tab[i].atom);
+            }
+            js_free(ctx, tab);
+        }
+    }
+    JS_FreeValue(ctx, parsed);
+}
+
+std::string DomBridge::storageGet(const std::string &key, bool &found) const {
+    auto it = mKvStore.find(key);
+    if (it == mKvStore.end()) {
+        found = false;
+        return {};
+    }
+    found = true;
+    return it->second;
+}
+
+void DomBridge::storageSet(const std::string &key, std::string val) {
+    auto it = mKvStore.find(key);
+    if (it == mKvStore.end() || it->second != val) {
+        mKvStore[key] = std::move(val);
+        scheduleKvFlush();
+    }
+}
+
+void DomBridge::storageRemove(const std::string &key) {
+    if (mKvStore.erase(key) > 0) {
+        scheduleKvFlush();
+    }
+}
+
+void DomBridge::storageClear() {
+    if (!mKvStore.empty()) {
+        mKvStore.clear();
+        scheduleKvFlush();
+    }
+}
+
+void DomBridge::cancelTimer(int id) {
+    if (id > 0) mCancelledTimers.insert(id);
+}
+
+bool DomBridge::consumeCancelledTimer(int id) {
+    auto it = mCancelledTimers.find(id);
+    if (it == mCancelledTimers.end()) return false;
+    mCancelledTimers.erase(it);
+    return true;
+}
+
+void DomBridge::uncancelTimer(int id) {
+    mCancelledTimers.erase(id);
+}
+
 void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
                               const std::string &appId, const std::string &workspaceDir,
                               const std::string &dataDir) {
     detachContext();
     mCtx = ctx;
-    g_activeBridge = this;
-    g_cancelledTimers.clear();
-    mWindow->setAppWorkspace(workspaceDir);
+    mAppId = appId;
+    mWorkspaceDir = workspaceDir;
+    mDataDir = dataDir;
+    mIsForeground = true;
+    mCancelledTimers.clear();
+    registerBridgeContext(ctx, this);
+    if (mWindow) mWindow->setAppWorkspace(workspaceDir);
 
     mkdirsRecursive(dataDir);
     loadKvStore(ctx, dataDir + "/kv_storage.json");
@@ -868,6 +978,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_require_jsapi", js_of_require_jsapi, 1);
     regFn("__of_launch_app", js_of_launch_app, 2);
     regFn("__of_exit_app", js_of_exit_app, 0);
+    regFn("__of_close_app", js_of_close_app, 0);
     JS_FreeValue(ctx, global);
 
     auto evalChecked = [&](const char *src, size_t len, const char *fname) {
@@ -896,15 +1007,18 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
 
 void DomBridge::detachContext() {
     flushKvStoreNow();
-    for (auto &kv : g_canvasStates) {
+    if (mCtx) {
+        unregisterBridgeContext(mCtx, this);
+    }
+    for (auto &kv : mCanvasStates) {
         if (kv.second.cr) cairo_destroy(kv.second.cr);
     }
-    g_canvasStates.clear();
+    mCanvasStates.clear();
     destroyAllNodes();
     mStyleCache.clear();
+    mCModLoaders.clear();
     mPendingScrollNodeId = 0;
-    g_cancelledTimers.clear();
-    if (g_activeBridge == this) g_activeBridge = nullptr;
+    mCancelledTimers.clear();
     mCtx = nullptr;
 }
 
@@ -925,7 +1039,7 @@ DomNode *DomBridge::getNode(int id) const {
 void DomBridge::setActiveRoot(int nodeId) {
     mActiveRoot = getNode(nodeId);
     if (mActiveRoot) mActiveRoot->markLayoutDirty();
-    if (mWindow) mWindow->markDirty();
+    markWindowDirty();
 }
 
 void DomBridge::destroyAllNodes() {
@@ -973,7 +1087,7 @@ bool DomBridge::scrollToNode(int nodeId, float offsetPx) {
     if (std::fabs(nextX - sc->scrollX) > 0.01f || std::fabs(nextY - sc->scrollY) > 0.01f) {
         sc->scrollX = nextX;
         sc->scrollY = nextY;
-        if (mWindow) mWindow->markDirty();
+        markWindowDirty();
         if (sc->hasEventScroll || sc->hasEventLoadmore) {
             mPendingScrollNodeId = sc->id;
             mPendingScrollLx = 0.0f;
@@ -997,7 +1111,7 @@ bool DomBridge::applyCachedStyle(int nodeId, const std::string &cacheKey) {
     }
     n->style = fresh;
     n->markLayoutDirty();
-    if (mWindow) mWindow->markDirty();
+    markWindowDirty();
     return true;
 }
 
@@ -1196,7 +1310,7 @@ void DomBridge::flushPreRenderEvents(bool forceFinalScroll) {
     float maxX = std::max(0.0f, sc->layout.contentW - sc->layout.w);
 
     if (sc->hasEventScroll) {
-        float accuracy = 10.0f; // Weex/nvue default offset-accuracy (10px)
+        float accuracy = 10.0f;
         auto itAcc = sc->attrs.find("offset-accuracy");
         if (itAcc == sc->attrs.end()) itAcc = sc->attrs.find("offsetAccuracy");
         if (itAcc != sc->attrs.end()) {
@@ -1214,22 +1328,30 @@ void DomBridge::flushPreRenderEvents(bool forceFinalScroll) {
         }
     }
 
-    if (sc && sc->hasEventLoadmore && maxY > 0.0f) {
+    if (sc && sc->hasEventLoadmore && (maxY > 0.0f || maxX > 0.0f)) {
         float offset = 80.0f;
         auto itOff = sc->attrs.find("loadmoreoffset");
         if (itOff != sc->attrs.end()) {
             offset = std::max(20.0f, std::strtof(itOff->second.c_str(), nullptr));
         }
-        if (sc->scrollY >= maxY - offset &&
-            std::fabs(sc->layout.contentH - sc->lastLoadmoreContentH) > 1.0f) {
-            sc->lastLoadmoreContentH = sc->layout.contentH;
-            emitDomEvent(sc->id, "loadmore", lx, ly, false);
+        if (sc->isHorizontalScroller()) {
+            if (maxX > 0.0f && sc->scrollX >= maxX - offset &&
+                std::fabs(sc->layout.contentW - sc->lastLoadmoreContentH) > 1.0f) {
+                sc->lastLoadmoreContentH = sc->layout.contentW;
+                emitDomEvent(sc->id, "loadmore", lx, ly, false);
+            }
+        } else {
+            if (maxY > 0.0f && sc->scrollY >= maxY - offset &&
+                std::fabs(sc->layout.contentH - sc->lastLoadmoreContentH) > 1.0f) {
+                sc->lastLoadmoreContentH = sc->layout.contentH;
+                emitDomEvent(sc->id, "loadmore", lx, ly, false);
+            }
         }
     }
 }
 
 void DomBridge::flushPostRenderEvents() {
-    if (!mCtx || !mWindow) return;
+    if (!mCtx || !mWindow || !mIsForeground) return;
 
     auto imgEvents = mWindow->takePendingImageEvents();
     for (const auto &ev : imgEvents) {
@@ -1298,7 +1420,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
         float dy = ly - mLastY;
         mLastX = lx;
         mLastY = ly;
-        if (!mDragging && (std::fabs(lx - mDownX) > 9.0f || std::fabs(ly - mDownY) > 9.0f)) {
+        if (!mDragging && (std::fabs(lx - mDownX) > 7.0f || std::fabs(ly - mDownY) > 7.0f)) {
             ensureLayout();
             mDragging = true;
             bool horizGesture = std::fabs(lx - mDownX) > std::fabs(ly - mDownY);
@@ -1329,7 +1451,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
                 if (std::fabs(nextY - sc->scrollY) > 0.01f || std::fabs(nextX - sc->scrollX) > 0.01f) {
                     sc->scrollY = nextY;
                     sc->scrollX = nextX;
-                    mWindow->markDirty();
+                    markWindowDirty();
                     if (sc->hasEventScroll || sc->hasEventLoadmore) {
                         mPendingScrollNodeId = sc->id;
                         mPendingScrollLx = lx;

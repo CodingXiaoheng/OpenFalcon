@@ -518,7 +518,14 @@ void Gles2Renderer::pruneImageCacheIfNeeded() {
 const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
     const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver) {
     if (src.empty()) return nullptr;
-    auto it = mImageTexCache.find(src);
+    std::string cacheKey = src;
+    if (src.rfind("http://", 0) != 0 && src.rfind("https://", 0) != 0 &&
+        src.rfind("data:", 0) != 0 && src.rfind("file://", 0) != 0 && src[0] != '/') {
+        if (!mWorkspaceDir.empty()) {
+            cacheKey = mWorkspaceDir + "::" + src;
+        }
+    }
+    auto it = mImageTexCache.find(cacheKey);
     if (it != mImageTexCache.end()) {
         it->second.lastFrame = mFrameSeq;
         if (ownerNode) {
@@ -547,7 +554,7 @@ const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
     uint32_t tex = uploadCairoSurface(surf, 0, &w, &h);
     if (!tex) return nullptr;
 
-    auto res = mImageTexCache.emplace(src, GlTexEntry{tex, w, h, mFrameSeq});
+    auto res = mImageTexCache.emplace(cacheKey, GlTexEntry{tex, w, h, mFrameSeq});
     return &res.first->second;
 }
 
@@ -747,10 +754,12 @@ const Gles2Renderer::CanvasTexEntry *Gles2Renderer::resolveCanvasTex(DomNode *no
     int ch = cairo_image_surface_get_height(node->canvasSurface);
     if (cw <= 0 || ch <= 0) return nullptr;
 
+    uintptr_t surfId = reinterpret_cast<uintptr_t>(node->canvasSurface);
     auto &entry = mCanvasTexCache[node->id];
-    if (!entry.tex || entry.gen != node->canvasGen || entry.w != cw || entry.h != ch) {
+    if (!entry.tex || entry.surfacePtr != surfId || entry.gen != node->canvasGen || entry.w != cw || entry.h != ch) {
         entry.tex = uploadCairoSurface(node->canvasSurface, entry.tex, &entry.w, &entry.h);
         entry.gen = node->canvasGen;
+        entry.surfacePtr = surfId;
     }
     return entry.tex ? &entry : nullptr;
 }
@@ -1143,14 +1152,27 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
             }
         }
 
-        if (node->isScrollable() && node->layout.contentH > box.h + 4.0f) {
-            float ratio = box.h / node->layout.contentH;
-            float thumbH = std::max(18.0f, box.h * ratio);
-            float maxScroll = node->layout.contentH - box.h;
-            float thumbY = (maxScroll > 0.0f) ? (node->scrollY / maxScroll) * (box.h - thumbH) : 0.0f;
-            emitSolidRoundedRect(nx + box.w - 4.0f, ny + thumbY + 2.0f,
-                                 2.5f, std::max(8.0f, thumbH - 4.0f), 1.25f,
-                                 0.55f, 0.56f, 0.60f, 0.45f * effOpacity);
+        if (node->isScrollable()) {
+            auto itSb = node->attrs.find("show-scrollbar");
+            if (itSb == node->attrs.end()) itSb = node->attrs.find("showScrollbar");
+            bool showBar = (itSb == node->attrs.end() || itSb->second != "false");
+            if (showBar && node->isHorizontalScroller() && node->layout.contentW > box.w + 4.0f) {
+                float ratio = box.w / node->layout.contentW;
+                float thumbW = std::max(28.0f, box.w * ratio);
+                float maxScroll = node->layout.contentW - box.w;
+                float thumbX = (maxScroll > 0.0f) ? (node->scrollX / maxScroll) * (box.w - thumbW) : 0.0f;
+                emitSolidRoundedRect(nx + thumbX + 6.0f, ny + box.h - 5.0f,
+                                     std::max(12.0f, thumbW - 12.0f), 3.0f, 1.5f,
+                                     0.58f, 0.60f, 0.65f, 0.50f * effOpacity);
+            } else if (showBar && !node->isHorizontalScroller() && node->layout.contentH > box.h + 4.0f) {
+                float ratio = box.h / node->layout.contentH;
+                float thumbH = std::max(18.0f, box.h * ratio);
+                float maxScroll = node->layout.contentH - box.h;
+                float thumbY = (maxScroll > 0.0f) ? (node->scrollY / maxScroll) * (box.h - thumbH) : 0.0f;
+                emitSolidRoundedRect(nx + box.w - 4.0f, ny + thumbY + 2.0f,
+                                     2.5f, std::max(8.0f, thumbH - 4.0f), 1.25f,
+                                     0.55f, 0.56f, 0.60f, 0.45f * effOpacity);
+            }
         }
     }
 

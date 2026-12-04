@@ -55,6 +55,7 @@ RUNTIME_OBJS := \
 	$(BUILD_DIR)/pkg_manager.o \
 	$(BUILD_DIR)/power_manager.o \
 	$(BUILD_DIR)/aid_client.o \
+	$(BUILD_DIR)/audio_player.o \
 	$(BUILD_DIR)/system_jsapis.o \
 	$(BUILD_DIR)/main.o
 
@@ -109,6 +110,9 @@ $(BUILD_DIR)/power_manager.o: src/runtime/power_manager.cpp $(HDR_DEPS) | $(BUIL
 $(BUILD_DIR)/aid_client.o: src/runtime/aid_client.cpp $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/audio_player.o: src/runtime/audio_player.cpp $(HDR_DEPS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/system_jsapis.o: src/jsapi/system_jsapis.cpp $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -119,7 +123,7 @@ $(BIN_MINIAPP): $(RUNTIME_OBJS) $(LIB_PROXY) $(LIB_JQUICK) $(LIB_QUICKJS)
 	$(CXX) $(CXXFLAGS) $(SYS_LDFLAGS) -o $@ $(RUNTIME_OBJS) \
 		-L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN/../lib/$(MULTIARCH):$$ORIGIN' \
 		-ljsapi_proxy -lJQuickBase -lquickjs \
-		-lwayland-egl -lEGL -lGLESv2 -lwayland-client -lcairo -ljpeg -lz -ldl -lpthread -lm
+		-lwayland-egl -lEGL -lGLESv2 -lwayland-client -lcairo -lasound -ljpeg -lz -ldl -lpthread -lm
 
 $(BIN_CLI): src/cli/miniapp_cli.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(SYS_LDFLAGS) -o $@ $<

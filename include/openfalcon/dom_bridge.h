@@ -6,7 +6,9 @@
 #include "openfalcon/renderer.h"
 
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -18,13 +20,22 @@ public:
     using LaunchAppCallback = std::function<bool(const std::string &appId, const std::string &page)>;
     using ExitAppCallback = std::function<void()>;
 
-    DomBridge(WlCairoWindow *window);
+    explicit DomBridge(WlCairoWindow *window);
     ~DomBridge();
+
+    static DomBridge *fromContext(JSContext *ctx);
 
     void attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
                        const std::string &appId, const std::string &workspaceDir,
                        const std::string &dataDir);
     void detachContext();
+
+    void setForeground(bool fg);
+    bool isForeground() const { return mIsForeground; }
+    void markWindowDirty();
+
+    void setCModuleLoaders(std::map<std::string, JQuickCModuleLoaderFn> loaders);
+    JQuickCModuleLoaderFn findCModuleLoader(const std::string &name) const;
 
     DomNode *activeRoot() const { return mActiveRoot; }
     void setActiveRoot(int nodeId);
@@ -51,6 +62,17 @@ public:
     bool applyCachedStyle(int nodeId, const std::string &cacheKey);
     void storeCachedStyle(const std::string &cacheKey, const ComputedStyle &st);
 
+    // Per-app persistent KV storage & timer cancellation
+    std::string storageGet(const std::string &key, bool &found) const;
+    void storageSet(const std::string &key, std::string val);
+    void storageRemove(const std::string &key);
+    void storageClear();
+    void flushKvStoreNow();
+
+    void cancelTimer(int id);
+    bool consumeCancelledTimer(int id);
+    void uncancelTimer(int id);
+
     // Hardware key navigation: returns true if consumed by JS or page stack back
     bool dispatchNavigateBack();
     void dispatchHardwareKey(const std::string &keyName, int action);
@@ -61,20 +83,49 @@ public:
 
     WlCairoWindow *window() const { return mWindow; }
     JSContext *context() const { return mCtx; }
+    const std::string &appId() const { return mAppId; }
+    const std::string &workspaceDir() const { return mWorkspaceDir; }
+
+    struct CanvasDrawState {
+        ColorRGBA fill{1, 1, 1, 1};
+        ColorRGBA stroke{1, 1, 1, 1};
+        double lineWidth = 1.0;
+        double fontSize = 18.0;
+        double alpha = 1.0;
+        cairo_t *cr = nullptr;
+    };
+    CanvasDrawState &canvasState(int nodeId) { return mCanvasStates[nodeId]; }
 
 private:
+    void loadKvStore(JSContext *ctx, const std::string &path);
+    void saveKvStore();
+    void scheduleKvFlush();
+
     DomNode *hitTest(DomNode *node, float px, float py, float offsetX, float offsetY);
     DomNode *findScrollableAncestor(DomNode *node);
     void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj = JS_UNDEFINED);
 
     WlCairoWindow *mWindow = nullptr;
     JSContext *mCtx = nullptr;
+    bool mIsForeground = true;
+    std::string mAppId;
+    std::string mWorkspaceDir;
+    std::string mDataDir;
 
     int mNextNodeId = 1;
     std::unordered_map<int, std::unique_ptr<DomNode>> mNodes;
     std::unordered_set<int> mAppearNodes;
     std::unordered_map<std::string, ComputedStyle> mStyleCache;
+    std::unordered_map<int, CanvasDrawState> mCanvasStates;
+    std::map<std::string, JQuickCModuleLoaderFn> mCModLoaders;
     DomNode *mActiveRoot = nullptr;
+
+    // Per-app KV storage & timer state
+    std::string mStorageFilePath;
+    std::map<std::string, std::string> mKvStore;
+    bool mKvDirty = false;
+    bool mKvFlushScheduled = false;
+    std::set<int> mCancelledTimers;
 
     // Touch / scroll gesture state
     bool mPointerDown = false;

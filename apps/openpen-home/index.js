@@ -22,25 +22,44 @@ export default {
       charging: false,
       wifiText: "Wi-Fi",
       apps: [],
+      runningMap: {},
+      audioPlaying: false,
+      audioPaused: false,
+      audioAppId: "",
+      audioAppName: "",
       tickTimer: 0
     };
   },
   mounted() {
     this.refreshStatus();
     this.refreshApps();
-    this.tickTimer = setInterval(() => {
-      this.clock = nowClock();
-      this.refreshStatus();
-    }, 10000);
+    this.startTick();
   },
   beforeDestroy() {
-    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.stopTick();
   },
   methods: {
+    startTick() {
+      if (this.tickTimer) return;
+      this.tickTimer = setInterval(() => {
+        this.clock = nowClock();
+        this.refreshStatus();
+      }, 8000);
+    },
+    stopTick() {
+      if (this.tickTimer) {
+        clearInterval(this.tickTimer);
+        this.tickTimer = 0;
+      }
+    },
     onShow() {
       this.clock = nowClock();
       this.refreshStatus();
       this.refreshApps();
+      this.startTick();
+    },
+    onHide() {
+      this.stopTick();
     },
     refreshStatus() {
       try {
@@ -58,6 +77,46 @@ export default {
           this.wifiText = "未连接";
         }
       } catch (_) {}
+      this.refreshRunningState();
+    },
+    refreshRunningState() {
+      try {
+        const rlist = (pm.getRunningApps && pm.getRunningApps()) || [];
+        const map = {};
+        if (Array.isArray(rlist)) {
+          for (let i = 0; i < rlist.length; i++) {
+            const item = rlist[i];
+            if (item && item.appid) {
+              map[item.appid] = {
+                playingAudio: !!item.playingAudio,
+                foreground: !!item.foreground
+              };
+            }
+          }
+        }
+        this.runningMap = map;
+      } catch (_) {
+        this.runningMap = {};
+      }
+      try {
+        const ast = pm.getAudioStatus ? pm.getAudioStatus() : null;
+        if (ast && ast.active && ast.appid && ast.appid !== "openpen-home") {
+          this.audioPlaying = !!ast.playing;
+          this.audioPaused = !!ast.paused;
+          this.audioAppId = ast.appid;
+          this.audioAppName = ast.appName || "音频应用";
+        } else {
+          this.audioPlaying = false;
+          this.audioPaused = false;
+          this.audioAppId = "";
+          this.audioAppName = "";
+        }
+      } catch (_) {
+        this.audioPlaying = false;
+        this.audioPaused = false;
+        this.audioAppId = "";
+        this.audioAppName = "";
+      }
     },
     refreshApps() {
       try {
@@ -66,10 +125,15 @@ export default {
       } catch (_) {
         this.apps = [];
       }
+      this.refreshRunningState();
     },
     launchApp(app) {
       if (!app || !app.appid) return;
       pm.startApp(app.appid, "index");
+    },
+    resumeAudioApp() {
+      if (!this.audioAppId) return;
+      pm.startApp(this.audioAppId, "index");
     },
     openSettings() {
       $falcon.navTo("settings");
@@ -105,11 +169,28 @@ export default {
       fontSize: "19px",
       fontWeight: "bold",
       color: "#f5f5f7",
-      marginRight: "14px"
+      marginRight: "12px"
     },
     clockText: {
-      fontSize: "18px",
+      fontSize: "17px",
       color: "#98989f"
+    },
+    audioPill: {
+      height: "26px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      backgroundColor: "#0c2216",
+      borderWidth: "1px",
+      borderColor: "#24633e",
+      borderRadius: "13px",
+      justifyContent: "center",
+      alignItems: "center",
+      marginLeft: "12px"
+    },
+    audioPillText: {
+      fontSize: "13px",
+      color: "#30d158",
+      maxLines: "1"
     },
     statusRow: {
       flexDirection: "row",
@@ -129,7 +210,8 @@ export default {
     },
     pillText: {
       fontSize: "14px",
-      color: "#d1d1d6"
+      color: "#d1d1d6",
+      maxLines: "1"
     },
     pillBattCharging: {
       fontSize: "14px",
@@ -140,36 +222,65 @@ export default {
       height: "214px",
       backgroundColor: "#000000",
       paddingTop: "14px",
-      paddingBottom: "14px",
+      paddingBottom: "18px",
       paddingLeft: "18px",
-      paddingRight: "18px"
-    },
-    gridWrap: {
-      width: "764px",
-      flexDirection: "row",
-      flexWrap: "wrap",
-      alignItems: "flex-start"
+      paddingRight: "18px",
+      alignItems: "center"
     },
     card: {
-      width: "180px",
-      height: "182px",
+      width: "170px",
+      height: "180px",
+      flexShrink: "0",
       backgroundColor: "#0b0b0e",
       borderWidth: "1px",
       borderColor: "#222227",
       borderRadius: "16px",
       marginRight: "10px",
-      marginBottom: "12px",
-      paddingTop: "18px",
-      paddingBottom: "14px",
-      paddingLeft: "12px",
-      paddingRight: "12px",
+      paddingTop: "16px",
+      paddingBottom: "13px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      flexDirection: "column",
+      alignItems: "center",
+      justifyContent: "space-between"
+    },
+    cardPlaying: {
+      width: "170px",
+      height: "180px",
+      flexShrink: "0",
+      backgroundColor: "#09160f",
+      borderWidth: "1px",
+      borderColor: "#266841",
+      borderRadius: "16px",
+      marginRight: "10px",
+      paddingTop: "16px",
+      paddingBottom: "13px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      flexDirection: "column",
+      alignItems: "center",
+      justifyContent: "space-between"
+    },
+    cardResident: {
+      width: "170px",
+      height: "180px",
+      flexShrink: "0",
+      backgroundColor: "#0b0e14",
+      borderWidth: "1px",
+      borderColor: "#26384f",
+      borderRadius: "16px",
+      marginRight: "10px",
+      paddingTop: "16px",
+      paddingBottom: "13px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
       flexDirection: "column",
       alignItems: "center",
       justifyContent: "space-between"
     },
     iconWrap: {
-      width: "68px",
-      height: "68px",
+      width: "66px",
+      height: "66px",
       backgroundColor: "#141418",
       borderRadius: "16px",
       borderWidth: "1px",
@@ -178,8 +289,8 @@ export default {
       justifyContent: "center"
     },
     iconImg: {
-      width: "56px",
-      height: "56px",
+      width: "54px",
+      height: "54px",
       borderRadius: "12px"
     },
     iconGlyph: {
@@ -188,7 +299,7 @@ export default {
       color: "#0a84ff"
     },
     appTitle: {
-      fontSize: "20px",
+      fontSize: "19px",
       fontWeight: "bold",
       color: "#f5f5f7",
       textAlign: "center",
@@ -199,13 +310,36 @@ export default {
       color: "#7c7c84",
       textAlign: "center",
       maxLines: "1"
+    },
+    appSubPlaying: {
+      fontSize: "13px",
+      fontWeight: "bold",
+      color: "#30d158",
+      textAlign: "center",
+      maxLines: "1"
+    },
+    appSubResident: {
+      fontSize: "13px",
+      color: "#64d2ff",
+      textAlign: "center",
+      maxLines: "1"
     }
   },
   render(h) {
-    const cards = this.apps.map((app) =>
-      h("div", {
+    const cards = this.apps.map((app) => {
+      const runInfo = this.runningMap && this.runningMap[app.appid];
+      const isPlaying = (this.audioAppId === app.appid && this.audioPlaying) ||
+                        !!(runInfo && runInfo.playingAudio);
+      const isResident = !!runInfo;
+      const cardCls = isPlaying ? "cardPlaying" : (isResident ? "cardResident" : "card");
+      const subCls = isPlaying ? "appSubPlaying" : (isResident ? "appSubResident" : "appSub");
+      const subText = isPlaying
+        ? "♪ 后台播放中"
+        : (isResident ? ("● 后台常驻 · v" + (app.version || "1.0")) : ("v" + (app.version || "1.0")));
+
+      return h("div", {
         key: app.appid,
-        staticClass: ["card"],
+        staticClass: [cardCls],
         on: { click: () => this.launchApp(app) }
       }, [
         h("div", { staticClass: ["iconWrap"] }, [
@@ -214,9 +348,9 @@ export default {
             : h("text", { staticClass: ["iconGlyph"] }, [(app.appName || "A").slice(0, 1)])
         ]),
         h("text", { staticClass: ["appTitle"] }, [app.appName || app.appid]),
-        h("text", { staticClass: ["appSub"] }, ["v" + (app.version || "1.0")])
-      ])
-    );
+        h("text", { staticClass: [subCls] }, [subText])
+      ]);
+    });
 
     // Built-in pure-black System Settings card
     cards.push(
@@ -229,23 +363,37 @@ export default {
           h("text", { staticClass: ["iconGlyph"] }, ["≡"])
         ]),
         h("text", { staticClass: ["appTitle"] }, ["系统设置"]),
-        h("text", { staticClass: ["appSub"] }, ["握笔 · 网络 · 亮度"])
+        h("text", { staticClass: ["appSub"] }, ["握笔 · 网络 · 音量"])
       ])
     );
 
+    const brandChildren = [
+      h("text", { staticClass: ["brandTitle"] }, ["OpenPenOS"]),
+      h("text", { staticClass: ["clockText"] }, [this.clock])
+    ];
+    if (this.audioAppId && (this.audioPlaying || this.audioPaused)) {
+      brandChildren.push(
+        h("div", {
+          staticClass: ["audioPill"],
+          on: { click: () => this.resumeAudioApp() }
+        }, [
+          h("text", { staticClass: ["audioPillText"] }, [
+            (this.audioPlaying ? "♪ " : "❚❚ ") + this.audioAppName
+          ])
+        ])
+      );
+    }
+
     return h("div", { staticClass: ["root"] }, [
       h("div", { staticClass: ["topbar"] }, [
-        h("div", { staticClass: ["brandRow"] }, [
-          h("text", { staticClass: ["brandTitle"] }, ["OpenPenOS"]),
-          h("text", { staticClass: ["clockText"] }, [this.clock])
-        ]),
+        h("div", { staticClass: ["brandRow"] }, brandChildren),
         h("div", { staticClass: ["statusRow"] }, [
           h("div", { staticClass: ["pill"], on: { click: () => this.openSettings() } }, [
             h("text", { staticClass: ["pillText"] }, ["Wi-Fi: " + this.wifiText])
           ]),
           h("div", { staticClass: ["pill"] }, [
             h("text", { staticClass: [this.charging ? "pillBattCharging" : "pillText"] }, [
-              (this.charging ? "⚡ " : "") + this.batteryPct + "%"
+              (this.charging ? "充电 " : "") + this.batteryPct + "%"
             ])
           ]),
           h("div", { staticClass: ["pill"], on: { click: () => this.openPower() } }, [
@@ -253,9 +401,10 @@ export default {
           ])
         ])
       ]),
-      h("scroller", { staticClass: ["bodyScroller"] }, [
-        h("div", { staticClass: ["gridWrap"] }, cards)
-      ])
+      h("scroller", {
+        staticClass: ["bodyScroller"],
+        attrs: { scrollDirection: "horizontal" }
+      }, cards)
     ]);
   }
 };

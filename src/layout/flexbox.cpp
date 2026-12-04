@@ -745,6 +745,31 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
         }
     }
 
+    // If a row container wraps across multiple lines, compute wrapped multi-line width & height!
+    if (isRow && st.flexWrap && !std::isnan(innerAvailW) && !rowItems.empty()) {
+        float maxLineMain = 0.0f;
+        float totalCross = 0.0f;
+        float curLineMain = 0.0f;
+        float curLineCross = 0.0f;
+        for (const auto &ri : rowItems) {
+            float itemMain = ri.cw + ri.mh;
+            float itemCross = ri.chH + ri.mv;
+            if (curLineMain > 0.0f && curLineMain + itemMain > innerAvailW + 0.5f) {
+                maxLineMain = std::max(maxLineMain, curLineMain);
+                totalCross += curLineCross;
+                curLineMain = itemMain;
+                curLineCross = itemCross;
+            } else {
+                curLineMain += itemMain;
+                curLineCross = std::max(curLineCross, itemCross);
+            }
+        }
+        maxLineMain = std::max(maxLineMain, curLineMain);
+        totalCross += curLineCross;
+        sumMain = maxLineMain;
+        maxCross = totalCross;
+    }
+
     // If a non-scrolling single-line row overflows innerAvailW, flexShrink narrows children and wraps text taller!
     if (isRow && !st.flexWrap && !node->isHorizontalScroller() &&
         !std::isnan(innerAvailW) && sumMain > innerAvailW + 0.5f) {

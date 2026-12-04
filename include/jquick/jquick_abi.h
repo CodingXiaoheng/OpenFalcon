@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -239,6 +240,7 @@ std::string getWorkspace(JSContext *ctx);
 sp<Looper> getJSLooper(JSRuntime *rt);
 
 JQuickCModuleLoaderFn findCModuleLoader(const char *module_name);
+std::map<std::string, JQuickCModuleLoaderFn> snapshotCModuleLoaders();
 bool loadNativeJsapiPlugin(const char *so_path);
 void clearCModuleLoaders();
 

@@ -852,6 +852,7 @@ void WlCairoWindow::flush() {
 
 void WlCairoWindow::setAppWorkspace(const std::string &workspaceDir) {
     mWorkspaceDir = workspaceDir;
+    if (mGlRenderer) mGlRenderer->setWorkspaceDir(workspaceDir);
 }
 
 void WlCairoWindow::showToast(const std::string &msg, int64_t durationMs) {
@@ -1005,7 +1006,26 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         return nullptr;
     }
 
-    auto it = mImageCache.find(src);
+    bool isDataUri = (src.rfind("data:image/", 0) == 0);
+    bool isHttpUri = (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0);
+    std::string resolvedLocalPath;
+    std::string cacheKey = src;
+    if (!isDataUri && !isHttpUri) {
+        resolvedLocalPath = src;
+        if (resolvedLocalPath.rfind("file://", 0) == 0) {
+            resolvedLocalPath = resolvedLocalPath.substr(7);
+        } else if (resolvedLocalPath.rfind("falcon://", 0) == 0) {
+            std::string rel = resolvedLocalPath.substr(9);
+            while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
+            resolvedLocalPath = mWorkspaceDir + "/" + rel;
+        } else if (!resolvedLocalPath.empty() && resolvedLocalPath[0] != '/') {
+            if (resolvedLocalPath.rfind("./", 0) == 0) resolvedLocalPath.erase(0, 2);
+            resolvedLocalPath = mWorkspaceDir + "/" + resolvedLocalPath;
+        }
+        cacheKey = "file:" + resolvedLocalPath;
+    }
+
+    auto it = mImageCache.find(cacheKey);
     if (it != mImageCache.end()) {
         it->second.lastUse = ++mImageUseSeq;
         cairo_surface_t *cached = it->second.surface;
@@ -1016,7 +1036,7 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
 
     cairo_surface_t *loaded = nullptr;
     int origW = 0, origH = 0;
-    if (src.rfind("data:image/", 0) == 0) {
+    if (isDataUri) {
         size_t comma = src.find(',');
         if (comma != std::string::npos) {
             std::vector<uint8_t> raw = decodeBase64(src.substr(comma + 1));
@@ -1028,7 +1048,7 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
             notifyError();
             return nullptr;
         }
-    } else if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
+    } else if (isHttpUri) {
         bool alreadyFailed = false;
         bool needSubmit = false;
         uint64_t epoch = 0;
@@ -1082,18 +1102,7 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         }
         return nullptr;
     } else {
-        std::string localPath = src;
-        if (localPath.rfind("file://", 0) == 0) {
-            localPath = localPath.substr(7);
-        } else if (localPath.rfind("falcon://", 0) == 0) {
-            std::string rel = localPath.substr(9);
-            while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
-            localPath = mWorkspaceDir + "/" + rel;
-        } else if (!localPath.empty() && localPath[0] != '/') {
-            if (localPath.rfind("./", 0) == 0) localPath.erase(0, 2);
-            localPath = mWorkspaceDir + "/" + localPath;
-        }
-        loaded = loadImageFileAuto(localPath, &origW, &origH);
+        loaded = loadImageFileAuto(resolvedLocalPath, &origW, &origH);
         if (!loaded) {
             notifyError();
             return nullptr;
@@ -1101,7 +1110,7 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
     }
 
     if (loaded) {
-        insertImageCacheEntry(src, loaded, origW, origH);
+        insertImageCacheEntry(cacheKey, loaded, origW, origH);
         notifyLoad(loaded, origW, origH);
     }
     return loaded;
@@ -1373,15 +1382,28 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         }
         cairo_restore(cr);
 
-        // Subtle dark-mode scrollbar thumb for vertical scrollers
-        if (node->isScrollable() && node->layout.contentH > box.h + 4.0f) {
-            float ratio = box.h / node->layout.contentH;
-            float thumbH = std::max(18.0f, box.h * ratio);
-            float maxScroll = node->layout.contentH - box.h;
-            float thumbY = (maxScroll > 0.0f) ? (node->scrollY / maxScroll) * (box.h - thumbH) : 0.0f;
-            roundedRectPath(cr, box.w - 4.0, thumbY + 2.0, 2.5, std::max(8.0f, thumbH - 4.0f), 1.25);
-            cairo_set_source_rgba(cr, 0.55, 0.56, 0.60, 0.45);
-            cairo_fill(cr);
+        // Subtle dark-mode scrollbar thumb for vertical & horizontal scrollers
+        if (node->isScrollable()) {
+            auto itSb = node->attrs.find("show-scrollbar");
+            if (itSb == node->attrs.end()) itSb = node->attrs.find("showScrollbar");
+            bool showBar = (itSb == node->attrs.end() || itSb->second != "false");
+            if (showBar && node->isHorizontalScroller() && node->layout.contentW > box.w + 4.0f) {
+                float ratio = box.w / node->layout.contentW;
+                float thumbW = std::max(28.0f, box.w * ratio);
+                float maxScroll = node->layout.contentW - box.w;
+                float thumbX = (maxScroll > 0.0f) ? (node->scrollX / maxScroll) * (box.w - thumbW) : 0.0f;
+                roundedRectPath(cr, thumbX + 6.0, box.h - 5.0, std::max(12.0f, thumbW - 12.0f), 3.0, 1.5);
+                cairo_set_source_rgba(cr, 0.58, 0.60, 0.65, 0.50);
+                cairo_fill(cr);
+            } else if (showBar && !node->isHorizontalScroller() && node->layout.contentH > box.h + 4.0f) {
+                float ratio = box.h / node->layout.contentH;
+                float thumbH = std::max(18.0f, box.h * ratio);
+                float maxScroll = node->layout.contentH - box.h;
+                float thumbY = (maxScroll > 0.0f) ? (node->scrollY / maxScroll) * (box.h - thumbH) : 0.0f;
+                roundedRectPath(cr, box.w - 4.0, thumbY + 2.0, 2.5, std::max(8.0f, thumbH - 4.0f), 1.25);
+                cairo_set_source_rgba(cr, 0.55, 0.56, 0.60, 0.45);
+                cairo_fill(cr);
+            }
         }
     }
 

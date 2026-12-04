@@ -21,6 +21,9 @@ public:
     PowerManager(WlCairoWindow *window, DomBridge *domBridge);
     ~PowerManager();
 
+    void setDomBridge(DomBridge *domBridge) { mDomBridge = domBridge; }
+    DomBridge *domBridge() const { return mDomBridge; }
+
     void init();
     void shutdown();
 

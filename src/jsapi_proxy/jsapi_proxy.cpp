@@ -101,6 +101,11 @@ JQuickCModuleLoaderFn findCModuleLoader(const char *module_name) {
     return (it != g_cmod_loaders.end()) ? it->second : nullptr;
 }
 
+std::map<std::string, JQuickCModuleLoaderFn> snapshotCModuleLoaders() {
+    std::lock_guard<std::mutex> lk(g_cmod_mutex);
+    return g_cmod_loaders;
+}
+
 void clearCModuleLoaders() {
     std::lock_guard<std::mutex> lk(g_cmod_mutex);
     g_cmod_loaders.clear();
@@ -108,7 +113,12 @@ void clearCModuleLoaders() {
 
 bool loadNativeJsapiPlugin(const char *so_path) {
     if (!so_path) return false;
-    void *handle = dlopen(so_path, RTLD_NOW | RTLD_GLOBAL);
+    // Use RTLD_LOCAL so distinct apps bundling identically named plugins (e.g. libjsapi_bridge.so)
+    // do not clobber each other's symbols when resident concurrently.
+    void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        handle = dlopen(so_path, RTLD_NOW | RTLD_GLOBAL);
+    }
     if (!handle) {
         fprintf(stderr, "[OpenFalcon] dlopen(%s) failed: %s\n", so_path, dlerror());
         return false;
