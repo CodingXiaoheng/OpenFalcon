@@ -145,10 +145,8 @@ public:
         mPowerMgr->init();
 
         mPowerMgr->setGoHomeCallback([this]() {
-            if (mCurrentAppId != "openpen-home") {
-                mPendingLaunchApp = "openpen-home";
-                mPendingLaunchPage = "index";
-            }
+            mPendingLaunchApp = "openpen-home";
+            mPendingLaunchPage = "index";
         });
 
         mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly) {
@@ -198,7 +196,19 @@ public:
 
     bool launchApp(const std::string &appId, const std::string &entryPage) {
         if (mCtx && appId == mCurrentAppId && !entryPage.empty()) {
-            std::string navCall = "$falcon.redirectTo('" + jsonEscapeStr(entryPage) + "');";
+            std::string ep = jsonEscapeStr(entryPage);
+            std::string navCall =
+                "(function(){ var ps = $falcon.getCurrentPages();"
+                " var top = ps.length ? ps[ps.length-1].pageName : '';"
+                " if (top === '" + ep + "') return;"
+                " if ('" + ep + "' === 'index') {"
+                "   while ($falcon.getCurrentPages().length > 1) $falcon.finish();"
+                "   var rem = $falcon.getCurrentPages();"
+                "   if (!rem.length || rem[rem.length-1].pageName !== 'index') $falcon.redirectTo('index');"
+                " } else {"
+                "   $falcon.navTo('" + ep + "');"
+                " }"
+                "})();";
             JSValue nr = JS_Eval(mCtx, navCall.c_str(), navCall.size(), "<nav>", JS_EVAL_TYPE_GLOBAL);
             JS_FreeValue(mCtx, nr);
             drainJobs();
@@ -392,7 +402,7 @@ private:
         JS_FreeValue(mCtx, ex);
         JS_FreeValue(mCtx, global);
 
-        if (wantExit && mCurrentAppId != "openpen-home") {
+        if (wantExit) {
             launchApp("openpen-home", "index");
         }
     }

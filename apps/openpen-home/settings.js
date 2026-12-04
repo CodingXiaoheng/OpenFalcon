@@ -62,7 +62,11 @@ export default {
       } catch (_) {}
     },
     goBack() {
-      $falcon.finish();
+      if ($falcon.getCurrentPages().length > 1) {
+        $falcon.finish();
+      } else {
+        $falcon.redirectTo("index");
+      }
     },
     setBright(v) {
       globalMod.setBrightness(v);
