@@ -3,12 +3,16 @@
 #include "openfalcon/power_manager.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 #include <unistd.h>
 
 namespace openfalcon {
@@ -20,6 +24,8 @@ static DomBridge *g_dom = nullptr;
 static PackageManager *g_pkg = nullptr;
 static PowerManager *g_pwr = nullptr;
 static uint64_t g_imeSeq = 1;
+static std::atomic<uint64_t> g_wifiSessionEpoch{1};
+static uint64_t g_wifiScanSeq = 1;
 
 std::string readSysLine(const char *path, const std::string &fallback = "") {
     std::ifstream ifs(path);
@@ -372,15 +378,189 @@ JSValue js_sound_play(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
 }
 
 // ======================= "wifi" module =======================
+struct WifiScanEntry {
+    std::string ssid;
+    std::string bssid;
+    int rssi = -100;
+    int freq = 0;
+    std::string flags;
+    std::string security; // "OPEN", "PSK", "EAP"
+    bool secure = false;
+};
+
+int hexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+std::string unescapeWpaString(const std::string &in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '\\' && i + 1 < in.size()) {
+            char n = in[i + 1];
+            if (n == 'x' && i + 3 < in.size()) {
+                int hi = hexNibble(in[i + 2]);
+                int lo = hexNibble(in[i + 3]);
+                if (hi >= 0 && lo >= 0) {
+                    char byte = static_cast<char>((hi << 4) | lo);
+                    if (byte != '\0') out.push_back(byte);
+                    i += 3;
+                    continue;
+                }
+            } else if (n == '\\' || n == '"' || n == '\'') {
+                out.push_back(n);
+                ++i;
+                continue;
+            } else if (n == 't') {
+                out.push_back('\t');
+                ++i;
+                continue;
+            } else if (n == 'n') {
+                out.push_back('\n');
+                ++i;
+                continue;
+            }
+        }
+        if (in[i] != '\r' && in[i] != '\n' && in[i] != '\0') {
+            out.push_back(in[i]);
+        }
+    }
+    return out;
+}
+
+std::string toHexAscii(const std::string &in) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(in.size() * 2);
+    for (unsigned char c : in) {
+        out.push_back(kHex[(c >> 4) & 0xF]);
+        out.push_back(kHex[c & 0xF]);
+    }
+    return out;
+}
+
+std::string shellQuoteWpaDoubleQuoted(const std::string &val) {
+    // Produces single-quoted shell arg wrapping a wpa_cli double-quoted string: '"..."'
+    std::string inner = "\"";
+    for (char c : val) {
+        if (c == '\\' || c == '"') inner.push_back('\\');
+        inner.push_back(c);
+    }
+    inner.push_back('"');
+    std::string sh = "'";
+    for (char c : inner) {
+        if (c == '\'') sh += "'\\''";
+        else sh.push_back(c);
+    }
+    sh.push_back('\'');
+    return sh;
+}
+
+std::vector<WifiScanEntry> collectWifiScanEntries() {
+    std::string raw = runCmdCapture("wpa_cli -i wlan0 scan_results 2>/dev/null");
+    std::istringstream iss(raw);
+    std::string ln;
+    bool first = true;
+    std::unordered_map<std::string, size_t> bySsid;
+    std::vector<WifiScanEntry> list;
+
+    while (std::getline(iss, ln)) {
+        if (first) { first = false; continue; } // header row
+        // bssid \t freq \t signal \t flags \t ssid
+        std::vector<std::string> cols;
+        size_t pos = 0;
+        for (int c = 0; c < 4; ++c) {
+            size_t tab = ln.find('\t', pos);
+            if (tab == std::string::npos) break;
+            cols.push_back(ln.substr(pos, tab - pos));
+            pos = tab + 1;
+        }
+        if (cols.size() != 4 || pos > ln.size()) continue;
+        std::string ssid = unescapeWpaString(ln.substr(pos));
+        bool nonSpace = false;
+        for (unsigned char ch : ssid) {
+            if (ch > 0x20) { nonSpace = true; break; }
+        }
+        if (!nonSpace) continue;
+
+        WifiScanEntry e;
+        e.bssid = cols[0];
+        e.freq = std::atoi(cols[1].c_str());
+        e.rssi = std::atoi(cols[2].c_str());
+        e.flags = cols[3];
+        e.ssid = ssid;
+        if (e.flags.find("EAP") != std::string::npos) {
+            e.security = "EAP";
+            e.secure = true;
+        } else if (e.flags.find("WPA") != std::string::npos ||
+                   e.flags.find("SAE") != std::string::npos ||
+                   e.flags.find("WEP") != std::string::npos) {
+            e.security = "PSK";
+            e.secure = true;
+        } else {
+            e.security = "OPEN";
+            e.secure = false;
+        }
+
+        auto it = bySsid.find(e.ssid);
+        if (it == bySsid.end()) {
+            bySsid[e.ssid] = list.size();
+            list.push_back(std::move(e));
+        } else if (e.rssi > list[it->second].rssi) {
+            list[it->second] = std::move(e);
+        }
+    }
+
+    std::sort(list.begin(), list.end(), [](const WifiScanEntry &a, const WifiScanEntry &b) {
+        return a.rssi > b.rssi;
+    });
+    return list;
+}
+
+JSValue buildWifiScanJsArray(JSContext *ctx, const std::vector<WifiScanEntry> &entries) {
+    JSValue arr = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < entries.size(); ++i) {
+        const auto &e = entries[i];
+        JSValue item = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, item, "ssid", JS_NewString(ctx, e.ssid.c_str()));
+        JS_SetPropertyStr(ctx, item, "bssid", JS_NewString(ctx, e.bssid.c_str()));
+        JS_SetPropertyStr(ctx, item, "rssi", JS_NewInt32(ctx, e.rssi));
+        JS_SetPropertyStr(ctx, item, "freq", JS_NewInt32(ctx, e.freq));
+        JS_SetPropertyStr(ctx, item, "flags", JS_NewString(ctx, e.flags.c_str()));
+        JS_SetPropertyStr(ctx, item, "security", JS_NewString(ctx, e.security.c_str()));
+        JS_SetPropertyStr(ctx, item, "secure", JS_NewBool(ctx, e.secure));
+        JS_SetPropertyUint32(ctx, arr, i, item);
+    }
+    return arr;
+}
+
+std::string queryWlan0Ipv4() {
+    std::string out = runCmdCapture("ip -4 -o addr show dev wlan0 2>/dev/null");
+    size_t pos = out.find("inet ");
+    if (pos == std::string::npos) return {};
+    pos += 5;
+    size_t slash = out.find('/', pos);
+    size_t sp = out.find(' ', pos);
+    size_t end = std::min(slash, sp);
+    return (end == std::string::npos) ? out.substr(pos) : out.substr(pos, end - pos);
+}
+
 JSValue js_wifi_status(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     std::string st = runCmdCapture("wpa_cli -i wlan0 status 2>/dev/null");
     std::string ssid, state = "DISCONNECTED", ip;
     std::istringstream iss(st);
     std::string ln;
     while (std::getline(iss, ln)) {
-        if (ln.rfind("ssid=", 0) == 0) ssid = ln.substr(5);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        if (ln.rfind("ssid=", 0) == 0) ssid = unescapeWpaString(ln.substr(5));
         else if (ln.rfind("wpa_state=", 0) == 0) state = ln.substr(10);
         else if (ln.rfind("ip_address=", 0) == 0) ip = ln.substr(11);
+    }
+    if (ip.empty()) {
+        ip = queryWlan0Ipv4();
     }
     bool connected = (state == "COMPLETED");
     JSValue obj = JS_NewObject(ctx);
@@ -393,81 +573,210 @@ JSValue js_wifi_status(JSContext *ctx, JSValueConst, int argc, JSValueConst *arg
 }
 
 JSValue js_wifi_scan(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    (void)system("wpa_cli -i wlan0 scan >/dev/null 2>&1");
-    std::string raw = runCmdCapture("wpa_cli -i wlan0 scan_results 2>/dev/null");
-    JSValue arr = JS_NewArray(ctx);
-    std::istringstream iss(raw);
-    std::string ln;
-    uint32_t idx = 0;
-    bool first = true;
-    while (std::getline(iss, ln)) {
-        if (first) { first = false; continue; } // header row
-        // bssid \t freq \t signal \t flags \t ssid
-        std::vector<std::string> cols;
-        size_t pos = 0;
-        for (int c = 0; c < 4; ++c) {
-            size_t tab = ln.find('\t', pos);
-            if (tab == std::string::npos) break;
-            cols.push_back(ln.substr(pos, tab - pos));
-            pos = tab + 1;
-        }
-        if (cols.size() == 4 && pos < ln.size()) {
-            std::string ssid = ln.substr(pos);
-            if (!ssid.empty()) {
-                JSValue item = JS_NewObject(ctx);
-                JS_SetPropertyStr(ctx, item, "bssid", JS_NewString(ctx, cols[0].c_str()));
-                JS_SetPropertyStr(ctx, item, "rssi", JS_NewInt32(ctx, std::atoi(cols[2].c_str())));
-                JS_SetPropertyStr(ctx, item, "ssid", JS_NewString(ctx, ssid.c_str()));
-                JS_SetPropertyUint32(ctx, arr, idx++, item);
-            }
-        }
+    bool hasAsyncCb = false;
+    if (argc > 0 && JS_IsObject(argv[0])) {
+        JSValue suc = JS_GetPropertyStr(ctx, argv[0], "success");
+        JSValue comp = JS_GetPropertyStr(ctx, argv[0], "complete");
+        hasAsyncCb = JS_IsFunction(ctx, suc) || JS_IsFunction(ctx, comp);
+        JS_FreeValue(ctx, suc);
+        JS_FreeValue(ctx, comp);
+    } else if (argc > 0 && JS_IsFunction(ctx, argv[0])) {
+        hasAsyncCb = true;
     }
+
+    JQuick::sp<JQuick::Looper> looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+    if (hasAsyncCb && looper.get()) {
+        uint64_t reqId = g_wifiScanSeq++;
+        uint64_t epoch = g_wifiSessionEpoch.load();
+        std::string key = std::to_string(reqId);
+
+        JSValue global = JS_GetGlobalObject(ctx);
+        JSValue map = JS_GetPropertyStr(ctx, global, "__of_wifi_scan_cbs");
+        if (!JS_IsObject(map)) {
+            JS_FreeValue(ctx, map);
+            map = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, global, "__of_wifi_scan_cbs", JS_DupValue(ctx, map));
+        }
+        JS_SetPropertyStr(ctx, map, key.c_str(), JS_DupValue(ctx, argv[0]));
+        JS_FreeValue(ctx, map);
+        JS_FreeValue(ctx, global);
+
+        std::thread([looper, ctx, epoch, key]() {
+            (void)system("ip link set wlan0 up >/dev/null 2>&1");
+            (void)system("wpa_cli -i wlan0 scan >/dev/null 2>&1");
+            // RTL8723DS 2.4GHz full-channel scan takes ~1.5s-2.2s
+            std::this_thread::sleep_for(std::chrono::milliseconds(1700));
+            auto results = collectWifiScanEntries();
+            if (results.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(900));
+                results = collectWifiScanEntries();
+            }
+
+            class WifiScanDoneTask : public JQuick::Task {
+            public:
+                JSContext *mCtx;
+                uint64_t mEpoch;
+                std::string mKey;
+                std::vector<WifiScanEntry> mEntries;
+                WifiScanDoneTask(JSContext *c, uint64_t ep, std::string k, std::vector<WifiScanEntry> &&ents)
+                    : mCtx(c), mEpoch(ep), mKey(std::move(k)), mEntries(std::move(ents)) {}
+                void run() override {
+                    if (mEpoch != g_wifiSessionEpoch.load()) return;
+                    if (!g_dom || g_dom->context() != mCtx) return;
+
+                    JSValue global = JS_GetGlobalObject(mCtx);
+                    JSValue map = JS_GetPropertyStr(mCtx, global, "__of_wifi_scan_cbs");
+                    if (JS_IsObject(map)) {
+                        JSValue cbTarget = JS_GetPropertyStr(mCtx, map, mKey.c_str());
+                        JSAtom prop = JS_NewAtom(mCtx, mKey.c_str());
+                        JS_DeleteProperty(mCtx, map, prop, 0);
+                        JS_FreeAtom(mCtx, prop);
+
+                        if (!JS_IsUndefined(cbTarget)) {
+                            JSValue arr = buildWifiScanJsArray(mCtx, mEntries);
+                            JSValueConst arg = cbTarget;
+                            invokeSuccessIfPresent(mCtx, 1, &arg, arr);
+                            JS_FreeValue(mCtx, arr);
+                        }
+                        JS_FreeValue(mCtx, cbTarget);
+                    }
+                    JS_FreeValue(mCtx, map);
+                    JS_FreeValue(mCtx, global);
+
+                    JSContext *c1 = nullptr;
+                    while (JS_ExecutePendingJob(JS_GetRuntime(mCtx), &c1) > 0) {}
+                    if (g_win) g_win->markDirty();
+                }
+            };
+            looper->enqueueAt(new WifiScanDoneTask(ctx, epoch, key, std::move(results)),
+                              jquick_get_current_time(), 0);
+        }).detach();
+
+        return JS_TRUE;
+    }
+
+    // Synchronous fallback when called as `const list = wifi.scan()`
+    (void)system("ip link set wlan0 up >/dev/null 2>&1");
+    (void)system("wpa_cli -i wlan0 scan >/dev/null 2>&1");
+    auto entries = collectWifiScanEntries();
+    if (entries.empty()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+        entries = collectWifiScanEntries();
+    }
+    JSValue arr = buildWifiScanJsArray(ctx, entries);
     invokeSuccessIfPresent(ctx, argc, argv, arr);
     return arr;
 }
 
-JSValue js_wifi_connect(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    std::string ssid, psk;
-    if (argc >= 2 && JS_IsString(argv[0])) {
-        const char *s = JS_ToCString(ctx, argv[0]);
-        const char *p = JS_ToCString(ctx, argv[1]);
-        if (s) { ssid = s; JS_FreeCString(ctx, s); }
-        if (p) { psk = p; JS_FreeCString(ctx, p); }
-    } else if (argc >= 1 && JS_IsObject(argv[0])) {
-        JSValue sv = JS_GetPropertyStr(ctx, argv[0], "ssid");
-        JSValue pv = JS_GetPropertyStr(ctx, argv[0], "password");
-        const char *s = JS_IsString(sv) ? JS_ToCString(ctx, sv) : nullptr;
-        const char *p = JS_IsString(pv) ? JS_ToCString(ctx, pv) : nullptr;
-        if (s) { ssid = s; JS_FreeCString(ctx, s); }
-        if (p) { psk = p; JS_FreeCString(ctx, p); }
-        JS_FreeValue(ctx, sv);
-        JS_FreeValue(ctx, pv);
-    }
-    auto cleanQuote = [](const std::string &in) {
-        std::string o;
-        for (char c : in) {
-            if (c != '\'' && c != '"' && c != '\\' && c != '$' && c != '`') o.push_back(c);
+int findOrCreateWpaNetworkId(const std::string &targetSsid) {
+    std::string raw = runCmdCapture("wpa_cli -i wlan0 list_networks 2>/dev/null");
+    std::istringstream iss(raw);
+    std::string ln;
+    bool first = true;
+    while (std::getline(iss, ln)) {
+        if (first) { first = false; continue; }
+        size_t t1 = ln.find('\t');
+        if (t1 == std::string::npos) continue;
+        size_t t2 = ln.find('\t', t1 + 1);
+        std::string idStr = ln.substr(0, t1);
+        std::string ssid = unescapeWpaString(
+            t2 == std::string::npos ? ln.substr(t1 + 1) : ln.substr(t1 + 1, t2 - t1 - 1));
+        if (ssid == targetSsid && !idStr.empty()) {
+            return std::atoi(idStr.c_str());
         }
-        return o;
-    };
-    ssid = cleanQuote(ssid);
-    psk = cleanQuote(psk);
+    }
+    std::string netId = runCmdCapture("wpa_cli -i wlan0 add_network 2>/dev/null");
+    return netId.empty() ? -1 : std::atoi(netId.c_str());
+}
+
+JSValue js_wifi_connect(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string ssid, psk, security, identity;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) { ssid = s; JS_FreeCString(ctx, s); }
+        if (argc >= 2 && JS_IsString(argv[1])) {
+            const char *p = JS_ToCString(ctx, argv[1]);
+            if (p) { psk = p; JS_FreeCString(ctx, p); }
+        }
+        if (argc >= 3 && JS_IsString(argv[2])) {
+            const char *sec = JS_ToCString(ctx, argv[2]);
+            if (sec) { security = sec; JS_FreeCString(ctx, sec); }
+        }
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        auto getStrProp = [&](const char *k) -> std::string {
+            JSValue v = JS_GetPropertyStr(ctx, argv[0], k);
+            std::string res;
+            if (JS_IsString(v)) {
+                const char *cs = JS_ToCString(ctx, v);
+                if (cs) { res = cs; JS_FreeCString(ctx, cs); }
+            }
+            JS_FreeValue(ctx, v);
+            return res;
+        };
+        ssid = getStrProp("ssid");
+        psk = getStrProp("password");
+        security = getStrProp("security");
+        identity = getStrProp("identity");
+    }
     if (ssid.empty()) return JS_FALSE;
 
-    std::string netId = runCmdCapture("wpa_cli -i wlan0 add_network 2>/dev/null");
-    int nid = std::atoi(netId.c_str());
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "wpa_cli -i wlan0 set_network %d ssid '\"%s\"' >/dev/null 2>&1", nid, ssid.c_str());
-    (void)system(cmd);
-    if (psk.empty()) {
-        snprintf(cmd, sizeof(cmd), "wpa_cli -i wlan0 set_network %d key_mgmt NONE >/dev/null 2>&1", nid);
+    int nid = findOrCreateWpaNetworkId(ssid);
+    if (nid < 0) return JS_FALSE;
+
+    std::string hexSsid = toHexAscii(ssid);
+    std::string cmd = "wpa_cli -i wlan0 set_network " + std::to_string(nid) +
+                      " ssid " + hexSsid + " >/dev/null 2>&1";
+    (void)system(cmd.c_str());
+
+    cmd = "wpa_cli -i wlan0 set_network " + std::to_string(nid) + " scan_ssid 1 >/dev/null 2>&1";
+    (void)system(cmd.c_str());
+
+    if (security == "EAP") {
+        // Support "username:password" shorthand if identity was not passed separately
+        if (identity.empty()) {
+            size_t col = psk.find(':');
+            if (col != std::string::npos) {
+                identity = psk.substr(0, col);
+                psk = psk.substr(col + 1);
+            }
+        }
+        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
+                      " key_mgmt WPA-EAP >/dev/null 2>&1").c_str());
+        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
+                      " eap PEAP >/dev/null 2>&1").c_str());
+        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
+                      " phase2 '\"auth=MSCHAPV2\"' >/dev/null 2>&1").c_str());
+        if (!identity.empty()) {
+            (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
+                          " identity " + shellQuoteWpaDoubleQuoted(identity) + " >/dev/null 2>&1").c_str());
+        }
+        if (!psk.empty()) {
+            (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
+                          " password " + shellQuoteWpaDoubleQuoted(psk) + " >/dev/null 2>&1").c_str());
+        }
+    } else if (security == "OPEN" || psk.empty()) {
+        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
+                      " key_mgmt NONE >/dev/null 2>&1").c_str());
     } else {
-        snprintf(cmd, sizeof(cmd), "wpa_cli -i wlan0 set_network %d psk '\"%s\"' >/dev/null 2>&1", nid, psk.c_str());
+        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
+                      " key_mgmt WPA-PSK >/dev/null 2>&1").c_str());
+        (void)system(("wpa_cli -i wlan0 set_network " + std::to_string(nid) +
+                      " psk " + shellQuoteWpaDoubleQuoted(psk) + " >/dev/null 2>&1").c_str());
     }
-    (void)system(cmd);
-    snprintf(cmd, sizeof(cmd),
-             "(wpa_cli -i wlan0 select_network %d && wpa_cli -i wlan0 save_config) >/dev/null 2>&1 &", nid);
-    (void)system(cmd);
+
+    std::string applyCmd =
+        "(wpa_cli -i wlan0 enable_network " + std::to_string(nid) +
+        " && wpa_cli -i wlan0 select_network " + std::to_string(nid) +
+        " && wpa_cli -i wlan0 save_config" +
+        " && networkctl reconfigure wlan0) >/dev/null 2>&1 &";
+    (void)system(applyCmd.c_str());
+    invokeSuccessIfPresent(ctx, argc, argv, JS_TRUE);
+    return JS_TRUE;
+}
+
+JSValue js_wifi_disconnect(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    (void)system("wpa_cli -i wlan0 disconnect >/dev/null 2>&1 &");
+    invokeSuccessIfPresent(ctx, argc, argv, JS_TRUE);
     return JS_TRUE;
 }
 
@@ -652,7 +961,9 @@ JSModuleDef *loadWifiModule(JSContext *ctx, const char *name) {
         {"getStatus", js_wifi_status, 1},
         {"getWifiInfo", js_wifi_status, 1},
         {"scan", js_wifi_scan, 1},
-        {"connect", js_wifi_connect, 2},
+        {"getScanResults", js_wifi_scan, 1},
+        {"connect", js_wifi_connect, 3},
+        {"disconnect", js_wifi_disconnect, 1},
         {"on", js_noop_stub, 2},
         {"off", js_noop_stub, 2},
     };
@@ -696,6 +1007,8 @@ void registerAllSystemJsapis(WlCairoWindow *window,
     g_dom = domBridge;
     g_pkg = pkgMgr;
     g_pwr = powerMgr;
+    ++g_wifiSessionEpoch;
+    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
 
     registerCModuleLoader("global", loadGlobalModule);
     registerCModuleLoader("systemInfo", loadSystemInfoModule);
