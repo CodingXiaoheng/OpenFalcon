@@ -23,6 +23,7 @@
 #include <poll.h>
 #include <set>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -30,9 +31,15 @@
 namespace {
 
 volatile sig_atomic_t g_quitSignal = 0;
+int g_quitWakeFd = -1;
 
 void onSignal(int) {
     g_quitSignal = 1;
+    if (g_quitWakeFd >= 0) {
+        uint64_t one = 1;
+        ssize_t r = write(g_quitWakeFd, &one, sizeof(one));
+        (void)r;
+    }
 }
 
 void onCrashSignal(int sig) {
@@ -300,7 +307,7 @@ public:
 
     void runLoop() {
         while (!g_quitSignal) {
-            reapRetiredSessions(false);
+            int64_t nextReapMs = reapRetiredSessions(false);
             drainJobs();
             checkPendingNavigation();
 
@@ -315,15 +322,24 @@ public:
             int64_t nextToastMs = mWindow.checkTimers(now);
             int64_t nextPowerMs = mPowerMgr->checkIdleAndHoldTimers(now);
 
-            if (!mPowerMgr->isScreenOff() && mWindow.isDirty()) {
-                mWindow.renderAndPresent(mDomBridge->activeRoot());
+            if (!mPowerMgr->isScreenOff() &&
+                (mDomBridge->hasPendingPreRenderEvents() || mWindow.isDirty())) {
+                if (mDomBridge->hasPendingPreRenderEvents()) {
+                    mDomBridge->flushPreRenderEvents(false);
+                    drainJobs();
+                    checkPendingNavigation();
+                }
+                mDomBridge->ensureLayout();
                 mDomBridge->flushPostRenderEvents();
                 drainJobs();
                 checkPendingNavigation();
+
                 if (!mPowerMgr->isScreenOff() && mWindow.isDirty()) {
+                    mDomBridge->ensureLayout();
                     mWindow.renderAndPresent(mDomBridge->activeRoot());
                     mDomBridge->flushPostRenderEvents();
                     drainJobs();
+                    checkPendingNavigation();
                 }
             }
             mWindow.flush();
@@ -337,8 +353,10 @@ public:
             mergeTimeout(nextLooperMs);
             mergeTimeout(nextToastMs);
             mergeTimeout(nextPowerMs);
-            if (!mRetiredSessions.empty()) {
-                mergeTimeout(500);
+            mergeTimeout(nextReapMs);
+            if (!mPowerMgr->isScreenOff() &&
+                (mWindow.isDirty() || mDomBridge->hasPendingPreRenderEvents())) {
+                mergeTimeout(0);
             }
 
             std::vector<struct pollfd> pfds;
@@ -349,6 +367,7 @@ public:
 
             if (wlFd >= 0) pfds.push_back(pollfd{wlFd, POLLIN, 0});
             if (looperFd >= 0) pfds.push_back(pollfd{looperFd, POLLIN, 0});
+            if (g_quitWakeFd >= 0) pfds.push_back(pollfd{g_quitWakeFd, POLLIN, 0});
             size_t evStartIdx = pfds.size();
             mPowerMgr->appendPollFds(pfds);
 
@@ -369,6 +388,9 @@ public:
             if (looperFd >= 0) {
                 ++idx; // drained at top of loop
             }
+            if (g_quitWakeFd >= 0) {
+                ++idx;
+            }
             mPowerMgr->processPollEvents(pfds, evStartIdx);
         }
     }
@@ -379,6 +401,8 @@ private:
         JSContext *ctx = nullptr;
         JQuick::RuntimeOpaque rtOpaque;
         JQuick::AppContextOpaque ctxOpaque;
+        int reapAttempts = 0;
+        int64_t nextReapMs = 0;
     };
 
     struct TempJsParser {
@@ -562,6 +586,8 @@ private:
                 } else {
                     // Detached native plugin worker threads still hold JSValue callbacks;
                     // retire session until worker threads complete and release their refs.
+                    mSession->reapAttempts = 0;
+                    mSession->nextReapMs = monotonicNowMs() + 1500;
                     mRetiredSessions.push_back(std::move(mSession));
                 }
             } else {
@@ -572,13 +598,19 @@ private:
         mWindow.trimImageCache();
     }
 
-    void reapRetiredSessions(bool shuttingDown) {
+    int64_t reapRetiredSessions(bool shuttingDown) {
+        int64_t now = monotonicNowMs();
+        int64_t nextWakeMs = -1;
         for (auto it = mRetiredSessions.begin(); it != mRetiredSessions.end(); ) {
             JsSession *s = it->get();
             if (s->rtOpaque.mainLooper.get()) {
                 s->rtOpaque.mainLooper->clearPendingTasks();
             }
-            if (s->rt) {
+            if (!s->rt) {
+                it = mRetiredSessions.erase(it);
+                continue;
+            }
+            if (shuttingDown || (s->reapAttempts < 3 && now >= s->nextReapMs)) {
                 JS_RunGC(s->rt);
                 JSMemoryUsage mu{};
                 JS_ComputeMemoryUsage(s->rt, &mu);
@@ -594,12 +626,18 @@ private:
                     it = mRetiredSessions.erase(it);
                     continue;
                 }
-            } else {
-                it = mRetiredSessions.erase(it);
-                continue;
+                ++s->reapAttempts;
+                if (s->reapAttempts < 3) {
+                    s->nextReapMs = now + static_cast<int64_t>(s->reapAttempts) * 2500;
+                }
+            }
+            if (s->reapAttempts < 3) {
+                int64_t waitMs = std::max<int64_t>(50, s->nextReapMs - now);
+                if (nextWakeMs < 0 || waitMs < nextWakeMs) nextWakeMs = waitMs;
             }
             ++it;
         }
+        return nextWakeMs;
     }
 
     void loadAppNativeLibraries(const std::string &libsDir) {
@@ -981,8 +1019,13 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
-    signal(SIGINT, onSignal);
-    signal(SIGTERM, onSignal);
+    g_quitWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct sigaction sa{};
+    sa.sa_handler = onSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Do not set SA_RESTART so poll() wakes immediately
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGSEGV, onCrashSignal);
     signal(SIGABRT, onCrashSignal);
@@ -1021,5 +1064,9 @@ int main(int argc, char **argv) {
     }
     host.runLoop();
     host.shutdown();
+    if (g_quitWakeFd >= 0) {
+        close(g_quitWakeFd);
+        g_quitWakeFd = -1;
+    }
     return 0;
 }

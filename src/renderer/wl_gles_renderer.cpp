@@ -474,15 +474,55 @@ uint32_t Gles2Renderer::uploadCairoSurface(cairo_surface_t *surf, uint32_t exist
     return tex;
 }
 
+void Gles2Renderer::pruneImageCacheIfNeeded() {
+    if (mImageTexCache.size() < 256) return;
+    flushBatch();
+    mBoundTex = mWhiteTex;
+    glBindTexture(GL_TEXTURE_2D, mWhiteTex);
+
+    // First pass: evict textures not bound in recent frames
+    for (auto it = mImageTexCache.begin(); it != mImageTexCache.end(); ) {
+        if (mFrameSeq > it->second.lastFrame + 8) {
+            GLuint t = it->second.tex;
+            if (t) glDeleteTextures(1, &t);
+            it = mImageTexCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (mImageTexCache.size() < 240) return;
+
+    // Fallback LRU trim: evict oldest 48 entries instead of clearing the entire cache
+    std::vector<std::pair<uint64_t, std::string>> byAge;
+    byAge.reserve(mImageTexCache.size());
+    for (const auto &kv : mImageTexCache) {
+        byAge.emplace_back(kv.second.lastFrame, kv.first);
+    }
+    std::sort(byAge.begin(), byAge.end());
+    size_t toDrop = std::min<size_t>(48, byAge.size());
+    for (size_t i = 0; i < toDrop; ++i) {
+        auto it = mImageTexCache.find(byAge[i].second);
+        if (it != mImageTexCache.end()) {
+            GLuint t = it->second.tex;
+            if (t) glDeleteTextures(1, &t);
+            mImageTexCache.erase(it);
+        }
+    }
+}
+
 const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
     const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver) {
     if (src.empty()) return nullptr;
     auto it = mImageTexCache.find(src);
     if (it != mImageTexCache.end()) {
+        it->second.lastFrame = mFrameSeq;
         if (ownerNode) {
             if (!ownerNode->attrs.count("__natW")) {
                 ownerNode->attrs["__natW"] = std::to_string(it->second.w);
                 ownerNode->attrs["__natH"] = std::to_string(it->second.h);
+                if (ownerNode->style.width.isAuto() || ownerNode->style.height.isAuto()) {
+                    ownerNode->markLayoutDirty();
+                }
             }
             if (ownerNode->hasEventLoad &&
                 (ownerNode->notifiedImgSrc != src || ownerNode->notifiedImgState != 1) &&
@@ -496,34 +536,23 @@ const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
     cairo_surface_t *surf = imgResolver ? imgResolver(src, ownerNode) : nullptr;
     if (!surf) return nullptr;
 
-    if (mImageTexCache.size() >= 96) {
-        flushBatch();
-        mBoundTex = mWhiteTex;
-        glBindTexture(GL_TEXTURE_2D, mWhiteTex);
-        for (auto &kv : mImageTexCache) {
-            if (kv.second.tex) {
-                GLuint t = kv.second.tex;
-                glDeleteTextures(1, &t);
-            }
-        }
-        mImageTexCache.clear();
-    }
+    pruneImageCacheIfNeeded();
 
     int w = 0, h = 0;
     uint32_t tex = uploadCairoSurface(surf, 0, &w, &h);
     if (!tex) return nullptr;
 
-    auto res = mImageTexCache.emplace(src, GlTexEntry{tex, w, h});
+    auto res = mImageTexCache.emplace(src, GlTexEntry{tex, w, h, mFrameSeq});
     return &res.first->second;
 }
 
 void Gles2Renderer::pruneTextCacheIfNeeded() {
-    if (mTextTexCache.size() < 320) return;
+    if (mTextTexCache.size() < 512) return;
     flushBatch();
     mBoundTex = mWhiteTex;
     glBindTexture(GL_TEXTURE_2D, mWhiteTex);
     for (auto it = mTextTexCache.begin(); it != mTextTexCache.end(); ) {
-        if (mFrameSeq > it->second.lastFrame + 4) {
+        if (mFrameSeq > it->second.lastFrame + 6) {
             GLuint t = it->second.tex;
             if (t) glDeleteTextures(1, &t);
             it = mTextTexCache.erase(it);
@@ -531,14 +560,22 @@ void Gles2Renderer::pruneTextCacheIfNeeded() {
             ++it;
         }
     }
-    if (mTextTexCache.size() >= 380) {
-        for (auto &kv : mTextTexCache) {
-            if (kv.second.tex) {
-                GLuint t = kv.second.tex;
-                glDeleteTextures(1, &t);
+    if (mTextTexCache.size() >= 576) {
+        std::vector<std::pair<uint64_t, uint64_t>> byAge;
+        byAge.reserve(mTextTexCache.size());
+        for (const auto &kv : mTextTexCache) {
+            byAge.emplace_back(kv.second.lastFrame, kv.first);
+        }
+        std::sort(byAge.begin(), byAge.end());
+        size_t toDrop = std::min<size_t>(128, byAge.size());
+        for (size_t i = 0; i < toDrop; ++i) {
+            auto it = mTextTexCache.find(byAge[i].second);
+            if (it != mTextTexCache.end()) {
+                GLuint t = it->second.tex;
+                if (t) glDeleteTextures(1, &t);
+                mTextTexCache.erase(it);
             }
         }
-        mTextTexCache.clear();
     }
 }
 
@@ -601,6 +638,8 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     cairo_set_source_rgba(cr, col.r, col.g, col.b, col.a);
 
     std::vector<std::string> drawLines;
+    std::vector<size_t> cpOffsets;
+    std::string subBuf;
     size_t lineStart = 0;
     while (lineStart <= txt.size()) {
         size_t nl = txt.find('\n', lineStart);
@@ -613,32 +652,42 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
             cairo_text_extents(cr, para.c_str(), &fullExt);
             double fullW = fullExt.x_advance > 0 ? fullExt.x_advance : fullExt.width;
             if (fullW <= availW + 1.5) {
-                drawLines.push_back(para);
+                drawLines.push_back(std::move(para));
                 if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines &&
                     nl != std::string::npos && !drawLines.back().empty()) {
                     popLastUtf8Char(drawLines.back());
                     drawLines.back() += "…";
                 }
             } else {
-                size_t pos = 0;
-                while (pos < para.size()) {
-                    size_t cur = pos;
-                    size_t lastFit = pos;
-                    while (cur < para.size()) {
-                        size_t nxt = nextUtf8Step(para, cur);
-                        std::string sub = para.substr(pos, nxt - pos);
+                cpOffsets.clear();
+                cpOffsets.push_back(0);
+                for (size_t p = 0; p < para.size();) {
+                    p = nextUtf8Step(para, p);
+                    cpOffsets.push_back(p);
+                }
+                size_t idx = 0;
+                const size_t nCp = cpOffsets.size() - 1;
+                while (idx < nCp) {
+                    size_t lo = idx + 1;
+                    size_t hi = nCp;
+                    size_t bestIdx = idx + 1;
+                    while (lo <= hi) {
+                        size_t mid = lo + (hi - lo) / 2;
+                        subBuf.assign(para, cpOffsets[idx], cpOffsets[mid] - cpOffsets[idx]);
                         cairo_text_extents_t ext{};
-                        cairo_text_extents(cr, sub.c_str(), &ext);
+                        cairo_text_extents(cr, subBuf.c_str(), &ext);
                         double w = ext.x_advance > 0 ? ext.x_advance : ext.width;
-                        if (w > availW + 1.5 && cur > pos) break;
-                        lastFit = nxt;
-                        cur = nxt;
+                        if (w <= availW + 1.5 || mid == idx + 1) {
+                            bestIdx = mid;
+                            lo = mid + 1;
+                        } else {
+                            hi = mid - 1;
+                        }
                     }
-                    if (lastFit == pos) lastFit = nextUtf8Step(para, pos);
-                    drawLines.push_back(para.substr(pos, lastFit - pos));
-                    pos = lastFit;
+                    drawLines.push_back(para.substr(cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]));
+                    idx = bestIdx;
                     if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines) {
-                        if (pos < para.size() || nl != std::string::npos) {
+                        if (idx < nCp || nl != std::string::npos) {
                             if (!drawLines.back().empty()) {
                                 popLastUtf8Char(drawLines.back());
                                 drawLines.back() += "…";
@@ -884,6 +933,45 @@ void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, fl
     mBatch.push_back(v0); mBatch.push_back(v2); mBatch.push_back(v3);
 }
 
+void Gles2Renderer::prefetchSubtreeImages(DomNode *node,
+                                          float baseX,
+                                          float baseY,
+                                          int stripOffsetY,
+                                          const ImageResolver &imgResolver) {
+    if (!node || !imgResolver || node->style.displayNone || !node->hasImageDescendant) return;
+    const LayoutBox &box = node->layout;
+    const ComputedStyle &st = node->style;
+    float nx = (st.position == PositionType::Fixed) ? box.x : (baseX + box.x);
+    float ny = (st.position == PositionType::Fixed) ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
+
+    if (!node->hasFixedDescendant && !mClipStack.empty()) {
+        const ClipState &cs = mClipStack.back();
+        const float kPrefetchMargin = 140.0f;
+        if (nx + node->visualMaxX < cs.x0 - kPrefetchMargin ||
+            nx + node->visualMinX > cs.x1 + kPrefetchMargin ||
+            ny + node->visualMaxY < cs.y0 - kPrefetchMargin ||
+            ny + node->visualMinY > cs.y1 + kPrefetchMargin) {
+            return;
+        }
+    }
+
+    if (node->tag == "image" || node->tag == "img") {
+        auto it = node->attrs.find("src");
+        if (it != node->attrs.end() && !it->second.empty()) {
+            (void)imgResolver(it->second, node);
+        }
+        return;
+    }
+
+    float childX = node->isScrollable() ? (nx - node->scrollX) : nx;
+    float childY = node->isScrollable() ? (ny - node->scrollY) : ny;
+    for (DomNode *ch : node->children) {
+        if (ch->hasImageDescendant) {
+            prefetchSubtreeImages(ch, childX, childY, stripOffsetY, imgResolver);
+        }
+    }
+}
+
 void Gles2Renderer::paintNodeGl(DomNode *node,
                                 float baseX,
                                 float baseY,
@@ -895,6 +983,28 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     if (!node || node->style.displayNone || node->tag == "#comment") return;
     const LayoutBox &box = node->layout;
     const ComputedStyle &st = node->style;
+
+    float nx = (st.position == PositionType::Fixed) ? box.x : (baseX + box.x);
+    float ny = (st.position == PositionType::Fixed) ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
+
+    // O(1) subtree viewport/clip culling using precomputed visual bounds
+    if (!node->hasFixedDescendant && !mClipStack.empty()) {
+        const ClipState &cs = mClipStack.back();
+        if (nx + node->visualMaxX < cs.x0 || nx + node->visualMinX > cs.x1 ||
+            ny + node->visualMaxY < cs.y0 || ny + node->visualMinY > cs.y1) {
+            if (node->hasImageDescendant) {
+                const float kPrefetchMargin = 140.0f;
+                if (nx + node->visualMaxX >= cs.x0 - kPrefetchMargin &&
+                    nx + node->visualMinX <= cs.x1 + kPrefetchMargin &&
+                    ny + node->visualMaxY >= cs.y0 - kPrefetchMargin &&
+                    ny + node->visualMinY <= cs.y1 + kPrefetchMargin) {
+                    prefetchSubtreeImages(node, baseX, baseY, stripOffsetY, imgResolver);
+                }
+            }
+            return;
+        }
+    }
+
     if (box.w <= 0.1f || box.h <= 0.1f || st.opacity <= 0.002f) {
         if ((node->tag == "image" || node->tag == "img") && imgResolver) {
             auto it = node->attrs.find("src");
@@ -905,8 +1015,6 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         return;
     }
 
-    float nx = (st.position == PositionType::Fixed) ? box.x : (baseX + box.x);
-    float ny = (st.position == PositionType::Fixed) ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
     float effOpacity = baseOpacity * st.opacity;
 
     if (st.backgroundColor.isVisible()) {
@@ -915,27 +1023,33 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                              st.backgroundColor.b, st.backgroundColor.a * effOpacity);
     }
 
+    // Childless <image> nodes are already SDF-clipped analytically in emitTexturedQuad,
+    // avoiding 2 redundant VBO flushes + glScissor state changes per visible icon!
     bool doClip = st.overflowHidden || node->isScrollable() ||
-                  (st.borderRadius > 0.5f && (!node->children.empty() || node->tag == "image"));
+                  (st.borderRadius > 0.5f && !node->children.empty());
     if (doClip) {
         pushClip(nx, ny, box.w, box.h, st.borderRadius);
     }
 
     if (node->tag == "image" || node->tag == "img") {
-        std::string src = node->attrs.count("src") ? node->attrs.at("src") : "";
+        auto itSrc = node->attrs.find("src");
+        static const std::string kEmpty;
+        const std::string &src = (itSrc != node->attrs.end()) ? itSrc->second : kEmpty;
         const GlTexEntry *img = resolveImageTex(src, node, imgResolver);
         if (img && img->w > 0 && img->h > 0) {
-            std::string resize = node->attrs.count("resize") ? node->attrs.at("resize")
-                               : (node->attrs.count("mode") ? node->attrs.at("mode") : "contain");
+            auto itRes = node->attrs.find("resize");
+            auto itMode = (itRes == node->attrs.end()) ? node->attrs.find("mode") : node->attrs.end();
+            const std::string *resizePtr = (itRes != node->attrs.end()) ? &itRes->second
+                                         : (itMode != node->attrs.end() ? &itMode->second : nullptr);
             float sx = box.w / static_cast<float>(img->w);
             float sy = box.h / static_cast<float>(img->h);
             float dx = 0.0f, dy = 0.0f;
-            if (resize == "cover" || resize == "aspectFill") {
+            if (resizePtr && (*resizePtr == "cover" || *resizePtr == "aspectFill")) {
                 float sc = std::max(sx, sy);
                 dx = (box.w - img->w * sc) * 0.5f;
                 dy = (box.h - img->h * sc) * 0.5f;
                 sx = sy = sc;
-            } else if (resize != "stretch" && resize != "scaleToFill") {
+            } else if (!resizePtr || (*resizePtr != "stretch" && *resizePtr != "scaleToFill")) {
                 float sc = std::min(sx, sy);
                 dx = (box.w - img->w * sc) * 0.5f;
                 dy = (box.h - img->h * sc) * 0.5f;
@@ -955,18 +1069,24 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         }
     } else if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext" ||
                node->tag == "input" || node->tag == "textarea") {
-        std::string txt;
+        const std::string *txtPtr = nullptr;
         ColorRGBA col = st.color;
         if (node->tag == "input" || node->tag == "textarea") {
-            txt = node->attrs.count("value") ? node->attrs.at("value") : "";
-            if (txt.empty() && node->attrs.count("placeholder")) {
-                txt = node->attrs.at("placeholder");
-                col = ColorRGBA{0.52f, 0.53f, 0.56f, 1.0f};
+            auto itVal = node->attrs.find("value");
+            if (itVal != node->attrs.end() && !itVal->second.empty()) {
+                txtPtr = &itVal->second;
+            } else {
+                auto itPh = node->attrs.find("placeholder");
+                if (itPh != node->attrs.end() && !itPh->second.empty()) {
+                    txtPtr = &itPh->second;
+                    col = ColorRGBA{0.52f, 0.53f, 0.56f, 1.0f};
+                }
             }
         } else {
-            txt = node->collectText();
+            const std::string &rt = node->resolvedText();
+            if (!rt.empty()) txtPtr = &rt;
         }
-        if (!txt.empty()) {
+        if (txtPtr && !txtPtr->empty()) {
             bool visible = true;
             if (!mClipStack.empty()) {
                 const ClipState &cs = mClipStack.back();
@@ -975,7 +1095,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                 }
             }
             if (visible) {
-                const TextTexEntry *tt = resolveTextTex(node, txt, col, logicalW, logicalH);
+                const TextTexEntry *tt = resolveTextTex(node, *txtPtr, col, logicalW, logicalH);
                 if (tt) {
                     float sx = std::round(nx);
                     float sy = std::round(ny);
@@ -991,12 +1111,8 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         float childX = node->isScrollable() ? (nx - node->scrollX) : nx;
         float childY = node->isScrollable() ? (ny - node->scrollY) : ny;
         for (DomNode *ch : node->children) {
-            if (ch->tag == "#text" && node->children.size() > 1) {
-                bool wsOnly = true;
-                for (char c : ch->text) {
-                    if (!std::isspace(static_cast<unsigned char>(c))) { wsOnly = false; break; }
-                }
-                if (wsOnly) continue;
+            if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
+                continue;
             }
             paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH, imgResolver);
         }

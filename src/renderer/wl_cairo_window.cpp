@@ -228,31 +228,61 @@ cairo_surface_t *loadWebpFromMemory(const uint8_t *buf, size_t len) {
     return surf;
 }
 
-cairo_surface_t *decodeImageMemory(const uint8_t *buf, size_t len) {
+cairo_surface_t *downscaleSurfaceIfOversized(cairo_surface_t *surf, int maxW = 800, int maxH = 320) {
+    if (!surf) return nullptr;
+    int w = cairo_image_surface_get_width(surf);
+    int h = cairo_image_surface_get_height(surf);
+    if (w <= maxW && h <= maxH) return surf;
+
+    double sc = std::min(static_cast<double>(maxW) / static_cast<double>(w),
+                         static_cast<double>(maxH) / static_cast<double>(h));
+    int nw = std::max(1, static_cast<int>(std::round(w * sc)));
+    int nh = std::max(1, static_cast<int>(std::round(h * sc)));
+
+    cairo_surface_t *scaled = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, nw, nh);
+    if (!scaled || cairo_surface_status(scaled) != CAIRO_STATUS_SUCCESS) {
+        if (scaled) cairo_surface_destroy(scaled);
+        return surf;
+    }
+    cairo_t *cr = cairo_create(scaled);
+    cairo_scale(cr, static_cast<double>(nw) / static_cast<double>(w),
+                static_cast<double>(nh) / static_cast<double>(h));
+    cairo_set_source_surface(cr, surf, 0.0, 0.0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(scaled);
+    cairo_surface_destroy(surf);
+    return scaled;
+}
+
+cairo_surface_t *decodeImageMemorySized(const uint8_t *buf, size_t len, int *outOrigW = nullptr, int *outOrigH = nullptr) {
     if (!buf || len < 4) return nullptr;
+    cairo_surface_t *raw = nullptr;
     // PNG magic
     if (len >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G') {
         MemPngReader rdr{buf, len, 0};
         cairo_surface_t *s = cairo_image_surface_create_from_png_stream(pngReadFromMem, &rdr);
         if (s && cairo_surface_status(s) == CAIRO_STATUS_SUCCESS &&
             cairo_image_surface_get_width(s) > 0 && cairo_image_surface_get_height(s) > 0) {
-            return s;
+            raw = s;
+        } else if (s) {
+            cairo_surface_destroy(s);
         }
-        if (s) cairo_surface_destroy(s);
-        return nullptr;
+    } else if (buf[0] == 0xFF && buf[1] == 0xD8) {
+        // JPEG magic
+        raw = loadJpegFromMemory(buf, len);
+    } else if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0) {
+        // WebP magic: "RIFF" .... "WEBP"
+        raw = loadWebpFromMemory(buf, len);
     }
-    // JPEG magic
-    if (buf[0] == 0xFF && buf[1] == 0xD8) {
-        return loadJpegFromMemory(buf, len);
-    }
-    // WebP magic: "RIFF" .... "WEBP"
-    if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0) {
-        return loadWebpFromMemory(buf, len);
-    }
-    return nullptr;
+    if (!raw) return nullptr;
+    if (outOrigW) *outOrigW = cairo_image_surface_get_width(raw);
+    if (outOrigH) *outOrigH = cairo_image_surface_get_height(raw);
+    return downscaleSurfaceIfOversized(raw);
 }
 
-cairo_surface_t *loadImageFileAuto(const std::string &path) {
+cairo_surface_t *loadImageFileAuto(const std::string &path, int *outOrigW = nullptr, int *outOrigH = nullptr) {
     FILE *fp = fopen(path.c_str(), "rb");
     if (!fp) return nullptr;
     fseek(fp, 0, SEEK_END);
@@ -266,7 +296,7 @@ cairo_surface_t *loadImageFileAuto(const std::string &path) {
     size_t rd = fread(buf.data(), 1, buf.size(), fp);
     fclose(fp);
     if (rd != buf.size()) return nullptr;
-    return decodeImageMemory(buf.data(), buf.size());
+    return decodeImageMemorySized(buf.data(), buf.size(), outOrigW, outOrigH);
 }
 
 uint64_t fnv1a64(const std::string &s) {
@@ -390,7 +420,7 @@ bool downloadUrlToCache(void *curlHandle, const std::string &url, const std::str
 struct DownloadJob {
     std::string url;
     std::string cachePath;
-    std::function<void(bool ok)> onDone;
+    std::function<void(cairo_surface_t *surf, int origW, int origH)> onDone;
 };
 
 class ImageDownloadPool {
@@ -426,8 +456,25 @@ private:
                 job = std::move(mQueue.front());
                 mQueue.pop_front();
             }
-            bool ok = downloadUrlToCache(curlHandle, job.url, job.cachePath);
-            if (job.onDone) job.onDone(ok);
+
+            cairo_surface_t *decoded = nullptr;
+            int origW = 0, origH = 0;
+            struct stat st{};
+            if (stat(job.cachePath.c_str(), &st) == 0 && st.st_size > 8) {
+                decoded = loadImageFileAuto(job.cachePath, &origW, &origH);
+                if (!decoded) {
+                    unlink(job.cachePath.c_str());
+                }
+            }
+            if (!decoded) {
+                if (downloadUrlToCache(curlHandle, job.url, job.cachePath)) {
+                    decoded = loadImageFileAuto(job.cachePath, &origW, &origH);
+                    if (!decoded) {
+                        unlink(job.cachePath.c_str());
+                    }
+                }
+            }
+            if (job.onDone) job.onDone(decoded, origW, origH);
         }
     }
 
@@ -813,13 +860,21 @@ void WlCairoWindow::trimImageCache() {
         mGlRenderer->clearCaches();
     }
     for (auto &kv : mImageCache) {
-        if (kv.second) cairo_surface_destroy(kv.second);
+        if (kv.second.surface) cairo_surface_destroy(kv.second.surface);
     }
     mImageCache.clear();
     mPendingImageEvents.clear();
+    std::vector<CompletedImageDecode> staleDecodes;
     {
         std::lock_guard<std::mutex> lk(mDownloadMutex);
+        ++mCacheEpoch;
+        mPendingDownloads.clear();
         mFailedDownloads.clear();
+        staleDecodes.swap(mCompletedDecodes);
+        mHasCompletedDecodes.store(false, std::memory_order_release);
+    }
+    for (auto &d : staleDecodes) {
+        if (d.surface) cairo_surface_destroy(d.surface);
     }
 }
 
@@ -848,15 +903,65 @@ int64_t WlCairoWindow::lastFrameUs() const {
     return (mGlRenderer && mGlRenderer->isReady()) ? mGlRenderer->lastFrameUs() : mLastShmFrameUs;
 }
 
+void WlCairoWindow::insertImageCacheEntry(const std::string &src, cairo_surface_t *surf, int origW, int origH) {
+    if (!surf) return;
+    auto existing = mImageCache.find(src);
+    if (existing != mImageCache.end()) {
+        if (existing->second.surface && existing->second.surface != surf) {
+            cairo_surface_destroy(existing->second.surface);
+        }
+        existing->second = CachedImageEntry{surf, origW, origH, ++mImageUseSeq};
+        return;
+    }
+
+    if (mImageCache.size() >= 256) {
+        std::vector<std::pair<uint64_t, std::string>> byAge;
+        byAge.reserve(mImageCache.size());
+        for (const auto &kv : mImageCache) {
+            byAge.emplace_back(kv.second.lastUse, kv.first);
+        }
+        std::sort(byAge.begin(), byAge.end());
+        size_t toDrop = std::min<size_t>(32, byAge.size());
+        for (size_t i = 0; i < toDrop; ++i) {
+            auto vit = mImageCache.find(byAge[i].second);
+            if (vit != mImageCache.end()) {
+                if (vit->second.surface) cairo_surface_destroy(vit->second.surface);
+                mImageCache.erase(vit);
+            }
+        }
+    }
+    mImageCache.emplace(src, CachedImageEntry{surf, origW, origH, ++mImageUseSeq});
+}
+
+void WlCairoWindow::drainCompletedImageDecodes() {
+    if (!mHasCompletedDecodes.load(std::memory_order_acquire)) return;
+    std::vector<CompletedImageDecode> batch;
+    {
+        std::lock_guard<std::mutex> lk(mDownloadMutex);
+        batch.swap(mCompletedDecodes);
+        mHasCompletedDecodes.store(false, std::memory_order_release);
+    }
+    for (auto &item : batch) {
+        if (item.surface) {
+            int iw = item.origW > 0 ? item.origW : cairo_image_surface_get_width(item.surface);
+            int ih = item.origH > 0 ? item.origH : cairo_image_surface_get_height(item.surface);
+            insertImageCacheEntry(item.src, item.surface, iw, ih);
+        }
+    }
+}
+
 cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomNode *ownerNode) {
-    auto notifyLoad = [&](cairo_surface_t *surf) {
+    drainCompletedImageDecodes();
+
+    auto notifyLoad = [&](cairo_surface_t *surf, int origW, int origH) {
         if (!surf || !ownerNode) return;
-        int iw = cairo_image_surface_get_width(surf);
-        int ih = cairo_image_surface_get_height(surf);
+        int iw = origW > 0 ? origW : cairo_image_surface_get_width(surf);
+        int ih = origH > 0 ? origH : cairo_image_surface_get_height(surf);
         if (!ownerNode->attrs.count("__natW")) {
             ownerNode->attrs["__natW"] = std::to_string(iw);
             ownerNode->attrs["__natH"] = std::to_string(ih);
             if (ownerNode->style.width.isAuto() || ownerNode->style.height.isAuto()) {
+                ownerNode->markLayoutDirty();
                 mDirty = true;
             }
         }
@@ -884,19 +989,21 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
 
     auto it = mImageCache.find(src);
     if (it != mImageCache.end()) {
-        cairo_surface_t *cached = it->second;
-        if (cached) notifyLoad(cached);
+        it->second.lastUse = ++mImageUseSeq;
+        cairo_surface_t *cached = it->second.surface;
+        if (cached) notifyLoad(cached, it->second.origW, it->second.origH);
         else notifyError();
         return cached;
     }
 
     cairo_surface_t *loaded = nullptr;
+    int origW = 0, origH = 0;
     if (src.rfind("data:image/", 0) == 0) {
         size_t comma = src.find(',');
         if (comma != std::string::npos) {
             std::vector<uint8_t> raw = decodeBase64(src.substr(comma + 1));
             if (raw.size() >= 8) {
-                loaded = decodeImageMemory(raw.data(), raw.size());
+                loaded = decodeImageMemorySized(raw.data(), raw.size(), &origW, &origH);
             }
         }
         if (!loaded) {
@@ -904,63 +1011,58 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
             return nullptr;
         }
     } else if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "/tmp/of_img_cache/%016llx.img",
-                 static_cast<unsigned long long>(fnv1a64(src)));
-        std::string cacheFile(buf);
-        struct stat st{};
-        if (stat(cacheFile.c_str(), &st) == 0 && st.st_size > 8) {
-            loaded = loadImageFileAuto(cacheFile);
-            if (!loaded) {
-                unlink(cacheFile.c_str());
-                {
-                    std::lock_guard<std::mutex> lk(mDownloadMutex);
-                    mPendingDownloads.erase(src);
-                    mFailedDownloads.insert(src);
-                }
-                notifyError();
-                return nullptr;
+        bool alreadyFailed = false;
+        bool needSubmit = false;
+        uint64_t epoch = 0;
+        {
+            std::lock_guard<std::mutex> lk(mDownloadMutex);
+            epoch = mCacheEpoch;
+            if (mFailedDownloads.count(src)) {
+                alreadyFailed = true;
+            } else if (!mPendingDownloads.count(src)) {
+                mPendingDownloads.insert(src);
+                needSubmit = true;
             }
-            {
-                std::lock_guard<std::mutex> lk(mDownloadMutex);
-                mPendingDownloads.erase(src);
-                mFailedDownloads.erase(src);
-            }
-        } else {
-            bool alreadyFailed = false;
-            bool needSubmit = false;
-            {
-                std::lock_guard<std::mutex> lk(mDownloadMutex);
-                if (mFailedDownloads.count(src)) {
-                    alreadyFailed = true;
-                } else if (!mPendingDownloads.count(src)) {
-                    mPendingDownloads.insert(src);
-                    needSubmit = true;
-                }
-            }
-            if (alreadyFailed) {
-                notifyError();
-                return nullptr;
-            }
-            if (needSubmit) {
-                AsyncWakeCallback wake = mAsyncWakeCb;
-                ImageDownloadPool::instance().submit(DownloadJob{
-                    src,
-                    cacheFile,
-                    [this, src, wake](bool ok) {
-                        {
-                            std::lock_guard<std::mutex> lk(mDownloadMutex);
+        }
+        if (alreadyFailed) {
+            notifyError();
+            return nullptr;
+        }
+        if (needSubmit) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "/tmp/of_img_cache/%016llx.img",
+                     static_cast<unsigned long long>(fnv1a64(src)));
+            std::string cacheFile(buf);
+            AsyncWakeCallback wake = mAsyncWakeCb;
+            ImageDownloadPool::instance().submit(DownloadJob{
+                src,
+                cacheFile,
+                [this, src, epoch, wake](cairo_surface_t *decodedSurf, int ow, int oh) {
+                    bool discard = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mDownloadMutex);
+                        if (epoch != mCacheEpoch) {
+                            discard = true;
+                        } else {
                             mPendingDownloads.erase(src);
-                            if (!ok) {
+                            if (decodedSurf) {
+                                mFailedDownloads.erase(src);
+                                mCompletedDecodes.push_back(CompletedImageDecode{src, decodedSurf, ow, oh});
+                                mHasCompletedDecodes.store(true, std::memory_order_release);
+                            } else {
                                 mFailedDownloads.insert(src);
                             }
                         }
-                        if (wake) wake();
                     }
-                });
-            }
-            return nullptr;
+                    if (discard && decodedSurf) {
+                        cairo_surface_destroy(decodedSurf);
+                        return;
+                    }
+                    if (wake) wake();
+                }
+            });
         }
+        return nullptr;
     } else {
         std::string localPath = src;
         if (localPath.rfind("file://", 0) == 0) {
@@ -973,7 +1075,7 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
             if (localPath.rfind("./", 0) == 0) localPath.erase(0, 2);
             localPath = mWorkspaceDir + "/" + localPath;
         }
-        loaded = loadImageFileAuto(localPath);
+        loaded = loadImageFileAuto(localPath, &origW, &origH);
         if (!loaded) {
             notifyError();
             return nullptr;
@@ -981,13 +1083,8 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
     }
 
     if (loaded) {
-        if (mImageCache.size() >= 192) {
-            auto victim = mImageCache.begin();
-            if (victim->second) cairo_surface_destroy(victim->second);
-            mImageCache.erase(victim);
-        }
-        mImageCache[src] = loaded;
-        notifyLoad(loaded);
+        insertImageCacheEntry(src, loaded, origW, origH);
+        notifyLoad(loaded, origW, origH);
     }
     return loaded;
 }
@@ -996,6 +1093,17 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     if (!node || node->style.displayNone || node->tag == "#comment") return;
     const LayoutBox &box = node->layout;
     const ComputedStyle &st = node->style;
+
+    // O(1) subtree culling in Cairo user-space against active clip extents
+    if (!node->hasFixedDescendant && st.position != PositionType::Fixed) {
+        double cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;
+        cairo_clip_extents(cr, &cx1, &cy1, &cx2, &cy2);
+        if (box.x + node->visualMaxX < cx1 || box.x + node->visualMinX > cx2 ||
+            box.y + node->visualMaxY < cy1 || box.y + node->visualMinY > cy2) {
+            return;
+        }
+    }
+
     if (box.w <= 0.1f || box.h <= 0.1f || st.opacity <= 0.002f) {
         if (node->tag == "image" || node->tag == "img") {
             auto it = node->attrs.find("src");
@@ -1035,7 +1143,9 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
 
     // Content rendering by tag
     if (node->tag == "image" || node->tag == "img") {
-        std::string src = node->attrs.count("src") ? node->attrs.at("src") : "";
+        auto itSrc = node->attrs.find("src");
+        static const std::string kEmpty;
+        const std::string &src = (itSrc != node->attrs.end()) ? itSrc->second : kEmpty;
         cairo_surface_t *img = resolveImageSurface(src, node);
         if (img) {
             int iw = cairo_image_surface_get_width(img);
@@ -1077,19 +1187,26 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         }
     } else if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext" ||
                node->tag == "input" || node->tag == "textarea") {
-        std::string txt;
+        const std::string *txtPtr = nullptr;
         ColorRGBA col = st.color;
         if (node->tag == "input" || node->tag == "textarea") {
-            txt = node->attrs.count("value") ? node->attrs.at("value") : "";
-            if (txt.empty() && node->attrs.count("placeholder")) {
-                txt = node->attrs.at("placeholder");
-                col = ColorRGBA{0.52f, 0.53f, 0.56f, 1.0f};
+            auto itVal = node->attrs.find("value");
+            if (itVal != node->attrs.end() && !itVal->second.empty()) {
+                txtPtr = &itVal->second;
+            } else {
+                auto itPh = node->attrs.find("placeholder");
+                if (itPh != node->attrs.end() && !itPh->second.empty()) {
+                    txtPtr = &itPh->second;
+                    col = ColorRGBA{0.52f, 0.53f, 0.56f, 1.0f};
+                }
             }
         } else {
-            txt = node->collectText();
+            const std::string &rt = node->resolvedText();
+            if (!rt.empty()) txtPtr = &rt;
         }
 
-        if (!txt.empty()) {
+        if (txtPtr && !txtPtr->empty()) {
+            const std::string &txt = *txtPtr;
             float padL = st.paddingLeft.resolve(box.w, mLogicalW, mLogicalH);
             float padR = st.paddingRight.resolve(box.w, mLogicalW, mLogicalH);
             float padT = st.paddingTop.resolve(box.w, mLogicalW, mLogicalH);
@@ -1114,6 +1231,8 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
 
             // Split into visual wrapped lines
             std::vector<std::string> drawLines;
+            std::vector<size_t> cpOffsets;
+            std::string subBuf;
             size_t lineStart = 0;
             while (lineStart <= txt.size()) {
                 size_t nl = txt.find('\n', lineStart);
@@ -1122,31 +1241,53 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                 if (para.empty()) {
                     drawLines.emplace_back("");
                 } else {
-                    size_t pos = 0;
-                    while (pos < para.size()) {
-                        size_t cur = pos;
-                        size_t lastFit = pos;
-                        while (cur < para.size()) {
-                            size_t nxt = nextUtf8(para, cur);
-                            std::string sub = para.substr(pos, nxt - pos);
-                            cairo_text_extents_t ext{};
-                            cairo_text_extents(cr, sub.c_str(), &ext);
-                            double w = ext.x_advance > 0 ? ext.x_advance : ext.width;
-                            if (w > availW + 1.5 && cur > pos) break;
-                            lastFit = nxt;
-                            cur = nxt;
+                    cairo_text_extents_t fullExt{};
+                    cairo_text_extents(cr, para.c_str(), &fullExt);
+                    double fullW = fullExt.x_advance > 0 ? fullExt.x_advance : fullExt.width;
+                    if (fullW <= availW + 1.5) {
+                        drawLines.push_back(std::move(para));
+                        if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines &&
+                            nl != std::string::npos && !drawLines.back().empty()) {
+                            popLastUtf8(drawLines.back());
+                            drawLines.back() += "…";
                         }
-                        if (lastFit == pos) lastFit = nextUtf8(para, pos);
-                        drawLines.push_back(para.substr(pos, lastFit - pos));
-                        pos = lastFit;
-                        if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines) {
-                            if (pos < para.size() || nl != std::string::npos) {
-                                if (!drawLines.back().empty()) {
-                                    popLastUtf8(drawLines.back());
-                                    drawLines.back() += "…";
+                    } else {
+                        cpOffsets.clear();
+                        cpOffsets.push_back(0);
+                        for (size_t p = 0; p < para.size();) {
+                            p = nextUtf8(para, p);
+                            cpOffsets.push_back(p);
+                        }
+                        size_t idx = 0;
+                        const size_t nCp = cpOffsets.size() - 1;
+                        while (idx < nCp) {
+                            size_t lo = idx + 1;
+                            size_t hi = nCp;
+                            size_t bestIdx = idx + 1;
+                            while (lo <= hi) {
+                                size_t mid = lo + (hi - lo) / 2;
+                                subBuf.assign(para, cpOffsets[idx], cpOffsets[mid] - cpOffsets[idx]);
+                                cairo_text_extents_t ext{};
+                                cairo_text_extents(cr, subBuf.c_str(), &ext);
+                                double w = ext.x_advance > 0 ? ext.x_advance : ext.width;
+                                if (w <= availW + 1.5 || mid == idx + 1) {
+                                    bestIdx = mid;
+                                    lo = mid + 1;
+                                } else {
+                                    hi = mid - 1;
                                 }
                             }
-                            break;
+                            drawLines.push_back(para.substr(cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]));
+                            idx = bestIdx;
+                            if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines) {
+                                if (idx < nCp || nl != std::string::npos) {
+                                    if (!drawLines.back().empty()) {
+                                        popLastUtf8(drawLines.back());
+                                        drawLines.back() += "…";
+                                    }
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -1187,12 +1328,8 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
             cairo_translate(cr, -node->scrollX, -node->scrollY);
         }
         for (DomNode *ch : node->children) {
-            if (ch->tag == "#text" && node->children.size() > 1) {
-                bool wsOnly = true;
-                for (char c : ch->text) {
-                    if (!std::isspace(static_cast<unsigned char>(c))) { wsOnly = false; break; }
-                }
-                if (wsOnly) continue;
+            if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
+                continue;
             }
             paintNode(cr, ch);
         }

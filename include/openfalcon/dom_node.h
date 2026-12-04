@@ -102,6 +102,13 @@ struct LayoutBox {
     float contentH = 0.0f;
 };
 
+struct IntrinsicCacheSlot {
+    bool valid = false;
+    float availWKey = -99999.0f;
+    float outW = 0.0f;
+    float outH = 0.0f;
+};
+
 struct DomNode {
     int id = 0;
     std::string tag;
@@ -114,9 +121,31 @@ struct DomNode {
     DomNode *parent = nullptr;
     std::vector<DomNode *> children;
 
+    // Incremental layout & subtree visual bounds cache
+    bool intrinsicDirty = true;
+    bool subtreeLayoutDirty = true;
+    bool layoutValid = false;
+    bool textCacheValid = false;
+    bool wsOnlyCacheValid = false;
+    bool wsOnlyCached = true;
+    bool hasFixedDescendant = false;
+    bool hasImageDescendant = false;
+    IntrinsicCacheSlot intrinsicCache[2];
+    float lastLayoutW = -1.0f;
+    float lastLayoutH = -1.0f;
+    float lastLayoutVw = -1.0f;
+    float lastLayoutVh = -1.0f;
+    float visualMinX = 0.0f;
+    float visualMinY = 0.0f;
+    float visualMaxX = 0.0f;
+    float visualMaxY = 0.0f;
+    mutable std::string cachedResolvedText;
+
     // Scroll state for <scroller> / <list>
     float scrollX = 0.0f;
     float scrollY = 0.0f;
+    float lastEmittedScrollX = -99999.0f;
+    float lastEmittedScrollY = -99999.0f;
     bool hasEventClick = false;
     bool hasEventScroll = false;
     bool hasEventTouch = false;
@@ -143,7 +172,58 @@ struct DomNode {
         }
     }
 
+    void markLayoutDirty() {
+        for (DomNode *cur = this; cur; cur = cur->parent) {
+            cur->intrinsicDirty = true;
+            cur->subtreeLayoutDirty = true;
+        }
+    }
+
+    void invalidateTextCache() {
+        textCacheValid = false;
+        wsOnlyCacheValid = false;
+        if (parent) {
+            parent->textCacheValid = false;
+        }
+    }
+
+    bool isWhitespaceOnlyText() {
+        if (!wsOnlyCacheValid) {
+            bool ws = true;
+            for (unsigned char c : text) {
+                if (c > 0x20) {
+                    ws = false;
+                    break;
+                }
+            }
+            wsOnlyCached = ws;
+            wsOnlyCacheValid = true;
+        }
+        return wsOnlyCached;
+    }
+
+    const std::string &resolvedText() {
+        if (!textCacheValid) {
+            if (!text.empty()) {
+                cachedResolvedText = text;
+            } else {
+                auto it = attrs.find("value");
+                if (it != attrs.end() && tag == "text") {
+                    cachedResolvedText = it->second;
+                } else {
+                    cachedResolvedText.clear();
+                    for (const auto *ch : children) {
+                        if (ch->tag == "#text") cachedResolvedText += ch->text;
+                    }
+                }
+            }
+            textCacheValid = true;
+        }
+        return cachedResolvedText;
+    }
+
     std::string collectText() const {
+        if (textCacheValid) return cachedResolvedText;
         if (!text.empty()) return text;
         auto it = attrs.find("value");
         if (it != attrs.end() && tag == "text") return it->second;

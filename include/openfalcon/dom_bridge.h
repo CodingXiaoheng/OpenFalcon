@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace openfalcon {
 
@@ -35,8 +36,19 @@ public:
     // Input dispatch from WlCairoWindow
     void onTouch(TouchPhase phase, float lx, float ly);
 
+    // Ensure flex layout is up to date (O(1) no-op when subtreeLayoutDirty is false)
+    void ensureLayout();
+
+    // Flush coalesced scroll/loadmore events once per frame before layout & render
+    bool hasPendingPreRenderEvents() const { return mPendingScrollNodeId > 0; }
+    void flushPreRenderEvents(bool forceFinalScroll = false);
+
     // Post-render image load/error & viewport appear/disappear event dispatch
     void flushPostRenderEvents();
+
+    void registerAppearNode(int nodeId, bool enabled);
+    bool applyCachedStyle(int nodeId, const std::string &cacheKey);
+    void storeCachedStyle(const std::string &cacheKey, const ComputedStyle &st);
 
     // Hardware key navigation: returns true if consumed by JS or page stack back
     bool dispatchNavigateBack();
@@ -59,17 +71,23 @@ private:
 
     int mNextNodeId = 1;
     std::unordered_map<int, std::unique_ptr<DomNode>> mNodes;
+    std::unordered_set<int> mAppearNodes;
+    std::unordered_map<std::string, ComputedStyle> mStyleCache;
     DomNode *mActiveRoot = nullptr;
 
     // Touch / scroll gesture state
     bool mPointerDown = false;
     bool mDragging = false;
+    bool mDownHasTouchListener = false;
     float mDownX = 0.0f;
     float mDownY = 0.0f;
     float mLastX = 0.0f;
     float mLastY = 0.0f;
     int mDownNodeId = 0;
     int mScrollNodeId = 0;
+    int mPendingScrollNodeId = 0;
+    float mPendingScrollLx = 0.0f;
+    float mPendingScrollLy = 0.0f;
 
     LaunchAppCallback mLaunchAppCb;
     ExitAppCallback mExitAppCb;

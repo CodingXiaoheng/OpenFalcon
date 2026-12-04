@@ -117,8 +117,12 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
     if (cacheIt != sMetricsCache.end()) {
         return cacheIt->second;
     }
-    if (sMetricsCache.size() >= 1024) {
-        sMetricsCache.clear();
+    if (sMetricsCache.size() >= 4096) {
+        // Evict roughly half instead of cold-clearing all cached text metrics
+        for (auto it = sMetricsCache.begin(); it != sMetricsCache.end(); ) {
+            if ((it->first & 1ULL) == 0ULL) it = sMetricsCache.erase(it);
+            else ++it;
+        }
     }
 
     if (cr) {
@@ -127,61 +131,70 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
         cairo_set_font_size(cr, st.fontSize);
     }
 
-    auto measureSpan = [&](const std::string &sub) -> float {
-        if (sub.empty()) return 0.0f;
+    std::string scratchSub;
+    auto measureRange = [&](const std::string &src, size_t start, size_t len) -> float {
+        if (len == 0) return 0.0f;
         if (!cr) {
-            // Fallback heuristic if no cairo context
             float w = 0.0f;
-            for (size_t i = 0; i < sub.size();) {
-                size_t nxt = nextUtf8Char(sub, i);
+            size_t end = start + len;
+            for (size_t i = start; i < end;) {
+                size_t nxt = nextUtf8Char(src, i);
                 w += (nxt - i > 1) ? st.fontSize : (st.fontSize * 0.56f);
                 i = nxt;
             }
             return w;
         }
+        scratchSub.assign(src, start, len);
         cairo_text_extents_t ext{};
-        cairo_text_extents(cr, sub.c_str(), &ext);
+        cairo_text_extents(cr, scratchSub.c_str(), &ext);
         return static_cast<float>(ext.x_advance > 0 ? ext.x_advance : ext.width);
     };
 
     int totalLines = 0;
     float widestLine = 0.0f;
+    std::vector<size_t> cpOffsets;
 
     size_t lineStart = 0;
     while (lineStart <= text.size()) {
         size_t nl = text.find('\n', lineStart);
-        std::string para = (nl == std::string::npos) ? text.substr(lineStart)
-                                                     : text.substr(lineStart, nl - lineStart);
+        size_t paraLen = (nl == std::string::npos) ? (text.size() - lineStart) : (nl - lineStart);
 
-        float fullParaW = (!para.empty()) ? measureSpan(para) : 0.0f;
-        if (!constrained || para.empty() || fullParaW <= maxWidth) {
+        float fullParaW = (paraLen > 0) ? measureRange(text, lineStart, paraLen) : 0.0f;
+        if (!constrained || paraLen == 0 || fullParaW <= maxWidth) {
             widestLine = std::max(widestLine, fullParaW);
             totalLines += 1;
         } else {
-            // Greedy UTF-8 character/word wrap within maxWidth
-            size_t pos = 0;
-            while (pos < para.size()) {
-                size_t cur = pos;
-                float lastFitW = 0.0f;
-                size_t lastFitPos = pos;
-                while (cur < para.size()) {
-                    size_t nxt = nextUtf8Char(para, cur);
-                    std::string candidate = para.substr(pos, nxt - pos);
-                    float cw = measureSpan(candidate);
-                    if (cw > maxWidth && cur > pos) {
-                        break;
+            // Precompute UTF-8 codepoint boundaries once per paragraph, then binary search per line
+            cpOffsets.clear();
+            cpOffsets.push_back(lineStart);
+            for (size_t p = lineStart; p < lineStart + paraLen;) {
+                p = nextUtf8Char(text, p);
+                cpOffsets.push_back(p);
+            }
+            size_t idx = 0;
+            const size_t nCp = cpOffsets.size() - 1;
+            while (idx < nCp) {
+                size_t lo = idx + 1;
+                size_t hi = nCp;
+                size_t bestIdx = idx + 1;
+                float bestW = 0.0f;
+                while (lo <= hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    float cw = measureRange(text, cpOffsets[idx], cpOffsets[mid] - cpOffsets[idx]);
+                    if (cw <= maxWidth || mid == idx + 1) {
+                        bestIdx = mid;
+                        bestW = cw;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
                     }
-                    lastFitW = cw;
-                    lastFitPos = nxt;
-                    cur = nxt;
                 }
-                if (lastFitPos == pos) {
-                    lastFitPos = nextUtf8Char(para, pos);
-                    lastFitW = measureSpan(para.substr(pos, lastFitPos - pos));
+                if (bestW <= 0.0f) {
+                    bestW = measureRange(text, cpOffsets[idx], cpOffsets[bestIdx] - cpOffsets[idx]);
                 }
-                widestLine = std::max(widestLine, std::min(lastFitW, maxWidth));
+                widestLine = std::max(widestLine, std::min(bestW, maxWidth));
                 totalLines += 1;
-                pos = lastFitPos;
+                idx = bestIdx;
                 if (st.maxLines > 0 && totalLines >= st.maxLines) break;
             }
         }
@@ -573,6 +586,29 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
         return;
     }
 
+    const float keyW = std::isnan(availW) ? -1.0f : (std::round(availW * 4.0f) * 0.25f);
+    if (node->intrinsicDirty) {
+        node->intrinsicCache[0].valid = false;
+        node->intrinsicCache[1].valid = false;
+        node->intrinsicDirty = false;
+    } else {
+        for (int s = 0; s < 2; ++s) {
+            const IntrinsicCacheSlot &slot = node->intrinsicCache[s];
+            if (slot.valid && std::fabs(slot.availWKey - keyW) < 0.05f) {
+                outW = slot.outW;
+                outH = slot.outH;
+                return;
+            }
+        }
+    }
+
+    auto commitCache = [&](float w, float h) {
+        outW = w;
+        outH = h;
+        int targetSlot = (!node->intrinsicCache[0].valid) ? 0 : 1;
+        node->intrinsicCache[targetSlot] = IntrinsicCacheSlot{true, keyW, w, h};
+    };
+
     float padL = resolveOrZero(st.paddingLeft, availW, vw, vh) + st.borderLeftWidth;
     float padR = resolveOrZero(st.paddingRight, availW, vw, vh) + st.borderRightWidth;
     float padT = resolveOrZero(st.paddingTop, availW, vw, vh) + st.borderTopWidth;
@@ -581,51 +617,66 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
     float explicitW = st.width.resolve(availW, vw, vh);
     float explicitH = st.height.resolve(vh, vw, vh);
 
+    if (!std::isnan(explicitW) && !std::isnan(explicitH)) {
+        float w = clampDim(explicitW, st.minWidth, st.maxWidth, availW, vw, vh);
+        float h = clampDim(explicitH, st.minHeight, st.maxHeight, vh, vw, vh);
+        commitCache(w, h);
+        return;
+    }
+
     if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext") {
-        std::string txt = node->collectText();
+        const std::string &txt = node->resolvedText();
         float maxTextW = !std::isnan(explicitW) ? std::max(0.0f, explicitW - padL - padR)
                        : (!std::isnan(availW) ? std::max(0.0f, availW - padL - padR) : NAN);
         TextMetrics tm = measureTextBlock(txt, st, maxTextW, cr);
-        outW = !std::isnan(explicitW) ? explicitW : (tm.width + padL + padR);
-        outH = !std::isnan(explicitH) ? explicitH : (tm.height + padT + padB);
-        outW = clampDim(outW, st.minWidth, st.maxWidth, availW, vw, vh);
-        outH = clampDim(outH, st.minHeight, st.maxHeight, vh, vw, vh);
+        float w = !std::isnan(explicitW) ? explicitW : (tm.width + padL + padR);
+        float h = !std::isnan(explicitH) ? explicitH : (tm.height + padT + padB);
+        w = clampDim(w, st.minWidth, st.maxWidth, availW, vw, vh);
+        h = clampDim(h, st.minHeight, st.maxHeight, vh, vw, vh);
+        commitCache(w, h);
         return;
     }
 
     if (node->tag == "input" || node->tag == "textarea") {
-        std::string txt = node->attrs.count("value") ? node->attrs.at("value") : "";
-        if (txt.empty() && node->attrs.count("placeholder")) txt = node->attrs.at("placeholder");
-        TextMetrics tm = measureTextBlock(txt.empty() ? " " : txt, st, NAN, cr);
+        auto itVal = node->attrs.find("value");
+        const std::string *txtPtr = (itVal != node->attrs.end() && !itVal->second.empty()) ? &itVal->second : nullptr;
+        if (!txtPtr) {
+            auto itPh = node->attrs.find("placeholder");
+            if (itPh != node->attrs.end() && !itPh->second.empty()) txtPtr = &itPh->second;
+        }
+        static const std::string kSpace(" ");
+        TextMetrics tm = measureTextBlock(txtPtr ? *txtPtr : kSpace, st, NAN, cr);
         float defW = !std::isnan(availW) ? availW : 200.0f;
         float defH = (node->tag == "textarea" ? st.fontSize * 2.8f : tm.height) + padT + padB + 8.0f;
-        outW = !std::isnan(explicitW) ? explicitW : defW;
-        outH = !std::isnan(explicitH) ? explicitH : defH;
-        outW = clampDim(outW, st.minWidth, st.maxWidth, availW, vw, vh);
-        outH = clampDim(outH, st.minHeight, st.maxHeight, vh, vw, vh);
+        float w = !std::isnan(explicitW) ? explicitW : defW;
+        float h = !std::isnan(explicitH) ? explicitH : defH;
+        w = clampDim(w, st.minWidth, st.maxWidth, availW, vw, vh);
+        h = clampDim(h, st.minHeight, st.maxHeight, vh, vw, vh);
+        commitCache(w, h);
         return;
     }
 
     if (node->tag == "image" || node->tag == "img") {
-        float natW = node->attrs.count("__natW") ? std::strtof(node->attrs.at("__natW").c_str(), nullptr) : 48.0f;
-        float natH = node->attrs.count("__natH") ? std::strtof(node->attrs.at("__natH").c_str(), nullptr) : 48.0f;
+        auto itW = node->attrs.find("__natW");
+        auto itH = node->attrs.find("__natH");
+        float natW = (itW != node->attrs.end()) ? std::strtof(itW->second.c_str(), nullptr) : 48.0f;
+        float natH = (itH != node->attrs.end()) ? std::strtof(itH->second.c_str(), nullptr) : 48.0f;
         if (natW <= 0) natW = 48.0f;
         if (natH <= 0) natH = 48.0f;
-        if (!std::isnan(explicitW) && !std::isnan(explicitH)) {
-            outW = explicitW;
-            outH = explicitH;
-        } else if (!std::isnan(explicitW)) {
-            outW = explicitW;
-            outH = explicitW * (natH / natW);
+        float w = 0.0f, h = 0.0f;
+        if (!std::isnan(explicitW)) {
+            w = explicitW;
+            h = explicitW * (natH / natW);
         } else if (!std::isnan(explicitH)) {
-            outH = explicitH;
-            outW = explicitH * (natW / natH);
+            h = explicitH;
+            w = explicitH * (natW / natH);
         } else {
-            outW = natW + padL + padR;
-            outH = natH + padT + padB;
+            w = natW + padL + padR;
+            h = natH + padT + padB;
         }
-        outW = clampDim(outW, st.minWidth, st.maxWidth, availW, vw, vh);
-        outH = clampDim(outH, st.minHeight, st.maxHeight, vh, vw, vh);
+        w = clampDim(w, st.minWidth, st.maxWidth, availW, vw, vh);
+        h = clampDim(h, st.minHeight, st.maxHeight, vh, vw, vh);
+        commitCache(w, h);
         return;
     }
 
@@ -640,7 +691,7 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
     for (DomNode *ch : node->children) {
         if (ch->style.displayNone || ch->tag == "#comment") continue;
         if (ch->style.position == PositionType::Absolute || ch->style.position == PositionType::Fixed) continue;
-        if (ch->tag == "#text" && trimStr(ch->text).empty()) continue;
+        if (ch->tag == "#text" && ch->isWhitespaceOnlyText()) continue;
 
         float cw = 0.0f, chH = 0.0f;
         measureIntrinsic(ch, childHintW, vw, vh, cr, cw, chH);
@@ -659,10 +710,11 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
 
     float autoW = (isRow ? sumMain : maxCross) + padL + padR;
     float autoH = (isRow ? maxCross : sumMain) + padT + padB;
-    outW = !std::isnan(explicitW) ? explicitW : autoW;
-    outH = !std::isnan(explicitH) ? explicitH : autoH;
-    outW = clampDim(outW, st.minWidth, st.maxWidth, availW, vw, vh);
-    outH = clampDim(outH, st.minHeight, st.maxHeight, vh, vw, vh);
+    float w = !std::isnan(explicitW) ? explicitW : autoW;
+    float h = !std::isnan(explicitH) ? explicitH : autoH;
+    w = clampDim(w, st.minWidth, st.maxWidth, availW, vw, vh);
+    h = clampDim(h, st.minHeight, st.maxHeight, vh, vw, vh);
+    commitCache(w, h);
 }
 
 struct FlexItem {
@@ -687,6 +739,17 @@ struct FlexLine {
 void layoutSubtree(DomNode *node, float x, float y, float w, float h,
                    float vw, float vh, cairo_t *cr) {
     const ComputedStyle &st = node->style;
+    if (!node->subtreeLayoutDirty &&
+        node->layoutValid &&
+        std::fabs(w - node->lastLayoutW) < 0.05f &&
+        std::fabs(h - node->lastLayoutH) < 0.05f &&
+        std::fabs(vw - node->lastLayoutVw) < 0.05f &&
+        std::fabs(vh - node->lastLayoutVh) < 0.05f) {
+        node->layout.x = x + st.translateX;
+        node->layout.y = y + st.translateY;
+        return;
+    }
+
     node->layout.x = x + st.translateX;
     node->layout.y = y + st.translateY;
     node->layout.w = std::max(0.0f, w);
@@ -695,6 +758,17 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     if (st.displayNone || node->tag == "#comment") {
         node->layout.w = 0.0f;
         node->layout.h = 0.0f;
+        node->layout.contentW = 0.0f;
+        node->layout.contentH = 0.0f;
+        node->hasFixedDescendant = false;
+        node->hasImageDescendant = false;
+        node->visualMinX = node->visualMinY = node->visualMaxX = node->visualMaxY = 0.0f;
+        node->lastLayoutW = w;
+        node->lastLayoutH = h;
+        node->lastLayoutVw = vw;
+        node->lastLayoutVh = vh;
+        node->layoutValid = true;
+        node->subtreeLayoutDirty = false;
         return;
     }
 
@@ -713,15 +787,24 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     bool unboundedMain = node->isScrollable();
 
     std::vector<FlexItem> allItems;
+    allItems.reserve(node->children.size());
     std::vector<DomNode *> absChildren;
 
     for (DomNode *ch : node->children) {
         if (ch->style.displayNone || ch->tag == "#comment") {
             ch->layout = LayoutBox{};
+            ch->hasFixedDescendant = false;
+            ch->hasImageDescendant = false;
+            ch->visualMinX = ch->visualMinY = ch->visualMaxX = ch->visualMaxY = 0.0f;
+            ch->subtreeLayoutDirty = false;
             continue;
         }
-        if (ch->tag == "#text" && trimStr(ch->text).empty()) {
+        if (ch->tag == "#text" && ch->isWhitespaceOnlyText()) {
             ch->layout = LayoutBox{};
+            ch->hasFixedDescendant = false;
+            ch->hasImageDescendant = false;
+            ch->visualMinX = ch->visualMinY = ch->visualMaxX = ch->visualMaxY = 0.0f;
+            ch->subtreeLayoutDirty = false;
             continue;
         }
         if (ch->style.position == PositionType::Absolute || ch->style.position == PositionType::Fixed) {
@@ -746,15 +829,19 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         float chH = cs.height.resolve(innerH, vw, vh);
         float basis = cs.flexBasis.resolve(containerMain, vw, vh);
 
-        // Measure intrinsic dimensions when needed
+        // Measure intrinsic dimensions ONLY when main or cross axis actually needs auto measurement
         float intrW = 0.0f, intrH = 0.0f;
-        float hintW = !std::isnan(cw) ? cw
-                    : (isRow
-                       ? (st.flexWrap && !unboundedMain ? innerW : NAN)
-                       : ((cs.alignSelf == Align::Stretch || (cs.alignSelf == Align::Auto && st.alignItems == Align::Stretch))
-                          ? std::max(0.0f, innerW - ml - mr)
-                          : innerW));
-        measureIntrinsic(ch, hintW, vw, vh, cr, intrW, intrH);
+        bool needMainIntr = std::isnan(basis) && std::isnan(isRow ? cw : chH);
+        bool needCrossIntr = std::isnan(isRow ? chH : cw);
+        if (needMainIntr || needCrossIntr) {
+            float hintW = !std::isnan(cw) ? cw
+                        : (isRow
+                           ? (st.flexWrap && !unboundedMain ? innerW : NAN)
+                           : ((cs.alignSelf == Align::Stretch || (cs.alignSelf == Align::Auto && st.alignItems == Align::Stretch))
+                              ? std::max(0.0f, innerW - ml - mr)
+                              : innerW));
+            measureIntrinsic(ch, hintW, vw, vh, cr, intrW, intrH);
+        }
 
         if (isRow) {
             item.baseMain = !std::isnan(basis) ? basis : (!std::isnan(cw) ? cw : intrW);
@@ -790,7 +877,6 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     }
 
     // Resolve main-axis flexGrow / flexShrink and cross-axis line heights
-    float totalCrossLines = 0.0f;
     for (auto &line : lines) {
         float freeMain = containerMain - line.sumOuterBaseMain;
         if (!unboundedMain && freeMain > 0.01f) {
@@ -840,7 +926,6 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
             maxLineCross = std::max(maxLineCross, it.autoCross + it.marginCrossStart + it.marginCrossEnd);
         }
         line.crossSize = (lines.size() == 1 && containerCross > 0.0f) ? containerCross : maxLineCross;
-        totalCrossLines += line.crossSize;
     }
 
     // Place flex items and recurse
@@ -938,9 +1023,13 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         float chH = cs.height.resolve(refH, vw, vh);
 
         float intrW = 0.0f, intrH = 0.0f;
-        float hintW = !std::isnan(cw) ? cw
-                    : (!std::isnan(l) && !std::isnan(r) ? std::max(0.0f, refW - l - r) : refW);
-        measureIntrinsic(ch, hintW, vw, vh, cr, intrW, intrH);
+        bool needW = std::isnan(cw) && (std::isnan(l) || std::isnan(r));
+        bool needH = std::isnan(chH) && (std::isnan(t) || std::isnan(b));
+        if (needW || needH) {
+            float hintW = !std::isnan(cw) ? cw
+                        : (!std::isnan(l) && !std::isnan(r) ? std::max(0.0f, refW - l - r) : refW);
+            measureIntrinsic(ch, hintW, vw, vh, cr, intrW, intrH);
+        }
 
         if (std::isnan(cw)) {
             cw = (!std::isnan(l) && !std::isnan(r)) ? std::max(0.0f, refW - l - r) : intrW;
@@ -966,6 +1055,39 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
 
     node->layout.contentW = std::max(w, maxRight + padR);
     node->layout.contentH = std::max(h, maxBottom + padB);
+
+    // Compute subtree visual bounding box (in node-local coords) & descendant flags for O(1) culling
+    node->hasFixedDescendant = (st.position == PositionType::Fixed);
+    node->hasImageDescendant = (node->tag == "image" || node->tag == "img");
+    float vMinX = -2.0f;
+    float vMinY = -2.0f;
+    float vMaxX = node->layout.w + 2.0f;
+    float vMaxY = node->layout.h + 2.0f;
+    const bool clipsChildren = st.overflowHidden || node->isScrollable();
+
+    for (DomNode *ch : node->children) {
+        if (ch->style.displayNone || ch->tag == "#comment") continue;
+        if (ch->hasFixedDescendant) node->hasFixedDescendant = true;
+        if (ch->hasImageDescendant) node->hasImageDescendant = true;
+        if (!clipsChildren && ch->style.position != PositionType::Fixed &&
+            (ch->visualMaxX > ch->visualMinX) && (ch->visualMaxY > ch->visualMinY)) {
+            vMinX = std::min(vMinX, ch->layout.x + ch->visualMinX);
+            vMinY = std::min(vMinY, ch->layout.y + ch->visualMinY);
+            vMaxX = std::max(vMaxX, ch->layout.x + ch->visualMaxX);
+            vMaxY = std::max(vMaxY, ch->layout.y + ch->visualMaxY);
+        }
+    }
+
+    node->visualMinX = vMinX;
+    node->visualMinY = vMinY;
+    node->visualMaxX = vMaxX;
+    node->visualMaxY = vMaxY;
+    node->lastLayoutW = w;
+    node->lastLayoutH = h;
+    node->lastLayoutVw = vw;
+    node->lastLayoutVh = vh;
+    node->layoutValid = true;
+    node->subtreeLayoutDirty = false;
 }
 
 } // namespace

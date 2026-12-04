@@ -122,6 +122,26 @@ static const char *const kPreVueBootstrapJs = R"JS(
   // Active Vue VM stack so created elements capture component style maps automatically
   g.__of_vm_stack = [];
   g.__of_global_styles = {};
+  g.__of_global_style_ver = 1;
+  var nextStyleMapId = 1;
+  var frozenStyleMapIds = typeof WeakMap === "function" ? new WeakMap() : null;
+  function getStyleMapId(sm) {
+    if (sm._ofSid) return sm._ofSid;
+    if (Object.isExtensible(sm)) {
+      var id = nextStyleMapId++;
+      Object.defineProperty(sm, "_ofSid", { value: id, enumerable: false });
+      return id;
+    }
+    if (frozenStyleMapIds) {
+      var fid = frozenStyleMapIds.get(sm);
+      if (!fid) {
+        fid = nextStyleMapId++;
+        frozenStyleMapIds.set(sm, fid);
+      }
+      return fid;
+    }
+    return 0;
+  }
   var nodeRegistry = {};
   g.__of_node_registry = nodeRegistry;
 
@@ -175,6 +195,14 @@ static const char *const kPreVueBootstrapJs = R"JS(
   };
 
   function recomputeElementStyle(el) {
+    var rawCls = el._rawClass || "";
+    var cacheKey = "";
+    if (!el._hasInlineStyle) {
+      cacheKey = g.__of_global_style_ver + "|" + el._styleMapSig + "|" + rawCls;
+      if (__of_apply_cached_style(el._nid, cacheKey)) {
+        return;
+      }
+    }
     var merged = {};
     var classes = el._classList || [];
     var maps = el._styleMaps || [];
@@ -189,8 +217,60 @@ static const char *const kPreVueBootstrapJs = R"JS(
         if (sm && sm[cname]) Object.assign(merged, sm[cname]);
       }
     }
-    Object.assign(merged, el._inlineStyle);
-    __of_apply_style_Batch(el._nid, merged);
+    if (el._hasInlineStyle) {
+      Object.assign(merged, el._inlineStyle);
+    }
+    __of_apply_style_Batch(el._nid, merged, cacheKey);
+  }
+
+  function createStyleProxy(selfEl) {
+    return new Proxy(selfEl._inlineStyle, {
+      has: function(_target, prop) {
+        return typeof prop === "string";
+      },
+      set: function(target, prop, value) {
+        if (typeof prop === "string") {
+          if (value === "" || value === null || value === undefined) {
+            if (!(prop in target)) return true;
+            delete target[prop];
+            selfEl._hasInlineStyle = Object.keys(target).length > 0;
+          } else {
+            var sv = String(value);
+            if (target[prop] === sv) return true;
+            target[prop] = sv;
+            selfEl._hasInlineStyle = true;
+          }
+          recomputeElementStyle(selfEl);
+        }
+        return true;
+      },
+      get: function(target, prop) {
+        if (prop === "setProperty") {
+          return function(k, v) {
+            if (v === "" || v === null || v === undefined) {
+              if (!(k in target)) return;
+              delete target[k];
+              selfEl._hasInlineStyle = Object.keys(target).length > 0;
+            } else {
+              var sv = String(v);
+              if (target[k] === sv) return;
+              target[k] = sv;
+              selfEl._hasInlineStyle = true;
+            }
+            recomputeElementStyle(selfEl);
+          };
+        }
+        if (prop === "removeProperty") {
+          return function(k) {
+            if (!(k in target)) return;
+            delete target[k];
+            selfEl._hasInlineStyle = Object.keys(target).length > 0;
+            recomputeElementStyle(selfEl);
+          };
+        }
+        return target[prop] || "";
+      }
+    });
   }
 
   function DomNodeJS(nid, tag, nodeType, textVal) {
@@ -202,58 +282,47 @@ static const char *const kPreVueBootstrapJs = R"JS(
     this.childNodes = [];
     this._attrs = {};
     this._inlineStyle = {};
+    this._hasInlineStyle = false;
+    this._styleProxy = null;
+    this._rawClass = "";
     this._classList = [];
     this._listeners = {};
     this._text = textVal || "";
     this._styleMaps = [];
+    this._styleMapSig = "";
 
-    // Capture style maps from current rendering VM chain
-    var stk = g.__of_vm_stack;
-    if (stk.length > 0) {
-      var cur = stk[stk.length - 1];
-      while (cur) {
-        if (cur.$options && cur.$options.style) {
-          this._styleMaps.push(cur.$options.style);
+    // Capture style maps from current rendering VM chain (elements only)
+    if (nodeType === 1) {
+      var stk = g.__of_vm_stack;
+      if (stk.length > 0) {
+        var cur = stk[stk.length - 1];
+        var sigParts = [];
+        while (cur) {
+          var sm = cur.$options && cur.$options.style;
+          if (sm) {
+            this._styleMaps.push(sm);
+            sigParts.push(getStyleMapId(sm));
+          }
+          cur = cur.$parent;
         }
-        cur = cur.$parent;
+        if (sigParts.length > 0) {
+          this._styleMapSig = sigParts.join(",");
+        }
       }
     }
-
-    var selfEl = this;
-    this.style = new Proxy(this._inlineStyle, {
-      has: function(_target, prop) {
-        return typeof prop === "string";
-      },
-      set: function(target, prop, value) {
-        if (typeof prop === "string") {
-          if (value === "" || value === null || value === undefined) {
-            delete target[prop];
-          } else {
-            target[prop] = String(value);
-          }
-          recomputeElementStyle(selfEl);
-        }
-        return true;
-      },
-      get: function(target, prop) {
-        if (prop === "setProperty") {
-          return function(k, v) {
-            if (v === "" || v === null || v === undefined) delete target[k];
-            else target[k] = String(v);
-            recomputeElementStyle(selfEl);
-          };
-        }
-        if (prop === "removeProperty") {
-          return function(k) { delete target[k]; recomputeElementStyle(selfEl); };
-        }
-        return target[prop] || "";
-      }
-    });
 
     nodeRegistry[nid] = this;
   }
 
   Object.defineProperties(DomNodeJS.prototype, {
+    style: {
+      get: function() {
+        if (!this._styleProxy) {
+          this._styleProxy = createStyleProxy(this);
+        }
+        return this._styleProxy;
+      }
+    },
     nextSibling: {
       get: function() {
         if (!this.parentNode) return null;
@@ -279,28 +348,35 @@ static const char *const kPreVueBootstrapJs = R"JS(
     textContent: {
       get: function() { return this._text; },
       set: function(v) {
-        this._text = v == null ? "" : String(v);
-        __of_set_text(this._nid, this._text);
+        var sv = v == null ? "" : String(v);
+        if (sv === this._text) return;
+        this._text = sv;
+        __of_set_text(this._nid, sv);
       }
     },
     nodeValue: {
       get: function() { return this._text; },
       set: function(v) {
-        this._text = v == null ? "" : String(v);
-        __of_set_text(this._nid, this._text);
+        var sv = v == null ? "" : String(v);
+        if (sv === this._text) return;
+        this._text = sv;
+        __of_set_text(this._nid, sv);
       }
     },
     data: {
       get: function() { return this._text; },
       set: function(v) {
-        this._text = v == null ? "" : String(v);
-        __of_set_text(this._nid, this._text);
+        var sv = v == null ? "" : String(v);
+        if (sv === this._text) return;
+        this._text = sv;
+        __of_set_text(this._nid, sv);
       }
     },
     value: {
       get: function() { return this._attrs.value || ""; },
       set: function(v) {
         var sv = v == null ? "" : String(v);
+        if (this._attrs.value === sv) return;
         this._attrs.value = sv;
         __of_set_attr(this._nid, "value", sv);
       }
@@ -346,20 +422,26 @@ static const char *const kPreVueBootstrapJs = R"JS(
   DomNodeJS.prototype.setAttribute = function(key, val) {
     var sv = val == null ? "" : String(val);
     if (key === "class") {
-      this._classList = sv.split(/[\s,]+/).filter(Boolean);
+      if (sv === this._rawClass) return;
+      this._rawClass = sv;
+      this._classList = sv ? sv.split(/[\s,]+/).filter(Boolean) : [];
       recomputeElementStyle(this);
       return;
     }
+    if (Object.prototype.hasOwnProperty.call(this._attrs, key) && this._attrs[key] === sv) return;
     this._attrs[key] = sv;
     __of_set_attr(this._nid, key, sv);
   };
 
   DomNodeJS.prototype.removeAttribute = function(key) {
     if (key === "class") {
+      if (!this._rawClass) return;
+      this._rawClass = "";
       this._classList = [];
       recomputeElementStyle(this);
       return;
     }
+    if (!Object.prototype.hasOwnProperty.call(this._attrs, key)) return;
     delete this._attrs[key];
     __of_set_attr(this._nid, key, "");
   };
@@ -710,6 +792,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       this.options = compOrOpts || {};
     }
     this.pageName = "";
+    this.$pageName = "";
     this.$vm = null;
     this.$root = {};
     this._rootContainer = null;
@@ -849,6 +932,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       vueComp = PageDef;
     }
     pageInst.pageName = pageKey;
+    pageInst.$pageName = pageKey;
     pageInst.options = pageOpts;
     pageInst.$app = appInstance;
 
@@ -1056,6 +1140,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       var AppCtor = $falcon.__AppClazz || FalconApp;
       if (AppCtor.meta && AppCtor.meta.styles) {
         g.__of_global_styles = AppCtor.meta.styles;
+        g.__of_global_style_ver = (g.__of_global_style_ver || 1) + 1;
       }
       appInstance = new AppCtor();
       g.$app = appInstance;

@@ -76,37 +76,39 @@ $(BUILD_DIR)/qjs_%.o: third_party/quickjs/%.c | $(BUILD_DIR)
 $(LIB_QUICKJS): $(QJS_OBJS)
 	$(CC) $(SYS_LDFLAGS) -shared -Wl,-soname,libquickjs.so -o $@ $^ -lm -ldl -lpthread
 
-$(LIB_JQUICK): src/jquick_base/jquick_base.cpp $(LIB_QUICKJS) | $(BUILD_DIR)
+HDR_DEPS := $(wildcard include/openfalcon/*.h include/jquick/*.h)
+
+$(LIB_JQUICK): src/jquick_base/jquick_base.cpp $(HDR_DEPS) $(LIB_QUICKJS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(SYS_LDFLAGS) -shared -Wl,-soname,libJQuickBase.so $< -o $@ -L$(BUILD_DIR) -lquickjs -lpthread -ldl
 
-$(LIB_PROXY): src/jsapi_proxy/jsapi_proxy.cpp $(LIB_JQUICK) $(LIB_QUICKJS) | $(BUILD_DIR)
+$(LIB_PROXY): src/jsapi_proxy/jsapi_proxy.cpp $(HDR_DEPS) $(LIB_JQUICK) $(LIB_QUICKJS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(SYS_LDFLAGS) -shared -Wl,-soname,libjsapi_proxy.so $< -o $@ -L$(BUILD_DIR) -lJQuickBase -lquickjs -ldl -lpthread
 
 $(BUILD_DIR)/xdg-shell-protocol.o: src/renderer/xdg-shell-protocol.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/flexbox.o: src/layout/flexbox.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/flexbox.o: src/layout/flexbox.cpp $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/wl_gles_renderer.o: src/renderer/wl_gles_renderer.cpp src/renderer/wl_gles_renderer.h | $(BUILD_DIR)
+$(BUILD_DIR)/wl_gles_renderer.o: src/renderer/wl_gles_renderer.cpp src/renderer/wl_gles_renderer.h $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/wl_cairo_window.o: src/renderer/wl_cairo_window.cpp src/renderer/wl_gles_renderer.h | $(BUILD_DIR)
+$(BUILD_DIR)/wl_cairo_window.o: src/renderer/wl_cairo_window.cpp src/renderer/wl_gles_renderer.h $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/dom_bindings.o: src/dom/dom_bindings.cpp src/dom/jsfm_bootstrap.h | $(BUILD_DIR)
+$(BUILD_DIR)/dom_bindings.o: src/dom/dom_bindings.cpp src/dom/jsfm_bootstrap.h $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/pkg_manager.o: src/ipc/pkg_manager.cpp include/openfalcon/device_identity.h | $(BUILD_DIR)
+$(BUILD_DIR)/pkg_manager.o: src/ipc/pkg_manager.cpp $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/power_manager.o: src/runtime/power_manager.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/power_manager.o: src/runtime/power_manager.cpp $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/system_jsapis.o: src/jsapi/system_jsapis.cpp include/openfalcon/device_identity.h | $(BUILD_DIR)
+$(BUILD_DIR)/system_jsapis.o: src/jsapi/system_jsapis.cpp $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/main.o: src/runtime/main.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/main.o: src/runtime/main.cpp $(HDR_DEPS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BIN_MINIAPP): $(RUNTIME_OBJS) $(LIB_PROXY) $(LIB_JQUICK) $(LIB_QUICKJS)

@@ -79,6 +79,7 @@ private:
         uint32_t tex = 0;
         int w = 0;
         int h = 0;
+        uint64_t lastFrame = 0;
     };
 
     struct TextTexEntry {
@@ -136,7 +137,10 @@ private:
     const TextTexEntry *resolveTextTex(DomNode *node, const std::string &txt, ColorRGBA col,
                                        int logicalW, int logicalH);
     const CanvasTexEntry *resolveCanvasTex(DomNode *node);
+    void pruneImageCacheIfNeeded();
     void pruneTextCacheIfNeeded();
+    void prefetchSubtreeImages(DomNode *node, float baseX, float baseY, int stripOffsetY,
+                               const ImageResolver &imgResolver);
 
     struct wl_egl_window *mWlEglWindow = nullptr;
     void *mEglDisplay = nullptr;

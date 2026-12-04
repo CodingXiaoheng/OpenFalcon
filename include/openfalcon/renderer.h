@@ -3,6 +3,7 @@
 
 #include "openfalcon/dom_node.h"
 
+#include <atomic>
 #include <cairo/cairo.h>
 #include <cstdint>
 #include <functional>
@@ -144,6 +145,22 @@ private:
     bool handlePowerMenuTouch(TouchPhase phase, float lx, float ly);
 
     cairo_surface_t *resolveImageSurface(const std::string &src, DomNode *ownerNode);
+    void drainCompletedImageDecodes();
+    void insertImageCacheEntry(const std::string &src, cairo_surface_t *surf, int origW, int origH);
+
+    struct CachedImageEntry {
+        cairo_surface_t *surface = nullptr;
+        int origW = 0;
+        int origH = 0;
+        uint64_t lastUse = 0;
+    };
+
+    struct CompletedImageDecode {
+        std::string src;
+        cairo_surface_t *surface = nullptr;
+        int origW = 0;
+        int origH = 0;
+    };
 
     struct wl_display *mDisplay = nullptr;
     struct wl_registry *mRegistry = nullptr;
@@ -179,10 +196,14 @@ private:
     cairo_t *mMeasureCr = nullptr;
 
     std::string mWorkspaceDir;
-    std::unordered_map<std::string, cairo_surface_t *> mImageCache;
+    uint64_t mImageUseSeq = 0;
+    std::unordered_map<std::string, CachedImageEntry> mImageCache;
     std::mutex mDownloadMutex;
+    uint64_t mCacheEpoch = 1;
+    std::atomic<bool> mHasCompletedDecodes{false};
     std::unordered_set<std::string> mPendingDownloads;
     std::unordered_set<std::string> mFailedDownloads;
+    std::vector<CompletedImageDecode> mCompletedDecodes;
     std::vector<PendingImageEvent> mPendingImageEvents;
 
     TouchCallback mTouchCb;

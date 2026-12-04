@@ -52,6 +52,9 @@ std::string jsonEscape(const std::string &s) {
     return out;
 }
 
+static bool g_kvDirty = false;
+static bool g_kvFlushScheduled = false;
+
 void saveKvStore() {
     if (g_storageFilePath.empty()) return;
     std::string tmp = g_storageFilePath + ".tmp";
@@ -68,10 +71,37 @@ void saveKvStore() {
     fputs("}\n", fp);
     fclose(fp);
     rename(tmp.c_str(), g_storageFilePath.c_str());
+    g_kvDirty = false;
+}
+
+void flushKvStoreNow() {
+    g_kvFlushScheduled = false;
+    if (g_kvDirty) {
+        saveKvStore();
+    }
+}
+
+void scheduleKvFlush(JSContext *ctx) {
+    g_kvDirty = true;
+    if (g_kvFlushScheduled || !ctx) return;
+    auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
+    if (!looper.get()) {
+        flushKvStoreNow();
+        return;
+    }
+    g_kvFlushScheduled = true;
+    class FlushKvTask : public JQuick::Task {
+    public:
+        void run() override { flushKvStoreNow(); }
+    };
+    looper->enqueueAt(new FlushKvTask(), jquick_get_current_time() + 300, 0);
 }
 
 void loadKvStore(JSContext *ctx, const std::string &path) {
+    flushKvStoreNow();
     g_kvStore.clear();
+    g_kvDirty = false;
+    g_kvFlushScheduled = false;
     g_storageFilePath = path;
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return;
@@ -194,6 +224,7 @@ JSValue js_of_create_text(JSContext *ctx, JSValueConst, int, JSValueConst *argv)
     int id = g_activeBridge->createNode("#text");
     if (DomNode *n = g_activeBridge->getNode(id)) {
         n->text = txt ? txt : "";
+        n->invalidateTextCache();
     }
     if (txt) JS_FreeCString(ctx, txt);
     return JS_NewInt32(ctx, id);
@@ -222,8 +253,11 @@ JSValue js_of_insert_before(JSContext *ctx, JSValueConst, int, JSValueConst *arg
     if (!p || !c) return JS_UNDEFINED;
 
     if (c->parent) {
-        auto &sibs = c->parent->children;
+        DomNode *oldP = c->parent;
+        auto &sibs = oldP->children;
         sibs.erase(std::remove(sibs.begin(), sibs.end(), c), sibs.end());
+        oldP->textCacheValid = false;
+        oldP->markLayoutDirty();
     }
     c->parent = p;
     if (r) {
@@ -232,6 +266,8 @@ JSValue js_of_insert_before(JSContext *ctx, JSValueConst, int, JSValueConst *arg
     } else {
         p->children.push_back(c);
     }
+    p->textCacheValid = false;
+    c->markLayoutDirty();
     g_activeBridge->window()->markDirty();
     return JS_UNDEFINED;
 }
@@ -246,6 +282,8 @@ JSValue js_of_remove_child(JSContext *ctx, JSValueConst, int, JSValueConst *argv
     if (p && c) {
         p->children.erase(std::remove(p->children.begin(), p->children.end(), c), p->children.end());
         if (c->parent == p) c->parent = nullptr;
+        p->textCacheValid = false;
+        p->markLayoutDirty();
         g_activeBridge->window()->markDirty();
     }
     return JS_UNDEFINED;
@@ -265,17 +303,29 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
         if (ks == "__resetLoadmore") {
             n->lastLoadmoreContentH = -1.0f;
         } else {
-            if (vs.empty()) n->attrs.erase(ks);
-            else n->attrs[ks] = vs;
-            if (ks == "src") {
-                n->attrs.erase("__natW");
-                n->attrs.erase("__natH");
-                n->notifiedImgSrc.clear();
-                n->notifiedImgState = 0;
-            } else if (ks == "lines") {
-                n->style.maxLines = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
+            auto existing = n->attrs.find(ks);
+            bool unchanged = vs.empty() ? (existing == n->attrs.end())
+                                        : (existing != n->attrs.end() && existing->second == vs);
+            if (!unchanged) {
+                if (vs.empty()) n->attrs.erase(ks);
+                else n->attrs[ks] = vs;
+                if (ks == "src") {
+                    n->attrs.erase("__natW");
+                    n->attrs.erase("__natH");
+                    n->notifiedImgSrc.clear();
+                    n->notifiedImgState = 0;
+                    n->markLayoutDirty();
+                } else if (ks == "lines") {
+                    n->style.maxLines = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
+                    n->markLayoutDirty();
+                } else if (ks == "value" || ks == "placeholder" ||
+                           ks == "scrollDirection" || ks == "scroll-direction" ||
+                           ks == "width" || ks == "height") {
+                    n->invalidateTextCache();
+                    n->markLayoutDirty();
+                }
+                g_activeBridge->window()->markDirty();
             }
-            g_activeBridge->window()->markDirty();
         }
     }
     if (k) JS_FreeCString(ctx, k);
@@ -290,14 +340,30 @@ JSValue js_of_set_text(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     DomNode *n = g_activeBridge->getNode(id);
     if (!n) return JS_UNDEFINED;
     const char *t = JS_ToCString(ctx, argv[1]);
-    n->text = t ? t : "";
+    std::string nextTxt(t ? t : "");
     if (t) JS_FreeCString(ctx, t);
-    g_activeBridge->window()->markDirty();
+    if (n->text != nextTxt) {
+        n->text = std::move(nextTxt);
+        n->invalidateTextCache();
+        n->markLayoutDirty();
+        g_activeBridge->window()->markDirty();
+    }
     return JS_UNDEFINED;
 }
 
-JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
-    if (!g_activeBridge) return JS_UNDEFINED;
+JSValue js_of_apply_cached_style(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_activeBridge || argc < 2) return JS_FALSE;
+    int32_t id = 0;
+    JS_ToInt32(ctx, &id, argv[0]);
+    const char *ck = JS_ToCString(ctx, argv[1]);
+    if (!ck) return JS_FALSE;
+    bool hit = g_activeBridge->applyCachedStyle(id, ck);
+    JS_FreeCString(ctx, ck);
+    return JS_NewBool(ctx, hit);
+}
+
+JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_activeBridge || argc < 2) return JS_UNDEFINED;
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
     DomNode *n = g_activeBridge->getNode(id);
@@ -325,6 +391,15 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int, JSValueConst 
         }
         js_free(ctx, tab);
     }
+
+    if (argc >= 3 && JS_IsString(argv[2])) {
+        const char *ck = JS_ToCString(ctx, argv[2]);
+        if (ck && ck[0]) {
+            g_activeBridge->storeCachedStyle(ck, fresh);
+        }
+        if (ck) JS_FreeCString(ctx, ck);
+    }
+
     if (fresh.maxLines == 0) {
         auto itLines = n->attrs.find("lines");
         if (itLines != n->attrs.end() && !itLines->second.empty()) {
@@ -332,6 +407,7 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int, JSValueConst 
         }
     }
     n->style = fresh;
+    n->markLayoutDirty();
     g_activeBridge->window()->markDirty();
     return JS_UNDEFINED;
 }
@@ -351,9 +427,11 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
         else if (strcmp(t, "input") == 0 || strcmp(t, "change") == 0) n->hasEventInput = en;
         else if (strcmp(t, "appear") == 0) {
             n->hasEventAppear = en;
+            g_activeBridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
             if (en) g_activeBridge->window()->markDirty();
         } else if (strcmp(t, "disappear") == 0) {
             n->hasEventDisappear = en;
+            g_activeBridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
         } else if (strcmp(t, "load") == 0) {
             n->hasEventLoad = en;
             if (en) g_activeBridge->window()->markDirty();
@@ -371,6 +449,7 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
 JSValue js_of_get_rect(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     int32_t id = 0;
     JS_ToInt32(ctx, &id, argv[0]);
+    if (g_activeBridge) g_activeBridge->ensureLayout();
     DomNode *n = g_activeBridge ? g_activeBridge->getNode(id) : nullptr;
     JSValue obj = JS_NewObject(ctx);
     float x = 0, y = 0, w = 0, h = 0;
@@ -544,8 +623,12 @@ JSValue js_of_storage_set(JSContext *ctx, JSValueConst, int, JSValueConst *argv)
     const char *k = JS_ToCString(ctx, argv[0]);
     const char *v = JS_ToCString(ctx, argv[1]);
     if (k) {
-        g_kvStore[k] = v ? v : "";
-        saveKvStore();
+        std::string valStr(v ? v : "");
+        auto it = g_kvStore.find(k);
+        if (it == g_kvStore.end() || it->second != valStr) {
+            g_kvStore[k] = std::move(valStr);
+            scheduleKvFlush(ctx);
+        }
     }
     if (k) JS_FreeCString(ctx, k);
     if (v) JS_FreeCString(ctx, v);
@@ -555,16 +638,19 @@ JSValue js_of_storage_set(JSContext *ctx, JSValueConst, int, JSValueConst *argv)
 JSValue js_of_storage_remove(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     const char *k = JS_ToCString(ctx, argv[0]);
     if (k) {
-        g_kvStore.erase(k);
-        saveKvStore();
+        if (g_kvStore.erase(k) > 0) {
+            scheduleKvFlush(ctx);
+        }
         JS_FreeCString(ctx, k);
     }
     return JS_UNDEFINED;
 }
 
-JSValue js_of_storage_clear(JSContext *, JSValueConst, int, JSValueConst *) {
-    g_kvStore.clear();
-    saveKvStore();
+JSValue js_of_storage_clear(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    if (!g_kvStore.empty()) {
+        g_kvStore.clear();
+        scheduleKvFlush(ctx);
+    }
     return JS_UNDEFINED;
 }
 
@@ -756,7 +842,8 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_remove_child", js_of_remove_child, 2);
     regFn("__of_set_attr", js_of_set_attr, 3);
     regFn("__of_set_text", js_of_set_text, 2);
-    regFn("__of_apply_style_Batch", js_of_apply_style_batch, 2);
+    regFn("__of_apply_style_Batch", js_of_apply_style_batch, 3);
+    regFn("__of_apply_cached_style", js_of_apply_cached_style, 2);
     regFn("__of_set_event_flag", js_of_set_event_flag, 3);
     regFn("__of_get_rect", js_of_get_rect, 1);
     regFn("__of_set_active_root", js_of_set_active_root, 1);
@@ -798,11 +885,14 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
 }
 
 void DomBridge::detachContext() {
+    flushKvStoreNow();
     for (auto &kv : g_canvasStates) {
         if (kv.second.cr) cairo_destroy(kv.second.cr);
     }
     g_canvasStates.clear();
     destroyAllNodes();
+    mStyleCache.clear();
+    mPendingScrollNodeId = 0;
     g_cancelledTimers.clear();
     if (g_activeBridge == this) g_activeBridge = nullptr;
     mCtx = nullptr;
@@ -824,13 +914,56 @@ DomNode *DomBridge::getNode(int id) const {
 
 void DomBridge::setActiveRoot(int nodeId) {
     mActiveRoot = getNode(nodeId);
+    if (mActiveRoot) mActiveRoot->markLayoutDirty();
     if (mWindow) mWindow->markDirty();
 }
 
 void DomBridge::destroyAllNodes() {
     mActiveRoot = nullptr;
+    mAppearNodes.clear();
     mNodes.clear();
     mNextNodeId = 1;
+}
+
+void DomBridge::registerAppearNode(int nodeId, bool enabled) {
+    if (enabled) {
+        mAppearNodes.insert(nodeId);
+    } else {
+        mAppearNodes.erase(nodeId);
+    }
+}
+
+bool DomBridge::applyCachedStyle(int nodeId, const std::string &cacheKey) {
+    auto it = mStyleCache.find(cacheKey);
+    if (it == mStyleCache.end()) return false;
+    DomNode *n = getNode(nodeId);
+    if (!n) return true;
+    ComputedStyle fresh = it->second;
+    if (fresh.maxLines == 0) {
+        auto itLines = n->attrs.find("lines");
+        if (itLines != n->attrs.end() && !itLines->second.empty()) {
+            fresh.maxLines = std::max(0, std::atoi(itLines->second.c_str()));
+        }
+    }
+    n->style = fresh;
+    n->markLayoutDirty();
+    if (mWindow) mWindow->markDirty();
+    return true;
+}
+
+void DomBridge::storeCachedStyle(const std::string &cacheKey, const ComputedStyle &st) {
+    if (mStyleCache.size() >= 2048) {
+        mStyleCache.clear();
+    }
+    mStyleCache[cacheKey] = st;
+}
+
+void DomBridge::ensureLayout() {
+    if (!mActiveRoot || !mWindow) return;
+    computeFlexLayout(mActiveRoot,
+                      static_cast<float>(mWindow->logicalWidth()),
+                      static_cast<float>(mWindow->logicalHeight()),
+                      mWindow->getMeasureContext());
 }
 
 DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, float offsetY) {
@@ -839,6 +972,14 @@ DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, fl
     }
     float nx = (node->style.position == PositionType::Fixed) ? node->layout.x : (offsetX + node->layout.x);
     float ny = (node->style.position == PositionType::Fixed) ? node->layout.y : (offsetY + node->layout.y);
+
+    if (!node->hasFixedDescendant && node->layoutValid) {
+        if (px < nx + node->visualMinX || px > nx + node->visualMaxX ||
+            py < ny + node->visualMinY || py > ny + node->visualMaxY) {
+            return nullptr;
+        }
+    }
+
     float nw = node->layout.w;
     float nh = node->layout.h;
 
@@ -869,59 +1010,60 @@ DomNode *DomBridge::findScrollableAncestor(DomNode *node) {
 
 namespace {
 
-void collectAppearTransitions(DomNode *node,
-                              float offsetX,
-                              float offsetY,
-                              float clipX0,
-                              float clipY0,
-                              float clipX1,
-                              float clipY1,
-                              std::vector<std::pair<int, bool>> &outEvents) {
-    if (!node || node->style.displayNone || node->tag == "#comment" || node->tag == "#text") {
-        return;
+bool evaluateNodeAppearVisibility(DomNode *target, DomNode *activeRoot, float vpW, float vpH) {
+    if (!target || !activeRoot) return false;
+    std::vector<DomNode *> chain;
+    chain.reserve(16);
+    for (DomNode *cur = target; cur; cur = cur->parent) {
+        if (cur->style.displayNone || cur->tag == "#comment" || cur->tag == "#text") {
+            return false;
+        }
+        chain.push_back(cur);
+        if (cur == activeRoot) break;
     }
-    float nx = (node->style.position == PositionType::Fixed) ? node->layout.x : (offsetX + node->layout.x);
-    float ny = (node->style.position == PositionType::Fixed) ? node->layout.y : (offsetY + node->layout.y);
-    float nw = node->layout.w;
-    float nh = node->layout.h;
+    if (chain.empty() || chain.back() != activeRoot) {
+        return false;
+    }
 
-    if (node->hasEventAppear || node->hasEventDisappear) {
-        // Preload margin of 48px so lazy list cards mount <image> smoothly as they scroll into view
-        const float kMargin = 48.0f;
-        bool visible = (nw > 0.1f && nh > 0.1f &&
-                        nx + nw >= clipX0 - kMargin && nx <= clipX1 + kMargin &&
-                        ny + nh >= clipY0 - kMargin && ny <= clipY1 + kMargin);
-        if (visible && !node->isAppeared) {
-            node->isAppeared = true;
-            if (node->hasEventAppear) {
-                outEvents.emplace_back(node->id, true);
+    float offsetX = 0.0f, offsetY = 0.0f;
+    float clipX0 = 0.0f, clipY0 = 0.0f, clipX1 = vpW, clipY1 = vpH;
+    float nx = 0.0f, ny = 0.0f;
+
+    for (size_t i = chain.size(); i-- > 0;) {
+        DomNode *n = chain[i];
+        nx = (n->style.position == PositionType::Fixed) ? n->layout.x : (offsetX + n->layout.x);
+        ny = (n->style.position == PositionType::Fixed) ? n->layout.y : (offsetY + n->layout.y);
+        if (i > 0) {
+            if (n->style.position == PositionType::Fixed) {
+                clipX0 = 0.0f;
+                clipY0 = 0.0f;
+                clipX1 = vpW;
+                clipY1 = vpH;
             }
-        } else if (!visible && node->isAppeared) {
-            node->isAppeared = false;
-            if (node->hasEventDisappear) {
-                outEvents.emplace_back(node->id, false);
+            if (n->style.overflowHidden || n->isScrollable()) {
+                clipX0 = std::max(clipX0, nx);
+                clipY0 = std::max(clipY0, ny);
+                clipX1 = std::min(clipX1, nx + n->layout.w);
+                clipY1 = std::min(clipY1, ny + n->layout.h);
             }
+            offsetX = nx - (n->isScrollable() ? n->scrollX : 0.0f);
+            offsetY = ny - (n->isScrollable() ? n->scrollY : 0.0f);
         }
     }
 
-    float nextClipX0 = clipX0, nextClipY0 = clipY0, nextClipX1 = clipX1, nextClipY1 = clipY1;
-    if (node->style.position == PositionType::Fixed) {
-        nextClipX0 = 0.0f;
-        nextClipY0 = 0.0f;
-    }
-    if (node->style.overflowHidden || node->isScrollable()) {
-        nextClipX0 = std::max(nextClipX0, nx);
-        nextClipY0 = std::max(nextClipY0, ny);
-        nextClipX1 = std::min(nextClipX1, nx + nw);
-        nextClipY1 = std::min(nextClipY1, ny + nh);
-    }
+    const float nw = target->layout.w;
+    const float nh = target->layout.h;
+    const float kMargin = 48.0f;
+    return (nw > 0.1f && nh > 0.1f &&
+            nx + nw >= clipX0 - kMargin && nx <= clipX1 + kMargin &&
+            ny + nh >= clipY0 - kMargin && ny <= clipY1 + kMargin);
+}
 
-    float childOffX = nx - (node->isScrollable() ? node->scrollX : 0.0f);
-    float childOffY = ny - (node->isScrollable() ? node->scrollY : 0.0f);
-    for (DomNode *ch : node->children) {
-        collectAppearTransitions(ch, childOffX, childOffY,
-                                 nextClipX0, nextClipY0, nextClipX1, nextClipY1, outEvents);
+bool hasTouchListenerInChain(DomNode *node) {
+    for (DomNode *cur = node; cur; cur = cur->parent) {
+        if (cur->hasEventTouch) return true;
     }
+    return false;
 }
 
 } // namespace
@@ -967,6 +1109,53 @@ void DomBridge::emitDomEvent(int nodeId, const char *type, float x, float y, boo
     JS_FreeValue(mCtx, global);
 }
 
+void DomBridge::flushPreRenderEvents(bool forceFinalScroll) {
+    if (!mCtx || mPendingScrollNodeId <= 0) return;
+    int scId = mPendingScrollNodeId;
+    float lx = mPendingScrollLx;
+    float ly = mPendingScrollLy;
+    mPendingScrollNodeId = 0;
+
+    ensureLayout();
+    DomNode *sc = getNode(scId);
+    if (!sc) return;
+
+    float maxY = std::max(0.0f, sc->layout.contentH - sc->layout.h);
+    float maxX = std::max(0.0f, sc->layout.contentW - sc->layout.w);
+
+    if (sc->hasEventScroll) {
+        float accuracy = 10.0f; // Weex/nvue default offset-accuracy (10px)
+        auto itAcc = sc->attrs.find("offset-accuracy");
+        if (itAcc == sc->attrs.end()) itAcc = sc->attrs.find("offsetAccuracy");
+        if (itAcc != sc->attrs.end()) {
+            accuracy = std::max(1.0f, std::strtof(itAcc->second.c_str(), nullptr));
+        }
+        bool atBoundary = (sc->scrollY <= 0.5f) || (maxY > 0.0f && sc->scrollY >= maxY - 0.5f) ||
+                          (sc->scrollX <= 0.5f) || (maxX > 0.0f && sc->scrollX >= maxX - 0.5f);
+        if (forceFinalScroll || atBoundary ||
+            std::fabs(sc->scrollY - sc->lastEmittedScrollY) >= accuracy ||
+            std::fabs(sc->scrollX - sc->lastEmittedScrollX) >= accuracy) {
+            sc->lastEmittedScrollX = sc->scrollX;
+            sc->lastEmittedScrollY = sc->scrollY;
+            emitDomEvent(sc->id, "scroll", lx, ly, false);
+            sc = getNode(scId);
+        }
+    }
+
+    if (sc && sc->hasEventLoadmore && maxY > 0.0f) {
+        float offset = 80.0f;
+        auto itOff = sc->attrs.find("loadmoreoffset");
+        if (itOff != sc->attrs.end()) {
+            offset = std::max(20.0f, std::strtof(itOff->second.c_str(), nullptr));
+        }
+        if (sc->scrollY >= maxY - offset &&
+            std::fabs(sc->layout.contentH - sc->lastLoadmoreContentH) > 1.0f) {
+            sc->lastLoadmoreContentH = sc->layout.contentH;
+            emitDomEvent(sc->id, "loadmore", lx, ly, false);
+        }
+    }
+}
+
 void DomBridge::flushPostRenderEvents() {
     if (!mCtx || !mWindow) return;
 
@@ -990,13 +1179,23 @@ void DomBridge::flushPostRenderEvents() {
         }
     }
 
-    if (mActiveRoot) {
+    if (mActiveRoot && !mAppearNodes.empty()) {
+        ensureLayout();
+        const float vpW = static_cast<float>(mWindow->logicalWidth());
+        const float vpH = static_cast<float>(mWindow->logicalHeight());
         std::vector<std::pair<int, bool>> appearEvents;
-        collectAppearTransitions(mActiveRoot, 0.0f, 0.0f,
-                                 0.0f, 0.0f,
-                                 static_cast<float>(mWindow->logicalWidth()),
-                                 static_cast<float>(mWindow->logicalHeight()),
-                                 appearEvents);
+        for (int nid : mAppearNodes) {
+            DomNode *n = getNode(nid);
+            if (!n) continue;
+            bool visible = evaluateNodeAppearVisibility(n, mActiveRoot, vpW, vpH);
+            if (visible && !n->isAppeared) {
+                n->isAppeared = true;
+                if (n->hasEventAppear) appearEvents.emplace_back(nid, true);
+            } else if (!visible && n->isAppeared) {
+                n->isAppeared = false;
+                if (n->hasEventDisappear) appearEvents.emplace_back(nid, false);
+            }
+        }
         for (const auto &ap : appearEvents) {
             if (!getNode(ap.first)) continue;
             emitDomEvent(ap.first, ap.second ? "appear" : "disappear", 0.0f, 0.0f, false);
@@ -1006,22 +1205,19 @@ void DomBridge::flushPostRenderEvents() {
 
 void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
     if (!mActiveRoot) return;
-    // Ensure layout boxes are fresh before hit testing
-    computeFlexLayout(mActiveRoot,
-                      static_cast<float>(mWindow->logicalWidth()),
-                      static_cast<float>(mWindow->logicalHeight()),
-                      mWindow->getMeasureContext());
 
     if (phase == TouchPhase::Down) {
+        ensureLayout();
         mPointerDown = true;
         mDragging = false;
         mDownX = mLastX = lx;
         mDownY = mLastY = ly;
         DomNode *hit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
         mDownNodeId = hit ? hit->id : 0;
+        mDownHasTouchListener = hasTouchListenerInChain(hit);
         DomNode *sc = findScrollableAncestor(hit);
         mScrollNodeId = sc ? sc->id : 0;
-        if (mDownNodeId > 0) {
+        if (mDownNodeId > 0 && mDownHasTouchListener) {
             emitDomEvent(mDownNodeId, "touchstart", lx, ly, true);
         }
     } else if (phase == TouchPhase::Move) {
@@ -1031,6 +1227,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
         mLastX = lx;
         mLastY = ly;
         if (!mDragging && (std::fabs(lx - mDownX) > 9.0f || std::fabs(ly - mDownY) > 9.0f)) {
+            ensureLayout();
             mDragging = true;
             bool horizGesture = std::fabs(lx - mDownX) > std::fabs(ly - mDownY);
             DomNode *startHit = getNode(mDownNodeId);
@@ -1051,40 +1248,36 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
             }
         }
         if (mDragging && mScrollNodeId > 0) {
+            ensureLayout();
             if (DomNode *sc = getNode(mScrollNodeId)) {
                 float maxY = std::max(0.0f, sc->layout.contentH - sc->layout.h);
                 float maxX = std::max(0.0f, sc->layout.contentW - sc->layout.w);
-                sc->scrollY = std::clamp(sc->scrollY - dy, 0.0f, maxY);
-                sc->scrollX = std::clamp(sc->scrollX - dx, 0.0f, maxX);
-                mWindow->markDirty();
-                if (sc->hasEventScroll) {
-                    emitDomEvent(sc->id, "scroll", lx, ly, false);
-                    sc = getNode(mScrollNodeId);
-                }
-                if (sc && sc->hasEventLoadmore && maxY > 0.0f) {
-                    float offset = 80.0f;
-                    auto itOff = sc->attrs.find("loadmoreoffset");
-                    if (itOff != sc->attrs.end()) {
-                        offset = std::max(20.0f, std::strtof(itOff->second.c_str(), nullptr));
-                    }
-                    if (sc->scrollY >= maxY - offset &&
-                        std::fabs(sc->layout.contentH - sc->lastLoadmoreContentH) > 1.0f) {
-                        sc->lastLoadmoreContentH = sc->layout.contentH;
-                        emitDomEvent(sc->id, "loadmore", lx, ly, false);
+                float nextY = std::clamp(sc->scrollY - dy, 0.0f, maxY);
+                float nextX = std::clamp(sc->scrollX - dx, 0.0f, maxX);
+                if (std::fabs(nextY - sc->scrollY) > 0.01f || std::fabs(nextX - sc->scrollX) > 0.01f) {
+                    sc->scrollY = nextY;
+                    sc->scrollX = nextX;
+                    mWindow->markDirty();
+                    if (sc->hasEventScroll || sc->hasEventLoadmore) {
+                        mPendingScrollNodeId = sc->id;
+                        mPendingScrollLx = lx;
+                        mPendingScrollLy = ly;
                     }
                 }
             }
         }
-        if (mDownNodeId > 0) {
+        if (mDownNodeId > 0 && mDownHasTouchListener) {
             emitDomEvent(mDownNodeId, "touchmove", lx, ly, true);
         }
     } else if (phase == TouchPhase::Up) {
         if (!mPointerDown) return;
         mPointerDown = false;
-        if (mDownNodeId > 0) {
+        flushPreRenderEvents(true);
+        if (mDownNodeId > 0 && mDownHasTouchListener) {
             emitDomEvent(mDownNodeId, "touchend", lx, ly, true);
         }
         if (!mDragging) {
+            ensureLayout();
             DomNode *upHit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
             int clickTarget = upHit ? upHit->id : mDownNodeId;
             if (clickTarget > 0) {
@@ -1093,6 +1286,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
         }
         mDownNodeId = 0;
         mScrollNodeId = 0;
+        mDownHasTouchListener = false;
         mDragging = false;
     }
 }
