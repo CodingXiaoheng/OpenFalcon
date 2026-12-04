@@ -170,6 +170,9 @@ static const char *const kPreVueBootstrapJs = R"JS(
       measureText: function(t) { return { width: String(t || "").length * 12 }; }
     };
   }
+  g.createCanvasContext = function(el) {
+    return (el && typeof el.getContext === "function") ? el.getContext("2d") : null;
+  };
 
   function recomputeElementStyle(el) {
     var merged = {};
@@ -397,6 +400,9 @@ static const char *const kPreVueBootstrapJs = R"JS(
     }
   };
   DomNodeJS.prototype.blur = function() {};
+  DomNodeJS.prototype.resetLoadmore = function() {
+    __of_set_attr(this._nid, "__resetLoadmore", "1");
+  };
 
   DomNodeJS.prototype.getBoundingClientRect = function() {
     return __of_get_rect(this._nid);
@@ -557,6 +563,10 @@ static const char *const kPostVueBootstrapJs = R"JS(
   };
 
   // Persistent storage API compatible with both Web Storage and Falcon async storage
+  function serializeStorageVal(val) {
+    if (val == null) return "";
+    return typeof val === "string" ? val : JSON.stringify(val);
+  }
   var storageApi = {
     getItem: function(key) {
       if (key && typeof key === "object") {
@@ -569,17 +579,19 @@ static const char *const kPostVueBootstrapJs = R"JS(
     },
     setItem: function(key, val) {
       if (key && typeof key === "object") {
-        __of_storage_set(String(key.key || ""), key.value == null ? "" : String(key.value));
+        var kv = key.value !== undefined ? key.value : key.data;
+        __of_storage_set(String(key.key || ""), serializeStorageVal(kv));
         if (typeof key.success === "function") key.success();
         if (typeof key.complete === "function") key.complete();
         return;
       }
-      __of_storage_set(String(key), val == null ? "" : String(val));
+      __of_storage_set(String(key), serializeStorageVal(val));
     },
     removeItem: function(key) {
       if (key && typeof key === "object") {
         __of_storage_remove(String(key.key || ""));
         if (typeof key.success === "function") key.success();
+        if (typeof key.complete === "function") key.complete();
         return;
       }
       __of_storage_remove(String(key));
@@ -590,6 +602,19 @@ static const char *const kPostVueBootstrapJs = R"JS(
     getItemSync: function(k) { return storageApi.getItem(k); },
     setItemSync: function(k, v) { return storageApi.setItem(k, v); },
     removeItemSync: function(k) { return storageApi.removeItem(k); },
+    getStorageSync: function(k) {
+      var v = __of_storage_get(String(k || ""));
+      return v != null ? v : "";
+    },
+    setStorageSync: function(k, v) {
+      __of_storage_set(String(k || ""), serializeStorageVal(v));
+    },
+    removeStorageSync: function(k) {
+      __of_storage_remove(String(k || ""));
+    },
+    clearStorageSync: function() {
+      __of_storage_clear();
+    },
     get: function(opts) {
       if (typeof opts === "string") return __of_storage_get(opts);
       var k = opts && opts.key != null ? String(opts.key) : "";
@@ -600,11 +625,12 @@ static const char *const kPostVueBootstrapJs = R"JS(
     },
     set: function(opts, maybeVal) {
       if (typeof opts === "string") {
-        __of_storage_set(opts, maybeVal == null ? "" : String(maybeVal));
+        __of_storage_set(opts, serializeStorageVal(maybeVal));
         return Promise.resolve(true);
       }
       if (opts && opts.key != null) {
-        __of_storage_set(String(opts.key), opts.value == null ? "" : String(opts.value));
+        var raw = opts.value !== undefined ? opts.value : opts.data;
+        __of_storage_set(String(opts.key), serializeStorageVal(raw));
       }
       if (opts && typeof opts.success === "function") opts.success();
       if (opts && typeof opts.complete === "function") opts.complete();
@@ -614,7 +640,50 @@ static const char *const kPostVueBootstrapJs = R"JS(
       var k = typeof opts === "string" ? opts : (opts && opts.key ? String(opts.key) : "");
       __of_storage_remove(k);
       if (opts && typeof opts.success === "function") opts.success();
+      if (opts && typeof opts.complete === "function") opts.complete();
       return Promise.resolve(true);
+    },
+    getStorage: function(opts, cb) {
+      var k = typeof opts === "string" ? opts : (opts && opts.key != null ? String(opts.key) : "");
+      var v = __of_storage_get(k);
+      var defVal = (opts && typeof opts === "object" && opts.default !== undefined) ? opts.default : "";
+      var res = { success: true, code: 0, data: v != null ? v : defVal };
+      if (opts && typeof opts.success === "function") opts.success(res);
+      if (opts && typeof opts.complete === "function") opts.complete(res);
+      if (typeof cb === "function") cb(res);
+      return Promise.resolve(res);
+    },
+    setStorage: function(opts, maybeVal, cb) {
+      if (typeof opts === "string") {
+        __of_storage_set(opts, serializeStorageVal(maybeVal));
+      } else if (opts && opts.key != null) {
+        var raw = opts.data !== undefined ? opts.data : opts.value;
+        __of_storage_set(String(opts.key), serializeStorageVal(raw));
+      }
+      var res = { success: true, code: 0 };
+      if (opts && typeof opts.success === "function") opts.success(res);
+      if (opts && typeof opts.complete === "function") opts.complete(res);
+      if (typeof maybeVal === "function") maybeVal(res);
+      else if (typeof cb === "function") cb(res);
+      return Promise.resolve(res);
+    },
+    removeStorage: function(opts, cb) {
+      var k = typeof opts === "string" ? opts : (opts && opts.key != null ? String(opts.key) : "");
+      __of_storage_remove(k);
+      var res = { success: true, code: 0 };
+      if (opts && typeof opts.success === "function") opts.success(res);
+      if (opts && typeof opts.complete === "function") opts.complete(res);
+      if (typeof cb === "function") cb(res);
+      return Promise.resolve(res);
+    },
+    clearStorage: function(opts, cb) {
+      __of_storage_clear();
+      var res = { success: true, code: 0 };
+      if (opts && typeof opts.success === "function") opts.success(res);
+      if (opts && typeof opts.complete === "function") opts.complete(res);
+      if (typeof opts === "function") opts(res);
+      else if (typeof cb === "function") cb(res);
+      return Promise.resolve(res);
     }
   };
   g.localStorage = storageApi;
@@ -642,6 +711,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
     this.pageName = "";
     this.$vm = null;
+    this.$root = {};
     this._rootContainer = null;
     this._listeners = {};
   }
@@ -665,6 +735,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
   };
   FalconPage.prototype.beforeVueInstantiate = function(_Vue) {};
   FalconPage.prototype.onLoad = function(_opts) {};
+  FalconPage.prototype.onNewOptions = function(_opts) {};
   FalconPage.prototype.onReady = function() {};
   FalconPage.prototype.onShow = function() {};
   FalconPage.prototype.onHide = function() {};
@@ -715,6 +786,28 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
   });
 
+  function callPageShow(p, arg) {
+    if (!p) return;
+    try { p.onShow(arg); } catch (e) { g.console.error("page.onShow err:", e); }
+    if (p.onShow === FalconPage.prototype.onShow && p.$vm && typeof p.$vm.onShow === "function") {
+      try { p.$vm.onShow(arg); } catch (e) { g.console.error("vm.onShow err:", e); }
+    }
+  }
+  function callPageHide(p) {
+    if (!p) return;
+    try { p.onHide(); } catch (_) {}
+    if (p.onHide === FalconPage.prototype.onHide && p.$vm && typeof p.$vm.onHide === "function") {
+      try { p.$vm.onHide(); } catch (_) {}
+    }
+  }
+  function callPageUnload(p) {
+    if (!p) return;
+    try { p.onUnload(); } catch (_) {}
+    if (p.onUnload === FalconPage.prototype.onUnload && p.$vm && typeof p.$vm.onUnload === "function") {
+      try { p.$vm.onUnload(); } catch (_) {}
+    }
+  }
+
   async function openPageInternal(rawUrl, extraOpts, replaceTop) {
     var parsed = normalizePageKey(rawUrl);
     var pageKey = parsed.key;
@@ -736,11 +829,10 @@ static const char *const kPostVueBootstrapJs = R"JS(
 
     var prev = pageStack.length ? pageStack[pageStack.length - 1] : null;
     if (prev) {
-      try { prev.onHide(); } catch (_) {}
-      try { if (prev.$vm && typeof prev.$vm.onHide === "function") prev.$vm.onHide(); } catch (_) {}
+      callPageHide(prev);
       if (replaceTop) {
         pageStack.pop();
-        try { prev.onUnload(); } catch (_) {}
+        callPageUnload(prev);
         try { if (prev.$vm) prev.$vm.$destroy(); } catch (_) {}
       }
     }
@@ -780,14 +872,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
       });
       var vm = new Vue(vmOpts);
       pageInst.$vm = vm;
+      pageInst.$root = vm;
       if (typeof vm.onLoad === "function") {
         try { vm.onLoad(pageOpts); } catch (e) { g.console.error("vm.onLoad err:", e); }
       }
       vm.$mount(mountEl);
     }
 
-    try { pageInst.onShow(); } catch (e) { g.console.error("page.onShow err:", e); }
-    try { if (pageInst.$vm && typeof pageInst.$vm.onShow === "function") pageInst.$vm.onShow(); } catch (e) { g.console.error("vm.onShow err:", e); }
+    callPageShow(pageInst);
     try { pageInst.onReady(); } catch (e) { g.console.error("page.onReady err:", e); }
   }
 
@@ -807,7 +899,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
   });
 
   g.require = function(name) {
-    return __of_require_jsapi(String(name));
+    var n = String(name);
+    if (n === "storage") return storageApi;
+    return __of_require_jsapi(n);
   };
 
   var $falcon = {
@@ -899,17 +993,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
     finish: function(res) {
       if (pageStack.length > 1) {
         var top = pageStack.pop();
-        try { top.onHide(); } catch (_) {}
-        try { if (top.$vm && typeof top.$vm.onHide === "function") top.$vm.onHide(); } catch (_) {}
-        try { top.onUnload(); } catch (_) {}
-        try { if (top.$vm && typeof top.$vm.onUnload === "function") top.$vm.onUnload(); } catch (_) {}
+        callPageHide(top);
+        callPageUnload(top);
         try { if (top.$vm) top.$vm.$destroy(); } catch (_) {}
 
         var prev = pageStack[pageStack.length - 1];
         if (prev && prev._rootContainer) {
           __of_set_active_root(prev._rootContainer._nid);
-          try { prev.onShow(res); } catch (_) {}
-          try { if (prev.$vm && typeof prev.$vm.onShow === "function") prev.$vm.onShow(res); } catch (_) {}
+          callPageShow(prev, res);
         }
         return;
       }
@@ -920,6 +1011,44 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
   };
   g.$falcon = $falcon;
+
+  if (typeof g.fetch !== "function") {
+    g.fetch = function(input, init) {
+      var opts = init || {};
+      var url = (typeof input === "string") ? input : (input && input.url ? input.url : String(input));
+      return $falcon.jsapi.http.request({
+        url: url,
+        method: opts.method || "GET",
+        headers: opts.headers || {},
+        body: opts.body
+      }).then(function(res) {
+        var bodyStr = (res && typeof res.body === "string") ? res.body : "";
+        var st = (res && Number(res.statusCode)) || 0;
+        var hdrs = (res && res.headers) || {};
+        return {
+          ok: st >= 200 && st < 300,
+          status: st,
+          statusText: String(st),
+          url: url,
+          headers: {
+            get: function(k) {
+              if (!k) return null;
+              var lk = String(k).toLowerCase();
+              for (var hk in hdrs) {
+                if (hk.toLowerCase() === lk) return hdrs[hk];
+              }
+              return null;
+            }
+          },
+          text: function() { return Promise.resolve(bodyStr); },
+          json: function() {
+            try { return Promise.resolve(JSON.parse(bodyStr)); }
+            catch (e) { return Promise.reject(e); }
+          }
+        };
+      });
+    };
+  }
 
   g.__of_boot_app = async function(entryPage) {
     try {
@@ -959,12 +1088,10 @@ static const char *const kPostVueBootstrapJs = R"JS(
     var top = pageStack.length ? pageStack[pageStack.length - 1] : null;
     if (visible) {
       try { if (appInstance) appInstance.onShow({}); } catch (_) {}
-      try { if (top) top.onShow(); } catch (_) {}
-      try { if (top && top.$vm && typeof top.$vm.onShow === "function") top.$vm.onShow(); } catch (_) {}
+      callPageShow(top);
       $falcon.trigger("appShow", {});
     } else {
-      try { if (top) top.onHide(); } catch (_) {}
-      try { if (top && top.$vm && typeof top.$vm.onHide === "function") top.$vm.onHide(); } catch (_) {}
+      callPageHide(top);
       try { if (appInstance) appInstance.onHide(); } catch (_) {}
       $falcon.trigger("appHide", {});
     }

@@ -7,8 +7,8 @@ It executes `.amr` MiniApp packages (including community stores such as `PStore`
 ## Key Features
 
 - **Security-Hardened QuickJS Engine (`2025-09-13`)**: Backports 2025–2026 QuickJS memory-safety fixes while seamlessly deserializing legacy QuickJS `2020-07-05` (`BC_VERSION = 1`) `.js.bin` ES modules and preserving the 64-bit `JSValue` C ABI.
-- **Clean-Room Native Plugin ABI (`libJQuickBase.so` & `libjsapi_proxy.so`)**: Loads unmodified `libs/libjsapi_*.so` native extensions (`registerCModuleLoader`, `JQuick::Looper`, `JQuick::Handler`, `JQuick::ThreadPool`, `JQuick::sp<T>`).
-- **Pure-Black (`#000000`) Wayland + Cairo Strip Renderer**: Renders Vue 2 `nvue` Flexbox trees (`div`, `text`, `image`, `scroller`, `textarea`, `canvas`) at `800×254` (`y = 113` active strip on `800×480` rotated Weston scanout), with `0fps` idle sleep and built-in pure-black On-Screen Keyboard and Power Menu overlays.
+- **Clean-Room Native Plugin ABI (`libJQuickBase.so` & `libjsapi_proxy.so`)**: Loads unmodified `libs/` and `libs/arm64/` `libjsapi_*.so` native extensions (`registerCModuleLoader`, `JQuick::registerAppLifecycle`, `JQuick::Looper`, `JQuick::Handler`, `JQuick::ThreadPool`, `JQuick::sp<T>`), plus built-in Falcon SDK JSAPIs (`http`, `storage`, `wifi`, `global` IME, `systemInfo`, `batteryInfo`, `volume`, `pm`).
+- **GPU-Accelerated Pure-Black (`#000000`) Wayland-EGL + OpenGL ES 2.0 Strip Renderer**: Hardware-accelerated batched GLES2 renderer (`wl_gles_renderer.cpp`) with analytical SDF anti-aliased rounded rectangles/borders, cached `GL_TEXTURE_2D` glyph labels & PNG/JPEG/WebP async `libcurl` image loader, hardware scissor/SDF container clipping, `0fps` idle sleep, built-in pure-black On-Screen Keyboard and Power Menu overlays, and automatic `Cairo-SHM` fallback (`OPENFALCON_RENDERER=shm`).
 - **Built-in `.amr` Package Manager & `miniapp_cli`**: Pure `zlib` `.amr` installer/uninstaller and HTTP-over-Unix-socket (`/var/run/miniapp-dbg.socket`) control tool.
 
 ## Building

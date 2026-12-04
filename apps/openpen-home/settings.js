@@ -20,6 +20,7 @@ export default {
       networks: [],
       sn: "",
       mac: "",
+      renderer: "GLES2",
       imeUuid: "",
       pollTimer: 0
     };
@@ -58,6 +59,7 @@ export default {
         if (s) {
           this.sn = s.sn || "";
           this.mac = s.mac || "";
+          this.renderer = s.renderer || "Cairo-SHM";
         }
       } catch (_) {}
     },
@@ -440,7 +442,7 @@ export default {
         h("div", { staticClass: ["section"] }, [
           h("text", { staticClass: ["label"] }, ["设备信息"]),
           h("text", { staticClass: ["sub"] }, [
-            "SN: " + this.sn + "   MAC: " + this.mac + "   运行时: OpenFalcon (QuickJS 2025-09-13 + Vue 2)"
+            "SN: " + this.sn + "   MAC: " + this.mac + "   图形渲染: " + this.renderer
           ])
         ])
       ])

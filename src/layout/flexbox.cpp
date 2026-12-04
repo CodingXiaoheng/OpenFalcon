@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <unordered_map>
 
 namespace openfalcon {
 
@@ -74,6 +76,23 @@ struct TextMetrics {
     float height = 0.0f;
 };
 
+struct LayoutHash64 {
+    uint64_t h = 14695981039346656037ULL;
+    void addBytes(const void *p, size_t n) {
+        const auto *b = static_cast<const uint8_t *>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    void addInt(int32_t v) { addBytes(&v, sizeof(v)); }
+    void addStr(const std::string &s) {
+        int32_t len = static_cast<int32_t>(s.size());
+        addInt(len);
+        if (!s.empty()) addBytes(s.data(), s.size());
+    }
+};
+
 TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, float maxWidth, cairo_t *cr) {
     TextMetrics tm;
     float lineH = st.lineHeight > 0.0f
@@ -81,6 +100,25 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
                       : std::round(st.fontSize * 1.32f);
     if (text.empty()) {
         return tm;
+    }
+
+    bool constrained = !std::isnan(maxWidth) && maxWidth > 1.0f;
+    LayoutHash64 key;
+    key.addStr(text);
+    key.addInt(constrained ? static_cast<int32_t>(std::round(maxWidth * 4.0f)) : -1);
+    key.addInt(static_cast<int32_t>(std::round(st.fontSize * 4.0f)));
+    key.addInt(st.fontWeight >= 600 ? 1 : 0);
+    key.addInt(static_cast<int32_t>(std::round(lineH * 4.0f)));
+    key.addInt(st.maxLines);
+    key.addInt(cr ? 1 : 0);
+
+    static std::unordered_map<uint64_t, TextMetrics> sMetricsCache;
+    auto cacheIt = sMetricsCache.find(key.h);
+    if (cacheIt != sMetricsCache.end()) {
+        return cacheIt->second;
+    }
+    if (sMetricsCache.size() >= 1024) {
+        sMetricsCache.clear();
     }
 
     if (cr) {
@@ -106,7 +144,6 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
         return static_cast<float>(ext.x_advance > 0 ? ext.x_advance : ext.width);
     };
 
-    bool constrained = !std::isnan(maxWidth) && maxWidth > 1.0f;
     int totalLines = 0;
     float widestLine = 0.0f;
 
@@ -116,9 +153,9 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
         std::string para = (nl == std::string::npos) ? text.substr(lineStart)
                                                      : text.substr(lineStart, nl - lineStart);
 
-        if (!constrained || para.empty()) {
-            float w = measureSpan(para);
-            widestLine = std::max(widestLine, w);
+        float fullParaW = (!para.empty()) ? measureSpan(para) : 0.0f;
+        if (!constrained || para.empty() || fullParaW <= maxWidth) {
+            widestLine = std::max(widestLine, fullParaW);
             totalLines += 1;
         } else {
             // Greedy UTF-8 character/word wrap within maxWidth
@@ -159,6 +196,7 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
 
     tm.width = std::ceil(widestLine);
     tm.height = std::ceil(static_cast<float>(std::max(1, totalLines)) * lineH);
+    sMetricsCache.emplace(key.h, tm);
     return tm;
 }
 
@@ -596,7 +634,8 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
                       : (!std::isnan(availW) ? std::max(0.0f, availW - padL - padR) : NAN);
     float sumMain = 0.0f;
     float maxCross = 0.0f;
-    bool isRow = (st.flexDirection == FlexDir::Row);
+    bool isRow = (st.flexDirection == FlexDir::Row) || node->isHorizontalScroller();
+    float childHintW = (isRow && !st.flexWrap) ? NAN : innerAvailW;
 
     for (DomNode *ch : node->children) {
         if (ch->style.displayNone || ch->tag == "#comment") continue;
@@ -604,7 +643,7 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
         if (ch->tag == "#text" && trimStr(ch->text).empty()) continue;
 
         float cw = 0.0f, chH = 0.0f;
-        measureIntrinsic(ch, innerAvailW, vw, vh, cr, cw, chH);
+        measureIntrinsic(ch, childHintW, vw, vh, cr, cw, chH);
         float ml = resolveOrZero(ch->style.marginLeft, innerAvailW, vw, vh);
         float mr = resolveOrZero(ch->style.marginRight, innerAvailW, vw, vh);
         float mt = resolveOrZero(ch->style.marginTop, innerAvailW, vw, vh);
@@ -667,11 +706,11 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     float innerW = std::max(0.0f, w - padL - padR);
     float innerH = std::max(0.0f, h - padT - padB);
 
-    bool isRow = (st.flexDirection == FlexDir::Row);
+    bool isRow = (st.flexDirection == FlexDir::Row) || node->isHorizontalScroller();
     float containerMain = isRow ? innerW : innerH;
     float containerCross = isRow ? innerH : innerW;
     // Scrollable containers allow unbounded main-axis accumulation along scroll axis!
-    bool unboundedMain = node->isScrollable() && !isRow;
+    bool unboundedMain = node->isScrollable();
 
     std::vector<FlexItem> allItems;
     std::vector<DomNode *> absChildren;
@@ -710,9 +749,11 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         // Measure intrinsic dimensions when needed
         float intrW = 0.0f, intrH = 0.0f;
         float hintW = !std::isnan(cw) ? cw
-                    : (!isRow && (cs.alignSelf == Align::Stretch || (cs.alignSelf == Align::Auto && st.alignItems == Align::Stretch))
-                       ? std::max(0.0f, innerW - ml - mr)
-                       : innerW);
+                    : (isRow
+                       ? (st.flexWrap && !unboundedMain ? innerW : NAN)
+                       : ((cs.alignSelf == Align::Stretch || (cs.alignSelf == Align::Auto && st.alignItems == Align::Stretch))
+                          ? std::max(0.0f, innerW - ml - mr)
+                          : innerW));
         measureIntrinsic(ch, hintW, vw, vh, cr, intrW, intrH);
 
         if (isRow) {

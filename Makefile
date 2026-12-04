@@ -30,7 +30,8 @@ else
                     -isystem $(SYSROOT)/usr/include/cairo
     SYS_LDFLAGS := -B$(SYSROOT)/usr/lib/$(MULTIARCH) \
                    -L$(SYSROOT)/usr/lib/$(MULTIARCH) \
-                   -Wl,-rpath-link,$(SYSROOT)/usr/lib/$(MULTIARCH)
+                   -L$(SYSROOT)/lib/$(MULTIARCH) \
+                   -Wl,-rpath-link,$(SYSROOT)/usr/lib/$(MULTIARCH):$(SYSROOT)/lib/$(MULTIARCH)
   endif
 endif
 
@@ -48,6 +49,7 @@ QJS_OBJS := \
 RUNTIME_OBJS := \
 	$(BUILD_DIR)/xdg-shell-protocol.o \
 	$(BUILD_DIR)/flexbox.o \
+	$(BUILD_DIR)/wl_gles_renderer.o \
 	$(BUILD_DIR)/wl_cairo_window.o \
 	$(BUILD_DIR)/dom_bindings.o \
 	$(BUILD_DIR)/pkg_manager.o \
@@ -86,7 +88,10 @@ $(BUILD_DIR)/xdg-shell-protocol.o: src/renderer/xdg-shell-protocol.c | $(BUILD_D
 $(BUILD_DIR)/flexbox.o: src/layout/flexbox.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/wl_cairo_window.o: src/renderer/wl_cairo_window.cpp | $(BUILD_DIR)
+$(BUILD_DIR)/wl_gles_renderer.o: src/renderer/wl_gles_renderer.cpp src/renderer/wl_gles_renderer.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/wl_cairo_window.o: src/renderer/wl_cairo_window.cpp src/renderer/wl_gles_renderer.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/dom_bindings.o: src/dom/dom_bindings.cpp src/dom/jsfm_bootstrap.h | $(BUILD_DIR)
@@ -108,7 +113,7 @@ $(BIN_MINIAPP): $(RUNTIME_OBJS) $(LIB_PROXY) $(LIB_JQUICK) $(LIB_QUICKJS)
 	$(CXX) $(CXXFLAGS) $(SYS_LDFLAGS) -o $@ $(RUNTIME_OBJS) \
 		-L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN/../lib/$(MULTIARCH):$$ORIGIN' \
 		-ljsapi_proxy -lJQuickBase -lquickjs \
-		-lwayland-client -lcairo -ljpeg -lz -ldl -lpthread -lm
+		-lwayland-egl -lEGL -lGLESv2 -lwayland-client -lcairo -ljpeg -lz -ldl -lpthread -lm
 
 $(BIN_CLI): src/cli/miniapp_cli.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(SYS_LDFLAGS) -o $@ $<

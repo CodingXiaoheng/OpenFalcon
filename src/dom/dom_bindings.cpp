@@ -262,13 +262,21 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     if (k) {
         std::string ks(k);
         std::string vs(v ? v : "");
-        if (vs.empty()) n->attrs.erase(ks);
-        else n->attrs[ks] = vs;
-        if (ks == "src") {
-            n->attrs.erase("__natW");
-            n->attrs.erase("__natH");
+        if (ks == "__resetLoadmore") {
+            n->lastLoadmoreContentH = -1.0f;
+        } else {
+            if (vs.empty()) n->attrs.erase(ks);
+            else n->attrs[ks] = vs;
+            if (ks == "src") {
+                n->attrs.erase("__natW");
+                n->attrs.erase("__natH");
+                n->notifiedImgSrc.clear();
+                n->notifiedImgState = 0;
+            } else if (ks == "lines") {
+                n->style.maxLines = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
+            }
+            g_activeBridge->window()->markDirty();
         }
-        g_activeBridge->window()->markDirty();
     }
     if (k) JS_FreeCString(ctx, k);
     if (v) JS_FreeCString(ctx, v);
@@ -317,6 +325,12 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int, JSValueConst 
         }
         js_free(ctx, tab);
     }
+    if (fresh.maxLines == 0) {
+        auto itLines = n->attrs.find("lines");
+        if (itLines != n->attrs.end() && !itLines->second.empty()) {
+            fresh.maxLines = std::max(0, std::atoi(itLines->second.c_str()));
+        }
+    }
     n->style = fresh;
     g_activeBridge->window()->markDirty();
     return JS_UNDEFINED;
@@ -335,6 +349,20 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
         else if (strcmp(t, "scroll") == 0) n->hasEventScroll = en;
         else if (strncmp(t, "touch", 5) == 0) n->hasEventTouch = en;
         else if (strcmp(t, "input") == 0 || strcmp(t, "change") == 0) n->hasEventInput = en;
+        else if (strcmp(t, "appear") == 0) {
+            n->hasEventAppear = en;
+            if (en) g_activeBridge->window()->markDirty();
+        } else if (strcmp(t, "disappear") == 0) {
+            n->hasEventDisappear = en;
+        } else if (strcmp(t, "load") == 0) {
+            n->hasEventLoad = en;
+            if (en) g_activeBridge->window()->markDirty();
+        } else if (strcmp(t, "error") == 0) {
+            n->hasEventError = en;
+            if (en) g_activeBridge->window()->markDirty();
+        } else if (strcmp(t, "loadmore") == 0) {
+            n->hasEventLoadmore = en;
+        }
         JS_FreeCString(ctx, t);
     }
     return JS_UNDEFINED;
@@ -447,17 +475,20 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
         cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
         cairo_fill(cr);
         cairo_restore(cr);
+        ++n->canvasGen;
         g_activeBridge->window()->markDirty();
     } else if (strcmp(op, "fillRect") == 0) {
         cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
         cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
         cairo_fill(cr);
+        ++n->canvasGen;
         g_activeBridge->window()->markDirty();
     } else if (strcmp(op, "strokeRect") == 0) {
         cairo_set_source_rgba(cr, st.stroke.r, st.stroke.g, st.stroke.b, st.stroke.a * st.alpha);
         cairo_set_line_width(cr, st.lineWidth);
         cairo_rectangle(cr, argD(2), argD(3), argD(4), argD(5));
         cairo_stroke(cr);
+        ++n->canvasGen;
         g_activeBridge->window()->markDirty();
     } else if (strcmp(op, "beginPath") == 0) {
         cairo_new_path(cr);
@@ -475,11 +506,13 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
     } else if (strcmp(op, "fill") == 0) {
         cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
         cairo_fill(cr);
+        ++n->canvasGen;
         g_activeBridge->window()->markDirty();
     } else if (strcmp(op, "stroke") == 0) {
         cairo_set_source_rgba(cr, st.stroke.r, st.stroke.g, st.stroke.b, st.stroke.a * st.alpha);
         cairo_set_line_width(cr, st.lineWidth);
         cairo_stroke(cr);
+        ++n->canvasGen;
         g_activeBridge->window()->markDirty();
     } else if (strcmp(op, "fillText") == 0 && argc >= 5) {
         const char *txt = JS_ToCString(ctx, argv[2]);
@@ -490,6 +523,7 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
             cairo_move_to(cr, argD(3), argD(4));
             cairo_show_text(cr, txt);
             JS_FreeCString(ctx, txt);
+            ++n->canvasGen;
             g_activeBridge->window()->markDirty();
         }
     }
@@ -833,12 +867,75 @@ DomNode *DomBridge::findScrollableAncestor(DomNode *node) {
     return nullptr;
 }
 
-void DomBridge::emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble) {
-    if (!mCtx || nodeId <= 0) return;
+namespace {
+
+void collectAppearTransitions(DomNode *node,
+                              float offsetX,
+                              float offsetY,
+                              float clipX0,
+                              float clipY0,
+                              float clipX1,
+                              float clipY1,
+                              std::vector<std::pair<int, bool>> &outEvents) {
+    if (!node || node->style.displayNone || node->tag == "#comment" || node->tag == "#text") {
+        return;
+    }
+    float nx = (node->style.position == PositionType::Fixed) ? node->layout.x : (offsetX + node->layout.x);
+    float ny = (node->style.position == PositionType::Fixed) ? node->layout.y : (offsetY + node->layout.y);
+    float nw = node->layout.w;
+    float nh = node->layout.h;
+
+    if (node->hasEventAppear || node->hasEventDisappear) {
+        // Preload margin of 48px so lazy list cards mount <image> smoothly as they scroll into view
+        const float kMargin = 48.0f;
+        bool visible = (nw > 0.1f && nh > 0.1f &&
+                        nx + nw >= clipX0 - kMargin && nx <= clipX1 + kMargin &&
+                        ny + nh >= clipY0 - kMargin && ny <= clipY1 + kMargin);
+        if (visible && !node->isAppeared) {
+            node->isAppeared = true;
+            if (node->hasEventAppear) {
+                outEvents.emplace_back(node->id, true);
+            }
+        } else if (!visible && node->isAppeared) {
+            node->isAppeared = false;
+            if (node->hasEventDisappear) {
+                outEvents.emplace_back(node->id, false);
+            }
+        }
+    }
+
+    float nextClipX0 = clipX0, nextClipY0 = clipY0, nextClipX1 = clipX1, nextClipY1 = clipY1;
+    if (node->style.position == PositionType::Fixed) {
+        nextClipX0 = 0.0f;
+        nextClipY0 = 0.0f;
+    }
+    if (node->style.overflowHidden || node->isScrollable()) {
+        nextClipX0 = std::max(nextClipX0, nx);
+        nextClipY0 = std::max(nextClipY0, ny);
+        nextClipX1 = std::min(nextClipX1, nx + nw);
+        nextClipY1 = std::min(nextClipY1, ny + nh);
+    }
+
+    float childOffX = nx - (node->isScrollable() ? node->scrollX : 0.0f);
+    float childOffY = ny - (node->isScrollable() ? node->scrollY : 0.0f);
+    for (DomNode *ch : node->children) {
+        collectAppearTransitions(ch, childOffX, childOffY,
+                                 nextClipX0, nextClipY0, nextClipX1, nextClipY1, outEvents);
+    }
+}
+
+} // namespace
+
+void DomBridge::emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj) {
+    if (!mCtx || nodeId <= 0) {
+        if (mCtx && !JS_IsUndefined(extraObj)) JS_FreeValue(mCtx, extraObj);
+        return;
+    }
     JSValue global = JS_GetGlobalObject(mCtx);
     JSValue fn = JS_GetPropertyStr(mCtx, global, "__of_dispatch_dom_event");
     if (JS_IsFunction(mCtx, fn)) {
-        JSValue extra = JS_NewObject(mCtx);
+        JSValue extra = JS_IsUndefined(extraObj) ? JS_NewObject(mCtx) : extraObj;
+        extraObj = JS_UNDEFINED;
         if (strcmp(type, "scroll") == 0) {
             if (DomNode *sc = getNode(nodeId)) {
                 JSValue co = JS_NewObject(mCtx);
@@ -863,9 +960,48 @@ void DomBridge::emitDomEvent(int nodeId, const char *type, float x, float y, boo
         JS_FreeValue(mCtx, ret);
         for (int i = 0; i < 6; ++i) JS_FreeValue(mCtx, args[i]);
         drainPendingMicrotasks(mCtx);
+    } else if (!JS_IsUndefined(extraObj)) {
+        JS_FreeValue(mCtx, extraObj);
     }
     JS_FreeValue(mCtx, fn);
     JS_FreeValue(mCtx, global);
+}
+
+void DomBridge::flushPostRenderEvents() {
+    if (!mCtx || !mWindow) return;
+
+    auto imgEvents = mWindow->takePendingImageEvents();
+    for (const auto &ev : imgEvents) {
+        if (!getNode(ev.nodeId)) continue;
+        if (ev.success) {
+            JSValue extra = JS_NewObject(mCtx);
+            JS_SetPropertyStr(mCtx, extra, "success", JS_TRUE);
+            JS_SetPropertyStr(mCtx, extra, "naturalWidth", JS_NewInt32(mCtx, ev.naturalW));
+            JS_SetPropertyStr(mCtx, extra, "naturalHeight", JS_NewInt32(mCtx, ev.naturalH));
+            JSValue sz = JS_NewObject(mCtx);
+            JS_SetPropertyStr(mCtx, sz, "naturalWidth", JS_NewInt32(mCtx, ev.naturalW));
+            JS_SetPropertyStr(mCtx, sz, "naturalHeight", JS_NewInt32(mCtx, ev.naturalH));
+            JS_SetPropertyStr(mCtx, extra, "size", sz);
+            emitDomEvent(ev.nodeId, "load", 0.0f, 0.0f, false, extra);
+        } else {
+            JSValue extra = JS_NewObject(mCtx);
+            JS_SetPropertyStr(mCtx, extra, "success", JS_FALSE);
+            emitDomEvent(ev.nodeId, "error", 0.0f, 0.0f, false, extra);
+        }
+    }
+
+    if (mActiveRoot) {
+        std::vector<std::pair<int, bool>> appearEvents;
+        collectAppearTransitions(mActiveRoot, 0.0f, 0.0f,
+                                 0.0f, 0.0f,
+                                 static_cast<float>(mWindow->logicalWidth()),
+                                 static_cast<float>(mWindow->logicalHeight()),
+                                 appearEvents);
+        for (const auto &ap : appearEvents) {
+            if (!getNode(ap.first)) continue;
+            emitDomEvent(ap.first, ap.second ? "appear" : "disappear", 0.0f, 0.0f, false);
+        }
+    }
 }
 
 void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
@@ -896,6 +1032,23 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
         mLastY = ly;
         if (!mDragging && (std::fabs(lx - mDownX) > 9.0f || std::fabs(ly - mDownY) > 9.0f)) {
             mDragging = true;
+            bool horizGesture = std::fabs(lx - mDownX) > std::fabs(ly - mDownY);
+            DomNode *startHit = getNode(mDownNodeId);
+            DomNode *dirSc = nullptr;
+            for (DomNode *cur = startHit; cur; cur = cur->parent) {
+                if (!cur->isScrollable()) continue;
+                if (horizGesture && cur->layout.contentW > cur->layout.w + 1.0f) {
+                    dirSc = cur;
+                    break;
+                }
+                if (!horizGesture && cur->layout.contentH > cur->layout.h + 1.0f) {
+                    dirSc = cur;
+                    break;
+                }
+            }
+            if (dirSc) {
+                mScrollNodeId = dirSc->id;
+            }
         }
         if (mDragging && mScrollNodeId > 0) {
             if (DomNode *sc = getNode(mScrollNodeId)) {
@@ -906,6 +1059,19 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
                 mWindow->markDirty();
                 if (sc->hasEventScroll) {
                     emitDomEvent(sc->id, "scroll", lx, ly, false);
+                    sc = getNode(mScrollNodeId);
+                }
+                if (sc && sc->hasEventLoadmore && maxY > 0.0f) {
+                    float offset = 80.0f;
+                    auto itOff = sc->attrs.find("loadmoreoffset");
+                    if (itOff != sc->attrs.end()) {
+                        offset = std::max(20.0f, std::strtof(itOff->second.c_str(), nullptr));
+                    }
+                    if (sc->scrollY >= maxY - offset &&
+                        std::fabs(sc->layout.contentH - sc->lastLoadmoreContentH) > 1.0f) {
+                        sc->lastLoadmoreContentH = sc->layout.contentH;
+                        emitDomEvent(sc->id, "loadmore", lx, ly, false);
+                    }
                 }
             }
         }

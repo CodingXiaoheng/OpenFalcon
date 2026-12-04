@@ -121,9 +121,20 @@ struct DomNode {
     bool hasEventScroll = false;
     bool hasEventTouch = false;
     bool hasEventInput = false;
+    bool hasEventAppear = false;
+    bool hasEventDisappear = false;
+    bool hasEventLoad = false;
+    bool hasEventError = false;
+    bool hasEventLoadmore = false;
+    bool isAppeared = false;
+    float lastLoadmoreContentH = -1.0f;
+
+    std::string notifiedImgSrc;
+    int8_t notifiedImgState = 0; // 0 = none, 1 = load, -1 = error
 
     // Optional canvas surface for <canvas>
     cairo_surface_t *canvasSurface = nullptr;
+    uint32_t canvasGen = 0;
 
     ~DomNode() {
         if (canvasSurface) {
@@ -145,6 +156,15 @@ struct DomNode {
 
     bool isScrollable() const {
         return tag == "scroller" || tag == "list";
+    }
+
+    bool isHorizontalScroller() const {
+        if (!isScrollable()) return false;
+        auto it = attrs.find("scrollDirection");
+        if (it != attrs.end() && it->second == "horizontal") return true;
+        auto it2 = attrs.find("scroll-direction");
+        if (it2 != attrs.end() && it2->second == "horizontal") return true;
+        return style.flexDirection == FlexDir::Row;
     }
 };
 

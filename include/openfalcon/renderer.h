@@ -7,8 +7,11 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct wl_display;
@@ -25,6 +28,8 @@ struct xdg_surface;
 struct xdg_toplevel;
 
 namespace openfalcon {
+
+class Gles2Renderer;
 
 struct ShmBuffer {
     struct wl_buffer *buffer = nullptr;
@@ -53,6 +58,13 @@ enum class PowerAction : uint8_t {
 
 class WlCairoWindow {
 public:
+    struct PendingImageEvent {
+        int nodeId = 0;
+        bool success = false;
+        int naturalW = 0;
+        int naturalH = 0;
+    };
+
     using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly)>;
     using ImeFinishCallback = std::function<void(const std::string &uuid, const std::string &text, bool confirmed)>;
     using PowerActionCallback = std::function<void(PowerAction action)>;
@@ -102,6 +114,13 @@ public:
     // Image cache management (for miniapp_cli trimImageCache)
     void trimImageCache();
     size_t imageCacheCount() const { return mImageCache.size(); }
+    std::vector<PendingImageEvent> takePendingImageEvents();
+
+    // GPU acceleration status & diagnostics
+    bool isGpuAccelerated() const;
+    std::string rendererName() const;
+    size_t glTextureCacheCount() const;
+    int64_t lastFrameUs() const;
 
     // Public Wayland listener hooks
     void onGlobal(uint32_t name, const char *interface, uint32_t version);
@@ -153,13 +172,18 @@ private:
 
     ShmBuffer mBuffers[2];
     int mCurBuf = 0;
+    int64_t mLastShmFrameUs = 0;
+    std::unique_ptr<Gles2Renderer> mGlRenderer;
 
     cairo_surface_t *mMeasureSurface = nullptr;
     cairo_t *mMeasureCr = nullptr;
 
     std::string mWorkspaceDir;
     std::unordered_map<std::string, cairo_surface_t *> mImageCache;
-    std::unordered_map<std::string, bool> mPendingDownloads;
+    std::mutex mDownloadMutex;
+    std::unordered_set<std::string> mPendingDownloads;
+    std::unordered_set<std::string> mFailedDownloads;
+    std::vector<PendingImageEvent> mPendingImageEvents;
 
     TouchCallback mTouchCb;
     AsyncWakeCallback mAsyncWakeCb;

@@ -7,6 +7,8 @@
 #include "openfalcon/system_jsapis.h"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +18,10 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <poll.h>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -145,8 +150,12 @@ public:
         mPowerMgr->init();
 
         mPowerMgr->setGoHomeCallback([this]() {
-            mPendingLaunchApp = "openpen-home";
-            mPendingLaunchPage = "index";
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mPendingLaunchApp = "openpen-home";
+                mPendingLaunchPage = "index";
+            }
+            wakeMainLooper();
         });
 
         mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly) {
@@ -162,18 +171,12 @@ public:
 
         mWindow.setAsyncWakeCallback([this]() {
             mWindow.markDirty();
-            if (mRuntimeOpaque.mainLooper.get()) {
-                class MarkDirtyTask : public JQuick::Task {
-                public:
-                    openfalcon::WlCairoWindow *w;
-                    explicit MarkDirtyTask(openfalcon::WlCairoWindow *win) : w(win) {}
-                    void run() override { if (w) w->markDirty(); }
-                };
-                mRuntimeOpaque.mainLooper->enqueueAt(new MarkDirtyTask(&mWindow), jquick_get_current_time(), 0);
-            }
+            wakeMainLooper();
         });
 
-        if (!mControlServer.start(sockPath)) {
+        if (!mControlServer.start(sockPath, [this](const std::string &m, const std::string &p, const std::string &b) {
+                return handleControlCommand(m, p, b);
+            })) {
             fprintf(stderr, "[OpenFalcon] Warning: could not bind debug socket %s\n", sockPath.c_str());
         }
 
@@ -188,8 +191,9 @@ public:
     }
 
     void shutdown() {
-        closeCurrentSession();
         mControlServer.stop();
+        closeCurrentSession();
+        reapRetiredSessions(true);
         if (mPowerMgr) mPowerMgr->shutdown();
         mWindow.shutdown();
     }
@@ -235,33 +239,44 @@ public:
         }
 
         closeCurrentSession();
+        reapRetiredSessions(false);
 
         mCurrentAppId = appId;
         mCurrentWorkspace = workspaceDir;
         std::string dataDir = "/userdisk/miniapp/data/mini_app/data/" + appId;
 
+        mSession = std::make_unique<JsSession>();
         mRt = JS_NewRuntime();
+        mSession->rt = mRt;
         JS_SetMaxStackSize(mRt, 2 * 1024 * 1024);
         JS_SetMemoryLimit(mRt, 96 * 1024 * 1024);
 
-        mRuntimeOpaque = JQuick::RuntimeOpaque{};
-        mRuntimeOpaque.mainLooper = JQuick::sp<JQuick::Looper>(new JQuick::Looper());
-        mRuntimeOpaque.mainHandlerSp = JQuick::sp<JQuick::Handler>(new JQuick::Handler(mRuntimeOpaque.mainLooper));
-        mRuntimeOpaque.mainHandler = mRuntimeOpaque.mainHandlerSp.get();
-        JS_SetRuntimeOpaque(mRt, &mRuntimeOpaque);
+        mSession->rtOpaque.mainLooper = JQuick::sp<JQuick::Looper>(new JQuick::Looper());
+        mSession->rtOpaque.mainHandlerSp = JQuick::sp<JQuick::Handler>(new JQuick::Handler(mSession->rtOpaque.mainLooper));
+        mSession->rtOpaque.mainHandler = mSession->rtOpaque.mainHandlerSp.get();
+        JS_SetRuntimeOpaque(mRt, &mSession->rtOpaque);
         JS_SetModuleLoaderFunc(mRt, moduleNormalize, moduleLoader, this);
 
         mCtx = JS_NewContext(mRt);
-        mContextOpaque = JQuick::AppContextOpaque{};
-        mContextOpaque.appid = appId;
-        mContextOpaque.workspace = workspaceDir;
-        mContextOpaque.dataDir = dataDir;
-        JS_SetContextOpaque(mCtx, &mContextOpaque);
+        mSession->ctx = mCtx;
+        mSession->ctxOpaque.appid = appId;
+        mSession->ctxOpaque.workspace = workspaceDir;
+        mSession->ctxOpaque.dataDir = dataDir;
+        JS_SetContextOpaque(mCtx, &mSession->ctxOpaque);
+
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mCurrentAppIdCopy = appId;
+            mActiveLooper = mSession->rtOpaque.mainLooper;
+        }
 
         // Register built-in OpenPenOS system JSAPIs + app's native libs/libjsapi_*.so plugins
         JQuick::clearCModuleLoaders();
         openfalcon::registerAllSystemJsapis(&mWindow, mDomBridge.get(), &mPkgMgr, mPowerMgr.get());
         loadAppNativeLibraries(workspaceDir + "/libs");
+        JQuick::notifyAppLifecycle(JQuick::LifecycleOnCreate, appId);
+        JQuick::notifyAppLifecycle(JQuick::LifecycleOnLaunch, appId);
+        JQuick::notifyAppLifecycle(JQuick::LifecycleOnShow, appId);
 
         mDomBridge->attachContext(mCtx, mVueRuntimeJs, appId, workspaceDir, dataDir);
 
@@ -285,13 +300,15 @@ public:
 
     void runLoop() {
         while (!g_quitSignal) {
+            reapRetiredSessions(false);
             drainJobs();
             checkPendingNavigation();
 
             int64_t now = monotonicNowMs();
-            int64_t nextLooperMs = mRuntimeOpaque.mainLooper.get()
-                                       ? mRuntimeOpaque.mainLooper->drainDueTasks()
-                                       : -1;
+            JQuick::Looper *curLooper = (mSession && mSession->rtOpaque.mainLooper.get())
+                                            ? mSession->rtOpaque.mainLooper.get()
+                                            : nullptr;
+            int64_t nextLooperMs = curLooper ? curLooper->drainDueTasks() : -1;
             drainJobs();
             checkPendingNavigation();
 
@@ -300,6 +317,14 @@ public:
 
             if (!mPowerMgr->isScreenOff() && mWindow.isDirty()) {
                 mWindow.renderAndPresent(mDomBridge->activeRoot());
+                mDomBridge->flushPostRenderEvents();
+                drainJobs();
+                checkPendingNavigation();
+                if (!mPowerMgr->isScreenOff() && mWindow.isDirty()) {
+                    mWindow.renderAndPresent(mDomBridge->activeRoot());
+                    mDomBridge->flushPostRenderEvents();
+                    drainJobs();
+                }
             }
             mWindow.flush();
 
@@ -312,15 +337,18 @@ public:
             mergeTimeout(nextLooperMs);
             mergeTimeout(nextToastMs);
             mergeTimeout(nextPowerMs);
+            if (!mRetiredSessions.empty()) {
+                mergeTimeout(500);
+            }
 
             std::vector<struct pollfd> pfds;
             int wlFd = mWindow.getDisplayFd();
-            int looperFd = mRuntimeOpaque.mainLooper.get() ? mRuntimeOpaque.mainLooper->getWakeFd() : -1;
-            int sockFd = mControlServer.fd();
+            int looperFd = (mSession && mSession->rtOpaque.mainLooper.get())
+                               ? mSession->rtOpaque.mainLooper->getWakeFd()
+                               : -1;
 
             if (wlFd >= 0) pfds.push_back(pollfd{wlFd, POLLIN, 0});
             if (looperFd >= 0) pfds.push_back(pollfd{looperFd, POLLIN, 0});
-            if (sockFd >= 0) pfds.push_back(pollfd{sockFd, POLLIN, 0});
             size_t evStartIdx = pfds.size();
             mPowerMgr->appendPollFds(pfds);
 
@@ -341,19 +369,100 @@ public:
             if (looperFd >= 0) {
                 ++idx; // drained at top of loop
             }
-            if (sockFd >= 0) {
-                if (pfds[idx].revents & POLLIN) {
-                    mControlServer.acceptAndHandle([this](const std::string &m, const std::string &p, const std::string &b) {
-                        return handleControlCommand(m, p, b);
-                    });
-                }
-                ++idx;
-            }
             mPowerMgr->processPollEvents(pfds, evStartIdx);
         }
     }
 
 private:
+    struct JsSession {
+        JSRuntime *rt = nullptr;
+        JSContext *ctx = nullptr;
+        JQuick::RuntimeOpaque rtOpaque;
+        JQuick::AppContextOpaque ctxOpaque;
+    };
+
+    struct TempJsParser {
+        JSRuntime *rt = nullptr;
+        JSContext *ctx = nullptr;
+        TempJsParser() {
+            rt = JS_NewRuntime();
+            if (rt) ctx = JS_NewContext(rt);
+        }
+        ~TempJsParser() {
+            if (ctx) JS_FreeContext(ctx);
+            if (rt) JS_FreeRuntime(rt);
+        }
+    };
+
+    void wakeMainLooper() {
+        JQuick::sp<JQuick::Looper> looper;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            looper = mActiveLooper;
+        }
+        if (looper.get()) {
+            class MarkDirtyTask : public JQuick::Task {
+            public:
+                openfalcon::WlCairoWindow *w;
+                explicit MarkDirtyTask(openfalcon::WlCairoWindow *win) : w(win) {}
+                void run() override { if (w) w->markDirty(); }
+            };
+            looper->enqueueAt(new MarkDirtyTask(&mWindow), jquick_get_current_time(), 0);
+        }
+    }
+
+    bool runOnMainThreadTimed(const std::function<void()> &fn, int timeoutMs = 3000) {
+        JQuick::sp<JQuick::Looper> looper;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            looper = mActiveLooper;
+        }
+        if (!looper.get()) return false;
+        if (jquick_thread_get_current() == looper->getThreadId()) {
+            fn();
+            return true;
+        }
+
+        struct SyncState {
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool done = false;
+            bool canceled = false;
+            std::function<void()> work;
+        };
+        auto state = std::make_shared<SyncState>();
+        state->work = fn;
+
+        class MainSyncTask : public JQuick::Task {
+        public:
+            std::shared_ptr<SyncState> st;
+            explicit MainSyncTask(std::shared_ptr<SyncState> s) : st(std::move(s)) {}
+            void run() override {
+                bool shouldRun = false;
+                {
+                    std::lock_guard<std::mutex> lk(st->mtx);
+                    if (!st->canceled) shouldRun = true;
+                }
+                if (shouldRun && st->work) {
+                    st->work();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(st->mtx);
+                    st->done = true;
+                }
+                st->cv.notify_all();
+            }
+        };
+
+        looper->enqueueAt(new MainSyncTask(state), jquick_get_current_time(), 0);
+        std::unique_lock<std::mutex> lk(state->mtx);
+        if (!state->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&]() { return state->done; })) {
+            state->canceled = true;
+            return false;
+        }
+        return true;
+    }
+
     void drainJobs() {
         if (!mRt) return;
         JSContext *ctx1 = nullptr;
@@ -362,12 +471,24 @@ private:
 
     void checkPendingNavigation() {
         if (!mCtx) return;
-        if (!mPendingLaunchApp.empty()) {
-            std::string aid = std::move(mPendingLaunchApp);
-            std::string pg = std::move(mPendingLaunchPage);
-            mPendingLaunchApp.clear();
-            mPendingLaunchPage.clear();
-            launchApp(aid, pg);
+        std::string pendingApp, pendingPage;
+        bool wakeScreen = false;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            if (!mPendingLaunchApp.empty()) {
+                pendingApp = std::move(mPendingLaunchApp);
+                pendingPage = std::move(mPendingLaunchPage);
+                wakeScreen = mWakeScreenOnLaunch;
+                mPendingLaunchApp.clear();
+                mPendingLaunchPage.clear();
+                mWakeScreenOnLaunch = false;
+            }
+        }
+        if (!pendingApp.empty()) {
+            if (wakeScreen && mPowerMgr) {
+                mPowerMgr->setScreenOff(false);
+            }
+            launchApp(pendingApp, pendingPage);
             return;
         }
 
@@ -408,38 +529,114 @@ private:
     }
 
     void closeCurrentSession() {
-        if (mWindow.isImeActive()) mWindow.closeIme("", false);
-        if (mDomBridge) mDomBridge->detachContext();
-        if (mCtx) {
-            JS_FreeContext(mCtx);
-            mCtx = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mActiveLooper = JQuick::sp<JQuick::Looper>();
+            mCurrentAppIdCopy.clear();
         }
-        if (mRt) {
-            JS_FreeRuntime(mRt);
+        if (mWindow.isImeActive()) mWindow.closeIme("", false);
+        if (!mCurrentAppId.empty()) {
+            JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, mCurrentAppId);
+            JQuick::notifyAppLifecycle(JQuick::LifecycleOnDestroy, mCurrentAppId);
+        }
+        if (mDomBridge) mDomBridge->detachContext();
+
+        if (mSession) {
+            if (mSession->rtOpaque.mainLooper.get()) {
+                mSession->rtOpaque.mainLooper->clearPendingTasks();
+            }
+            if (mSession->ctx) {
+                JS_FreeContext(mSession->ctx);
+                mSession->ctx = nullptr;
+            }
+            mCtx = nullptr;
+
+            if (mSession->rt) {
+                JS_RunGC(mSession->rt);
+                JSMemoryUsage mu{};
+                JS_ComputeMemoryUsage(mSession->rt, &mu);
+                if (mu.obj_count == 0) {
+                    JS_FreeRuntime(mSession->rt);
+                    mSession->rt = nullptr;
+                    mSession.reset();
+                } else {
+                    // Detached native plugin worker threads still hold JSValue callbacks;
+                    // retire session until worker threads complete and release their refs.
+                    mRetiredSessions.push_back(std::move(mSession));
+                }
+            } else {
+                mSession.reset();
+            }
             mRt = nullptr;
         }
-        mRuntimeOpaque = JQuick::RuntimeOpaque{};
         mWindow.trimImageCache();
     }
 
+    void reapRetiredSessions(bool shuttingDown) {
+        for (auto it = mRetiredSessions.begin(); it != mRetiredSessions.end(); ) {
+            JsSession *s = it->get();
+            if (s->rtOpaque.mainLooper.get()) {
+                s->rtOpaque.mainLooper->clearPendingTasks();
+            }
+            if (s->rt) {
+                JS_RunGC(s->rt);
+                JSMemoryUsage mu{};
+                JS_ComputeMemoryUsage(s->rt, &mu);
+                if (mu.obj_count == 0) {
+                    JS_FreeRuntime(s->rt);
+                    s->rt = nullptr;
+                    it = mRetiredSessions.erase(it);
+                    continue;
+                }
+                if (shuttingDown) {
+                    // Leave process exit to OS cleanup rather than tripping GC assert
+                    (void)it->release();
+                    it = mRetiredSessions.erase(it);
+                    continue;
+                }
+            } else {
+                it = mRetiredSessions.erase(it);
+                continue;
+            }
+            ++it;
+        }
+    }
+
     void loadAppNativeLibraries(const std::string &libsDir) {
-        DIR *d = opendir(libsDir.c_str());
-        if (!d) return;
+        std::vector<std::string> searchDirs;
+#if defined(__aarch64__)
+        searchDirs.push_back(libsDir + "/arm64");
+        searchDirs.push_back(libsDir + "/arm64-v8a");
+#endif
+        searchDirs.push_back(libsDir);
+
+        std::set<std::string> seenBasenames;
         std::vector<std::string> helperLibs;
         std::vector<std::string> jsapiPlugins;
-        struct dirent *ent;
-        while ((ent = readdir(d)) != nullptr) {
-            std::string fn = ent->d_name;
-            if (fn.size() <= 3 || fn.find(".so") == std::string::npos) continue;
-            if (fn.rfind("libjsapi_", 0) == 0) {
-                jsapiPlugins.push_back(libsDir + "/" + fn);
-            } else {
-                helperLibs.push_back(libsDir + "/" + fn);
+
+        for (const auto &dirPath : searchDirs) {
+            DIR *d = opendir(dirPath.c_str());
+            if (!d) continue;
+            std::vector<std::string> dirEntries;
+            struct dirent *ent;
+            while ((ent = readdir(d)) != nullptr) {
+                std::string fn = ent->d_name;
+                if (fn.size() <= 3 || fn.find(".so") == std::string::npos) continue;
+                dirEntries.push_back(fn);
+            }
+            closedir(d);
+            std::sort(dirEntries.begin(), dirEntries.end());
+
+            for (const auto &fn : dirEntries) {
+                if (!seenBasenames.insert(fn).second) continue;
+                std::string fullPath = dirPath + "/" + fn;
+                if (fn.rfind("libjsapi_", 0) == 0) {
+                    jsapiPlugins.push_back(fullPath);
+                } else {
+                    helperLibs.push_back(fullPath);
+                }
             }
         }
-        closedir(d);
-        std::sort(helperLibs.begin(), helperLibs.end());
-        std::sort(jsapiPlugins.begin(), jsapiPlugins.end());
 
         // Preload bundled dependency .so files (e.g. libs/libcurl.so, libs/libsqlite3.so) with RTLD_GLOBAL
         for (const auto &hl : helperLibs) {
@@ -453,34 +650,88 @@ private:
     }
 
     std::string handleControlCommand(const std::string & /*method*/, const std::string &uri, const std::string &body) {
-        if (!mCtx) return "{\"ret\":-1,\"code\":-1,\"message\":\"no context\"}";
+        TempJsParser parser;
+        if (!parser.ctx) {
+            return "{\"ret\":-1,\"code\":-1,\"message\":\"parser init failed\"}";
+        }
 
         auto parseField = [&](const char *k1, const char *k2 = nullptr) -> std::string {
             if (body.empty()) return {};
-            JSValue b = JS_ParseJSON(mCtx, body.c_str(), body.size(), "<ipc>");
+            JSValue b = JS_ParseJSON(parser.ctx, body.c_str(), body.size(), "<ipc>");
             std::string out;
             if (JS_IsObject(b)) {
-                JSValue v = JS_GetPropertyStr(mCtx, b, k1);
+                JSValue v = JS_GetPropertyStr(parser.ctx, b, k1);
                 if (JS_IsUndefined(v) && k2) {
-                    JS_FreeValue(mCtx, v);
-                    v = JS_GetPropertyStr(mCtx, b, k2);
+                    JS_FreeValue(parser.ctx, v);
+                    v = JS_GetPropertyStr(parser.ctx, b, k2);
                 }
                 if (JS_IsString(v)) {
-                    const char *s = JS_ToCString(mCtx, v);
-                    if (s) { out = s; JS_FreeCString(mCtx, s); }
+                    const char *s = JS_ToCString(parser.ctx, v);
+                    if (s) { out = s; JS_FreeCString(parser.ctx, s); }
                 }
-                JS_FreeValue(mCtx, v);
+                JS_FreeValue(parser.ctx, v);
             }
-            JS_FreeValue(mCtx, b);
+            JS_FreeValue(parser.ctx, b);
             return out;
         };
+
+        auto parseNumField = [&](const char *k, double defVal = 0.0) -> double {
+            if (body.empty()) return defVal;
+            JSValue b = JS_ParseJSON(parser.ctx, body.c_str(), body.size(), "<ipc>");
+            double out = defVal;
+            if (JS_IsObject(b)) {
+                JSValue v = JS_GetPropertyStr(parser.ctx, b, k);
+                if (JS_IsNumber(v)) JS_ToFloat64(parser.ctx, &out, v);
+                JS_FreeValue(parser.ctx, v);
+            }
+            JS_FreeValue(parser.ctx, b);
+            return out;
+        };
+
+        if (uri == "/touch") {
+            std::string act = parseField("action");
+            if (act == "tap") {
+                float x = static_cast<float>(parseNumField("x"));
+                float y = static_cast<float>(parseNumField("y"));
+                bool ran = runOnMainThreadTimed([&]() {
+                    mPowerMgr->notifyUserActivity();
+                    mDomBridge->onTouch(openfalcon::TouchPhase::Down, x, y);
+                    mDomBridge->onTouch(openfalcon::TouchPhase::Up, x, y);
+                    drainJobs();
+                    mWindow.markDirty();
+                });
+                return ran ? "{\"ret\":0,\"code\":0,\"success\":true}" : "{\"ret\":-1,\"code\":-1}";
+            }
+            if (act == "swipe") {
+                float x1 = static_cast<float>(parseNumField("x1"));
+                float y1 = static_cast<float>(parseNumField("y1"));
+                float x2 = static_cast<float>(parseNumField("x2"));
+                float y2 = static_cast<float>(parseNumField("y2"));
+                bool ran = runOnMainThreadTimed([&]() {
+                    mPowerMgr->notifyUserActivity();
+                    mDomBridge->onTouch(openfalcon::TouchPhase::Down, x1, y1);
+                    const int kSteps = 8;
+                    for (int s = 1; s <= kSteps; ++s) {
+                        float t = static_cast<float>(s) / static_cast<float>(kSteps);
+                        mDomBridge->onTouch(openfalcon::TouchPhase::Move,
+                                            x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+                    }
+                    mDomBridge->onTouch(openfalcon::TouchPhase::Up, x2, y2);
+                    drainJobs();
+                    mWindow.markDirty();
+                });
+                return ran ? "{\"ret\":0,\"code\":0,\"success\":true}" : "{\"ret\":-1,\"code\":-1}";
+            }
+        }
 
         if (uri == "/install") {
             std::string amrPath = parseField("path", "file");
             std::string appId, err;
-            if (amrPath.empty() || !mPkgMgr.installAmr(mCtx, amrPath, appId, err)) {
+            if (amrPath.empty() || !mPkgMgr.installAmr(parser.ctx, amrPath, appId, err)) {
                 return "{\"ret\":-1,\"code\":-1,\"success\":false,\"message\":\"" + jsonEscapeStr(err) + "\"}";
             }
+            mWindow.markDirty();
+            wakeMainLooper();
             return "{\"ret\":0,\"code\":0,\"success\":true,\"status\":\"ok\",\"appID\":\"" +
                    jsonEscapeStr(appId) + "\",\"appid\":\"" + jsonEscapeStr(appId) + "\"}";
         }
@@ -488,13 +739,18 @@ private:
         if (uri == "/uninstall") {
             std::string appId = parseField("appID", "appid");
             std::string err;
-            if (appId.empty() || !mPkgMgr.uninstallApp(mCtx, appId, err)) {
+            if (appId.empty() || !mPkgMgr.uninstallApp(parser.ctx, appId, err)) {
                 return "{\"ret\":-1,\"code\":-1,\"success\":false,\"message\":\"" + jsonEscapeStr(err) + "\"}";
             }
-            if (mCurrentAppId == appId) {
-                mPendingLaunchApp = "openpen-home";
-                mPendingLaunchPage = "index";
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                if (mCurrentAppIdCopy == appId) {
+                    mPendingLaunchApp = "openpen-home";
+                    mPendingLaunchPage = "index";
+                }
             }
+            mWindow.markDirty();
+            wakeMainLooper();
             return "{\"ret\":0,\"code\":0,\"success\":true,\"status\":\"ok\"}";
         }
 
@@ -504,20 +760,28 @@ private:
             if (appId.empty()) {
                 return "{\"ret\":-1,\"code\":-1,\"message\":\"missing appID\"}";
             }
-            mPowerMgr->setScreenOff(false);
-            mPendingLaunchApp = appId;
-            mPendingLaunchPage = page.empty() ? "index" : page;
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mPendingLaunchApp = appId;
+                mPendingLaunchPage = page.empty() ? "index" : page;
+                mWakeScreenOnLaunch = true;
+            }
+            wakeMainLooper();
             return "{\"ret\":0,\"code\":0,\"success\":true,\"status\":\"ok\",\"appID\":\"" + jsonEscapeStr(appId) + "\"}";
         }
 
         if (uri == "/stop") {
-            mPendingLaunchApp = "openpen-home";
-            mPendingLaunchPage = "index";
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mPendingLaunchApp = "openpen-home";
+                mPendingLaunchPage = "index";
+            }
+            wakeMainLooper();
             return "{\"ret\":0,\"code\":0,\"success\":true,\"status\":\"ok\"}";
         }
 
         if (uri == "/list") {
-            auto apps = mPkgMgr.listInstalledApps(mCtx, true);
+            auto apps = mPkgMgr.listInstalledApps(parser.ctx, true);
             std::string out = "{\"ret\":0,\"code\":0,\"packages\":[";
             for (size_t i = 0; i < apps.size(); ++i) {
                 if (i > 0) out += ",";
@@ -533,37 +797,56 @@ private:
         if (uri == "/capture") {
             std::string outPath = parseField("path");
             if (outPath.empty()) outPath = "/tmp/miniapp_capture.png";
-            bool ok = mWindow.captureViewportPng(outPath, mDomBridge->activeRoot());
+            bool ok = false;
+            bool ran = runOnMainThreadTimed([&]() {
+                ok = mWindow.captureViewportPng(outPath, mDomBridge ? mDomBridge->activeRoot() : nullptr);
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
             if (!ok) return "{\"ret\":-1,\"code\":-1,\"message\":\"capture failed\"}";
             return "{\"ret\":0,\"code\":0,\"success\":true,\"path\":\"" + jsonEscapeStr(outPath) + "\"}";
         }
 
         if (uri == "/memoryUsage") {
-            JSMemoryUsage mu{};
-            JS_ComputeMemoryUsage(mRt, &mu);
-            long rssPages = 0;
-            FILE *fp = fopen("/proc/self/statm", "r");
-            if (fp) {
-                long totalPages = 0;
-                (void)fscanf(fp, "%ld %ld", &totalPages, &rssPages);
-                fclose(fp);
-            }
-            long rssKb = rssPages * (sysconf(_SC_PAGESIZE) / 1024);
-            char buf[512];
-            snprintf(buf, sizeof(buf),
-                     "{\"ret\":0,\"code\":0,\"activeApp\":\"%s\",\"rssKB\":%ld,\"jsMallocSize\":%lld,\"jsMemoryUsedSize\":%lld,\"imageCacheCount\":%zu}",
-                     jsonEscapeStr(mCurrentAppId).c_str(),
-                     rssKb,
-                     static_cast<long long>(mu.malloc_size),
-                     static_cast<long long>(mu.memory_used_size),
-                     mWindow.imageCacheCount());
-            return buf;
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                JSMemoryUsage mu{};
+                if (mRt) JS_ComputeMemoryUsage(mRt, &mu);
+                long rssPages = 0;
+                FILE *fp = fopen("/proc/self/statm", "r");
+                if (fp) {
+                    long totalPages = 0;
+                    (void)fscanf(fp, "%ld %ld", &totalPages, &rssPages);
+                    fclose(fp);
+                }
+                long rssKb = rssPages * (sysconf(_SC_PAGESIZE) / 1024);
+                char buf[768];
+                snprintf(buf, sizeof(buf),
+                         "{\"ret\":0,\"code\":0,\"activeApp\":\"%s\",\"rssKB\":%ld,"
+                         "\"jsMallocSize\":%lld,\"jsMemoryUsedSize\":%lld,"
+                         "\"imageCacheCount\":%zu,\"gpuAccelerated\":%s,"
+                         "\"renderer\":\"%s\",\"glTextureCacheCount\":%zu,\"lastFrameUs\":%lld}",
+                         jsonEscapeStr(mCurrentAppId).c_str(),
+                         rssKb,
+                         static_cast<long long>(mu.malloc_size),
+                         static_cast<long long>(mu.memory_used_size),
+                         mWindow.imageCacheCount(),
+                         mWindow.isGpuAccelerated() ? "true" : "false",
+                         jsonEscapeStr(mWindow.rendererName()).c_str(),
+                         mWindow.glTextureCacheCount(),
+                         static_cast<long long>(mWindow.lastFrameUs()));
+                resp = buf;
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
         }
 
         if (uri == "/trimImageCache") {
-            mWindow.trimImageCache();
-            if (mRt) JS_RunGC(mRt);
-            mWindow.markDirty();
+            bool ran = runOnMainThreadTimed([&]() {
+                mWindow.trimImageCache();
+                if (mRt) JS_RunGC(mRt);
+                mWindow.markDirty();
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
             return "{\"ret\":0,\"code\":0,\"success\":true}";
         }
 
@@ -681,13 +964,18 @@ private:
 
     JSRuntime *mRt = nullptr;
     JSContext *mCtx = nullptr;
-    JQuick::RuntimeOpaque mRuntimeOpaque;
-    JQuick::AppContextOpaque mContextOpaque;
+    std::unique_ptr<JsSession> mSession;
+    std::vector<std::unique_ptr<JsSession>> mRetiredSessions;
 
     std::string mCurrentAppId;
     std::string mCurrentWorkspace;
+
+    std::mutex mControlMutex;
+    JQuick::sp<JQuick::Looper> mActiveLooper;
+    std::string mCurrentAppIdCopy;
     std::string mPendingLaunchApp;
     std::string mPendingLaunchPage;
+    bool mWakeScreenOnLaunch = false;
 };
 
 } // namespace

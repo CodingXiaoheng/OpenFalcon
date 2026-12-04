@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/renderer.h"
+#include "wl_gles_renderer.h"
 #include "xdg-shell-client-protocol.h"
 
 #include <wayland-client.h>
 #include <jpeglib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <mutex>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace openfalcon {
@@ -153,13 +159,106 @@ cairo_surface_t *loadJpegFromMemory(const uint8_t *buf, size_t len) {
     return surf;
 }
 
-cairo_surface_t *loadJpegFromFile(const std::string &path) {
+cairo_surface_t *loadWebpFromMemory(const uint8_t *buf, size_t len) {
+    using WebPDecodeBGRAFn = uint8_t *(*)(const uint8_t *, size_t, int *, int *);
+    using WebPFreeFn = void (*)(void *);
+    static std::once_flag sOnce;
+    static WebPDecodeBGRAFn sDecodeBGRA = nullptr;
+    static WebPFreeFn sWebPFree = nullptr;
+
+    std::call_once(sOnce, []() {
+        sDecodeBGRA = reinterpret_cast<WebPDecodeBGRAFn>(dlsym(RTLD_DEFAULT, "WebPDecodeBGRA"));
+        sWebPFree = reinterpret_cast<WebPFreeFn>(dlsym(RTLD_DEFAULT, "WebPFree"));
+        if (!sDecodeBGRA) {
+            for (const char *lib : {"libwebp.so.7", "libwebp.so.6", "libwebp.so"}) {
+                void *h = dlopen(lib, RTLD_LAZY | RTLD_LOCAL);
+                if (h) {
+                    sDecodeBGRA = reinterpret_cast<WebPDecodeBGRAFn>(dlsym(h, "WebPDecodeBGRA"));
+                    sWebPFree = reinterpret_cast<WebPFreeFn>(dlsym(h, "WebPFree"));
+                    if (sDecodeBGRA) break;
+                }
+            }
+        }
+    });
+
+    if (!sDecodeBGRA) return nullptr;
+    int w = 0, h = 0;
+    uint8_t *bgra = sDecodeBGRA(buf, len, &w, &h);
+    if (!bgra || w <= 0 || h <= 0) {
+        if (bgra) {
+            if (sWebPFree) sWebPFree(bgra);
+            else free(bgra);
+        }
+        return nullptr;
+    }
+
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        if (surf) cairo_surface_destroy(surf);
+        if (sWebPFree) sWebPFree(bgra);
+        else free(bgra);
+        return nullptr;
+    }
+
+    unsigned char *dst = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *srcRow = bgra + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
+        auto *px = reinterpret_cast<uint32_t *>(dst + static_cast<size_t>(y) * stride);
+        for (int x = 0; x < w; ++x) {
+            uint32_t b = srcRow[x * 4 + 0];
+            uint32_t g = srcRow[x * 4 + 1];
+            uint32_t r = srcRow[x * 4 + 2];
+            uint32_t a = srcRow[x * 4 + 3];
+            if (a == 255) {
+                px[x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+            } else if (a == 0) {
+                px[x] = 0;
+            } else {
+                uint32_t pr = (r * a + 127) / 255;
+                uint32_t pg = (g * a + 127) / 255;
+                uint32_t pb = (b * a + 127) / 255;
+                px[x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        }
+    }
+    cairo_surface_mark_dirty(surf);
+    if (sWebPFree) sWebPFree(bgra);
+    else free(bgra);
+    return surf;
+}
+
+cairo_surface_t *decodeImageMemory(const uint8_t *buf, size_t len) {
+    if (!buf || len < 4) return nullptr;
+    // PNG magic
+    if (len >= 8 && buf[0] == 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G') {
+        MemPngReader rdr{buf, len, 0};
+        cairo_surface_t *s = cairo_image_surface_create_from_png_stream(pngReadFromMem, &rdr);
+        if (s && cairo_surface_status(s) == CAIRO_STATUS_SUCCESS &&
+            cairo_image_surface_get_width(s) > 0 && cairo_image_surface_get_height(s) > 0) {
+            return s;
+        }
+        if (s) cairo_surface_destroy(s);
+        return nullptr;
+    }
+    // JPEG magic
+    if (buf[0] == 0xFF && buf[1] == 0xD8) {
+        return loadJpegFromMemory(buf, len);
+    }
+    // WebP magic: "RIFF" .... "WEBP"
+    if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0) {
+        return loadWebpFromMemory(buf, len);
+    }
+    return nullptr;
+}
+
+cairo_surface_t *loadImageFileAuto(const std::string &path) {
     FILE *fp = fopen(path.c_str(), "rb");
     if (!fp) return nullptr;
     fseek(fp, 0, SEEK_END);
     long sz = ftell(fp);
     fseek(fp, 0, SEEK_SET);
-    if (sz <= 0 || sz > 32 * 1024 * 1024) {
+    if (sz < 8 || sz > 32 * 1024 * 1024) {
         fclose(fp);
         return nullptr;
     }
@@ -167,28 +266,7 @@ cairo_surface_t *loadJpegFromFile(const std::string &path) {
     size_t rd = fread(buf.data(), 1, buf.size(), fp);
     fclose(fp);
     if (rd != buf.size()) return nullptr;
-    return loadJpegFromMemory(buf.data(), buf.size());
-}
-
-cairo_surface_t *loadImageFileAuto(const std::string &path) {
-    FILE *fp = fopen(path.c_str(), "rb");
-    if (!fp) return nullptr;
-    unsigned char hdr[8] = {0};
-    size_t rd = fread(hdr, 1, sizeof(hdr), fp);
-    fclose(fp);
-    if (rd < 4) return nullptr;
-    // PNG magic
-    if (hdr[0] == 0x89 && hdr[1] == 'P' && hdr[2] == 'N' && hdr[3] == 'G') {
-        cairo_surface_t *s = cairo_image_surface_create_from_png(path.c_str());
-        if (s && cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) return s;
-        if (s) cairo_surface_destroy(s);
-        return nullptr;
-    }
-    // JPEG magic
-    if (hdr[0] == 0xFF && hdr[1] == 0xD8) {
-        return loadJpegFromFile(path);
-    }
-    return nullptr;
+    return decodeImageMemory(buf.data(), buf.size());
 }
 
 uint64_t fnv1a64(const std::string &s) {
@@ -200,34 +278,164 @@ uint64_t fnv1a64(const std::string &s) {
     return h;
 }
 
-struct DownloadJob {
-    std::string url;
-    std::string cachePath;
-    WlCairoWindow::AsyncWakeCallback wake;
+struct CurlApi {
+    using EasyInitFn = void *(*)();
+    using EasyResetFn = void (*)(void *);
+    using EasySetoptFn = int (*)(void *, int, ...);
+    using EasyPerformFn = int (*)(void *);
+    using EasyGetinfoFn = int (*)(void *, int, ...);
+    using EasyCleanupFn = void (*)(void *);
+
+    EasyInitFn init = nullptr;
+    EasyResetFn reset = nullptr;
+    EasySetoptFn setopt = nullptr;
+    EasyPerformFn perform = nullptr;
+    EasyGetinfoFn getinfo = nullptr;
+    EasyCleanupFn cleanup = nullptr;
+    bool available = false;
 };
 
-void *downloadImageWorker(void *arg) {
-    auto *job = static_cast<DownloadJob *>(arg);
+const CurlApi &getCurlApi() {
+    static std::once_flag sOnce;
+    static CurlApi sApi;
+    std::call_once(sOnce, []() {
+        auto resolveFrom = [&](void *h) {
+            sApi.init = reinterpret_cast<CurlApi::EasyInitFn>(dlsym(h, "curl_easy_init"));
+            sApi.reset = reinterpret_cast<CurlApi::EasyResetFn>(dlsym(h, "curl_easy_reset"));
+            sApi.setopt = reinterpret_cast<CurlApi::EasySetoptFn>(dlsym(h, "curl_easy_setopt"));
+            sApi.perform = reinterpret_cast<CurlApi::EasyPerformFn>(dlsym(h, "curl_easy_perform"));
+            sApi.getinfo = reinterpret_cast<CurlApi::EasyGetinfoFn>(dlsym(h, "curl_easy_getinfo"));
+            sApi.cleanup = reinterpret_cast<CurlApi::EasyCleanupFn>(dlsym(h, "curl_easy_cleanup"));
+            sApi.available = sApi.init && sApi.setopt && sApi.perform && sApi.getinfo && sApi.cleanup;
+        };
+        resolveFrom(RTLD_DEFAULT);
+        if (!sApi.available) {
+            for (const char *lib : {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"}) {
+                void *h = dlopen(lib, RTLD_LAZY | RTLD_LOCAL);
+                if (h) {
+                    resolveFrom(h);
+                    if (sApi.available) break;
+                }
+            }
+        }
+    });
+    return sApi;
+}
+
+size_t curlFileWriteCb(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    auto *fp = static_cast<FILE *>(userdata);
+    if (!fp) return 0;
+    return fwrite(ptr, size, nmemb, fp);
+}
+
+bool downloadUrlToCache(void *curlHandle, const std::string &url, const std::string &cachePath) {
     mkdir("/tmp/of_img_cache", 0755);
-    std::string tmpPath = job->cachePath + ".part";
-    // Safe fork/exec via curl without shell expansion; pass URL after '--'
+    static std::atomic<uint32_t> sTmpSeq{1};
+    std::string tmpPath = cachePath + ".part." + std::to_string(sTmpSeq.fetch_add(1));
+
+    const CurlApi &api = getCurlApi();
+    if (api.available && curlHandle) {
+        FILE *fp = fopen(tmpPath.c_str(), "wb");
+        if (!fp) return false;
+
+        if (api.reset) api.reset(curlHandle);
+        api.setopt(curlHandle, 10002 /* CURLOPT_URL */, url.c_str());
+        api.setopt(curlHandle, 20011 /* CURLOPT_WRITEFUNCTION */, curlFileWriteCb);
+        api.setopt(curlHandle, 10001 /* CURLOPT_WRITEDATA */, fp);
+        api.setopt(curlHandle, 10018 /* CURLOPT_USERAGENT */, "OpenFalcon/1.0");
+        api.setopt(curlHandle, 52 /* CURLOPT_FOLLOWLOCATION */, 1L);
+        api.setopt(curlHandle, 68 /* CURLOPT_MAXREDIRS */, 5L);
+        api.setopt(curlHandle, 78 /* CURLOPT_CONNECTTIMEOUT */, 6L);
+        api.setopt(curlHandle, 13 /* CURLOPT_TIMEOUT */, 12L);
+        api.setopt(curlHandle, 99 /* CURLOPT_NOSIGNAL */, 1L);
+
+        int rc = api.perform(curlHandle);
+        long httpCode = 0;
+        if (rc == 0) {
+            api.getinfo(curlHandle, 0x200002 /* CURLINFO_RESPONSE_CODE */, &httpCode);
+        }
+        fflush(fp);
+        long written = ftell(fp);
+        fclose(fp);
+
+        if (rc == 0 && httpCode >= 200 && httpCode < 300 && written > 8) {
+            if (rename(tmpPath.c_str(), cachePath.c_str()) == 0) {
+                return true;
+            }
+        }
+        unlink(tmpPath.c_str());
+        return false;
+    }
+
+    // Fallback to curl CLI if libcurl shared library was not available
     std::string escapedUrl;
-    for (char c : job->url) {
+    for (char c : url) {
         if (c == '\'' || c == '\\' || c == '`' || c == '$' || c == '"' || c == ' ') continue;
         escapedUrl.push_back(c);
     }
     if (!escapedUrl.empty()) {
-        std::string cmd = "curl -sL --max-time 8 -o '" + tmpPath + "' -- '" + escapedUrl + "' 2>/dev/null";
+        std::string cmd = "curl -fsSL --max-time 10 -o '" + tmpPath + "' -- '" + escapedUrl + "' 2>/dev/null";
         if (system(cmd.c_str()) == 0) {
-            rename(tmpPath.c_str(), job->cachePath.c_str());
-        } else {
-            unlink(tmpPath.c_str());
+            struct stat st{};
+            if (stat(tmpPath.c_str(), &st) == 0 && st.st_size > 8 &&
+                rename(tmpPath.c_str(), cachePath.c_str()) == 0) {
+                return true;
+            }
+        }
+        unlink(tmpPath.c_str());
+    }
+    return false;
+}
+
+struct DownloadJob {
+    std::string url;
+    std::string cachePath;
+    std::function<void(bool ok)> onDone;
+};
+
+class ImageDownloadPool {
+public:
+    static ImageDownloadPool &instance() {
+        static ImageDownloadPool sPool;
+        return sPool;
+    }
+
+    void submit(DownloadJob &&job) {
+        {
+            std::lock_guard<std::mutex> lk(mMtx);
+            if (!mStarted) {
+                mStarted = true;
+                for (int i = 0; i < 4; ++i) {
+                    std::thread([this]() { workerLoop(); }).detach();
+                }
+            }
+            mQueue.push_back(std::move(job));
+        }
+        mCv.notify_one();
+    }
+
+private:
+    void workerLoop() {
+        const CurlApi &api = getCurlApi();
+        void *curlHandle = api.available ? api.init() : nullptr;
+        for (;;) {
+            DownloadJob job;
+            {
+                std::unique_lock<std::mutex> lk(mMtx);
+                mCv.wait(lk, [this]() { return !mQueue.empty(); });
+                job = std::move(mQueue.front());
+                mQueue.pop_front();
+            }
+            bool ok = downloadUrlToCache(curlHandle, job.url, job.cachePath);
+            if (job.onDone) job.onDone(ok);
         }
     }
-    if (job->wake) job->wake();
-    delete job;
-    return nullptr;
-}
+
+    std::mutex mMtx;
+    std::condition_variable mCv;
+    std::deque<DownloadJob> mQueue;
+    bool mStarted = false;
+};
 
 // Wayland C callbacks
 void bufferRelease(void *data, struct wl_buffer * /*wl_buffer*/) {
@@ -499,14 +707,9 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
     wl_display_roundtrip(mDisplay);
     wl_display_roundtrip(mDisplay);
 
-    if (!mCompositor || !mShm || !mWmBase) {
+    if (!mCompositor || !mWmBase) {
         fprintf(stderr, "[OpenFalcon] Missing Wayland globals (compositor=%p shm=%p wm_base=%p)\n",
                 (void *)mCompositor, (void *)mShm, (void *)mWmBase);
-        return false;
-    }
-
-    if (!createShmBuffer(mBuffers[0], mBufW, mBufH) ||
-        !createShmBuffer(mBuffers[1], mBufW, mBufH)) {
         return false;
     }
 
@@ -530,10 +733,26 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
 
     wl_surface_commit(mSurface);
     while (!mConfigured && wl_display_roundtrip(mDisplay) != -1) {}
-    return mConfigured;
+    if (!mConfigured) return false;
+
+    mGlRenderer = std::make_unique<Gles2Renderer>();
+    if (!mGlRenderer->init(mDisplay, mSurface, mBufW, mBufH)) {
+        mGlRenderer.reset();
+        if (!mShm ||
+            !createShmBuffer(mBuffers[0], mBufW, mBufH) ||
+            !createShmBuffer(mBuffers[1], mBufW, mBufH)) {
+            return false;
+        }
+        fprintf(stderr, "[OpenFalcon] Using software Cairo-SHM renderer (%dx%d)\n", mBufW, mBufH);
+    }
+    return true;
 }
 
 void WlCairoWindow::shutdown() {
+    if (mGlRenderer) {
+        mGlRenderer->shutdown();
+        mGlRenderer.reset();
+    }
     destroyShmBuffer(mBuffers[0]);
     destroyShmBuffer(mBuffers[1]);
     if (mTouch) { wl_touch_destroy(mTouch); mTouch = nullptr; }
@@ -590,21 +809,84 @@ int64_t WlCairoWindow::checkTimers(int64_t nowMs) {
 }
 
 void WlCairoWindow::trimImageCache() {
+    if (mGlRenderer) {
+        mGlRenderer->clearCaches();
+    }
     for (auto &kv : mImageCache) {
         if (kv.second) cairo_surface_destroy(kv.second);
     }
     mImageCache.clear();
+    mPendingImageEvents.clear();
+    {
+        std::lock_guard<std::mutex> lk(mDownloadMutex);
+        mFailedDownloads.clear();
+    }
+}
+
+std::vector<WlCairoWindow::PendingImageEvent> WlCairoWindow::takePendingImageEvents() {
+    std::vector<PendingImageEvent> out;
+    out.swap(mPendingImageEvents);
+    return out;
+}
+
+bool WlCairoWindow::isGpuAccelerated() const {
+    return mGlRenderer && mGlRenderer->isReady();
+}
+
+std::string WlCairoWindow::rendererName() const {
+    if (mGlRenderer && mGlRenderer->isReady()) {
+        return mGlRenderer->rendererSummary();
+    }
+    return "Cairo-SHM";
+}
+
+size_t WlCairoWindow::glTextureCacheCount() const {
+    return (mGlRenderer && mGlRenderer->isReady()) ? mGlRenderer->textureCacheCount() : 0;
+}
+
+int64_t WlCairoWindow::lastFrameUs() const {
+    return (mGlRenderer && mGlRenderer->isReady()) ? mGlRenderer->lastFrameUs() : mLastShmFrameUs;
 }
 
 cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomNode *ownerNode) {
-    if (src.empty()) return nullptr;
+    auto notifyLoad = [&](cairo_surface_t *surf) {
+        if (!surf || !ownerNode) return;
+        int iw = cairo_image_surface_get_width(surf);
+        int ih = cairo_image_surface_get_height(surf);
+        if (!ownerNode->attrs.count("__natW")) {
+            ownerNode->attrs["__natW"] = std::to_string(iw);
+            ownerNode->attrs["__natH"] = std::to_string(ih);
+            if (ownerNode->style.width.isAuto() || ownerNode->style.height.isAuto()) {
+                mDirty = true;
+            }
+        }
+        if (ownerNode->hasEventLoad &&
+            (ownerNode->notifiedImgSrc != src || ownerNode->notifiedImgState != 1)) {
+            ownerNode->notifiedImgSrc = src;
+            ownerNode->notifiedImgState = 1;
+            mPendingImageEvents.push_back(PendingImageEvent{ownerNode->id, true, iw, ih});
+        }
+    };
+
+    auto notifyError = [&]() {
+        if (ownerNode && ownerNode->hasEventError &&
+            (ownerNode->notifiedImgSrc != src || ownerNode->notifiedImgState != -1)) {
+            ownerNode->notifiedImgSrc = src;
+            ownerNode->notifiedImgState = -1;
+            mPendingImageEvents.push_back(PendingImageEvent{ownerNode->id, false, 0, 0});
+        }
+    };
+
+    if (src.empty()) {
+        notifyError();
+        return nullptr;
+    }
+
     auto it = mImageCache.find(src);
     if (it != mImageCache.end()) {
         cairo_surface_t *cached = it->second;
-        if (cached && ownerNode && !ownerNode->attrs.count("__natW")) {
-            ownerNode->attrs["__natW"] = std::to_string(cairo_image_surface_get_width(cached));
-            ownerNode->attrs["__natH"] = std::to_string(cairo_image_surface_get_height(cached));
-        }
+        if (cached) notifyLoad(cached);
+        else notifyError();
         return cached;
     }
 
@@ -613,16 +895,13 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
         size_t comma = src.find(',');
         if (comma != std::string::npos) {
             std::vector<uint8_t> raw = decodeBase64(src.substr(comma + 1));
-            if (raw.size() > 8) {
-                if (raw[0] == 0x89 && raw[1] == 'P') {
-                    MemPngReader rdr{raw.data(), raw.size(), 0};
-                    cairo_surface_t *s = cairo_image_surface_create_from_png_stream(pngReadFromMem, &rdr);
-                    if (s && cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) loaded = s;
-                    else if (s) cairo_surface_destroy(s);
-                } else if (raw[0] == 0xFF && raw[1] == 0xD8) {
-                    loaded = loadJpegFromMemory(raw.data(), raw.size());
-                }
+            if (raw.size() >= 8) {
+                loaded = decodeImageMemory(raw.data(), raw.size());
             }
+        }
+        if (!loaded) {
+            notifyError();
+            return nullptr;
         }
     } else if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
         char buf[128];
@@ -630,17 +909,55 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
                  static_cast<unsigned long long>(fnv1a64(src)));
         std::string cacheFile(buf);
         struct stat st{};
-        if (stat(cacheFile.c_str(), &st) == 0 && st.st_size > 16) {
+        if (stat(cacheFile.c_str(), &st) == 0 && st.st_size > 8) {
             loaded = loadImageFileAuto(cacheFile);
-            mPendingDownloads.erase(src);
-        } else if (!mPendingDownloads[src]) {
-            mPendingDownloads[src] = true;
-            auto *job = new DownloadJob{src, cacheFile, mAsyncWakeCb};
-            pthread_t th;
-            if (pthread_create(&th, nullptr, downloadImageWorker, job) == 0) {
-                pthread_detach(th);
-            } else {
-                delete job;
+            if (!loaded) {
+                unlink(cacheFile.c_str());
+                {
+                    std::lock_guard<std::mutex> lk(mDownloadMutex);
+                    mPendingDownloads.erase(src);
+                    mFailedDownloads.insert(src);
+                }
+                notifyError();
+                return nullptr;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mDownloadMutex);
+                mPendingDownloads.erase(src);
+                mFailedDownloads.erase(src);
+            }
+        } else {
+            bool alreadyFailed = false;
+            bool needSubmit = false;
+            {
+                std::lock_guard<std::mutex> lk(mDownloadMutex);
+                if (mFailedDownloads.count(src)) {
+                    alreadyFailed = true;
+                } else if (!mPendingDownloads.count(src)) {
+                    mPendingDownloads.insert(src);
+                    needSubmit = true;
+                }
+            }
+            if (alreadyFailed) {
+                notifyError();
+                return nullptr;
+            }
+            if (needSubmit) {
+                AsyncWakeCallback wake = mAsyncWakeCb;
+                ImageDownloadPool::instance().submit(DownloadJob{
+                    src,
+                    cacheFile,
+                    [this, src, wake](bool ok) {
+                        {
+                            std::lock_guard<std::mutex> lk(mDownloadMutex);
+                            mPendingDownloads.erase(src);
+                            if (!ok) {
+                                mFailedDownloads.insert(src);
+                            }
+                        }
+                        if (wake) wake();
+                    }
+                });
             }
             return nullptr;
         }
@@ -657,17 +974,20 @@ cairo_surface_t *WlCairoWindow::resolveImageSurface(const std::string &src, DomN
             localPath = mWorkspaceDir + "/" + localPath;
         }
         loaded = loadImageFileAuto(localPath);
+        if (!loaded) {
+            notifyError();
+            return nullptr;
+        }
     }
 
     if (loaded) {
-        if (mImageCache.size() >= 96) {
-            trimImageCache();
+        if (mImageCache.size() >= 192) {
+            auto victim = mImageCache.begin();
+            if (victim->second) cairo_surface_destroy(victim->second);
+            mImageCache.erase(victim);
         }
         mImageCache[src] = loaded;
-        if (ownerNode) {
-            ownerNode->attrs["__natW"] = std::to_string(cairo_image_surface_get_width(loaded));
-            ownerNode->attrs["__natH"] = std::to_string(cairo_image_surface_get_height(loaded));
-        }
+        notifyLoad(loaded);
     }
     return loaded;
 }
@@ -676,7 +996,15 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     if (!node || node->style.displayNone || node->tag == "#comment") return;
     const LayoutBox &box = node->layout;
     const ComputedStyle &st = node->style;
-    if (box.w <= 0.1f || box.h <= 0.1f || st.opacity <= 0.002f) return;
+    if (box.w <= 0.1f || box.h <= 0.1f || st.opacity <= 0.002f) {
+        if (node->tag == "image" || node->tag == "img") {
+            auto it = node->attrs.find("src");
+            if (it != node->attrs.end() && !it->second.empty()) {
+                (void)resolveImageSurface(it->second, node);
+            }
+        }
+        return;
+    }
 
     bool useGroup = st.opacity < 0.995f;
     cairo_save(cr);
@@ -1330,6 +1658,39 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root) {
 void WlCairoWindow::renderAndPresent(DomNode *root) {
     if (!mConfigured || !mSurface) return;
 
+    if (mGlRenderer && mGlRenderer->isReady()) {
+        bool hasModal = mPowerMenu.active || mIme.active;
+        std::string modalSig;
+        if (mPowerMenu.active) {
+            modalSig = "PWR";
+        } else if (mIme.active) {
+            modalSig = "IME:" + std::to_string(mIme.page) + ":" + mIme.pressedAction +
+                       ":" + mIme.text + ":" + mIme.placeholder;
+        }
+        mGlRenderer->renderAndPresent(
+            root,
+            mStripMode,
+            mLogicalW,
+            mLogicalH,
+            mOffsetY,
+            mMeasureCr,
+            [this](const std::string &src, DomNode *owner) { return resolveImageSurface(src, owner); },
+            hasModal,
+            modalSig,
+            [this](cairo_t *cr) {
+                if (mPowerMenu.active) paintPowerMenuOverlay(cr);
+                else if (mIme.active) paintImeOverlay(cr);
+            },
+            mToast.text,
+            [this](cairo_t *cr) { paintToastOverlay(cr); });
+        wl_display_flush(mDisplay);
+        mDirty = false;
+        return;
+    }
+
+    struct timespec ts0{}, ts1{};
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+
     int idx = mBuffers[mCurBuf].busy ? (1 - mCurBuf) : mCurBuf;
     if (mBuffers[idx].busy) {
         // Both buffers busy; keep dirty flag set for next dispatch
@@ -1349,9 +1710,40 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     wl_surface_commit(mSurface);
     wl_display_flush(mDisplay);
     mDirty = false;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    mLastShmFrameUs = (static_cast<int64_t>(ts1.tv_sec - ts0.tv_sec) * 1000000LL) +
+                      (ts1.tv_nsec - ts0.tv_nsec) / 1000LL;
 }
 
 bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root) {
+    if (mGlRenderer && mGlRenderer->isReady()) {
+        bool hasModal = mPowerMenu.active || mIme.active;
+        std::string modalSig;
+        if (mPowerMenu.active) {
+            modalSig = "PWR";
+        } else if (mIme.active) {
+            modalSig = "IME:" + std::to_string(mIme.page) + ":" + mIme.pressedAction +
+                       ":" + mIme.text + ":" + mIme.placeholder;
+        }
+        if (mGlRenderer->captureViewportPng(
+                outPath,
+                root,
+                mLogicalW,
+                mLogicalH,
+                mMeasureCr,
+                [this](const std::string &src, DomNode *owner) { return resolveImageSurface(src, owner); },
+                hasModal,
+                modalSig,
+                [this](cairo_t *cr) {
+                    if (mPowerMenu.active) paintPowerMenuOverlay(cr);
+                    else if (mIme.active) paintImeOverlay(cr);
+                },
+                mToast.text,
+                [this](cairo_t *cr) { paintToastOverlay(cr); })) {
+            return true;
+        }
+    }
     cairo_surface_t *cap = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, mLogicalW, mLogicalH);
     cairo_t *cr = cairo_create(cap);
     bool savedStrip = mStripMode;

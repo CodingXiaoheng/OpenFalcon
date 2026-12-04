@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "openfalcon/dom_node.h"
+
+#include <cairo/cairo.h>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct wl_display;
+struct wl_surface;
+struct wl_egl_window;
+
+namespace openfalcon {
+
+class Gles2Renderer {
+public:
+    using ImageResolver = std::function<cairo_surface_t *(const std::string &src, DomNode *ownerNode)>;
+    using OverlayPainter = std::function<void(cairo_t *cr)>;
+
+    Gles2Renderer();
+    ~Gles2Renderer();
+
+    bool init(struct wl_display *display, struct wl_surface *surface, int bufW, int bufH);
+    void shutdown();
+
+    bool isReady() const { return mReady; }
+    const std::string &rendererSummary() const { return mSummary; }
+    const std::string &glRendererString() const { return mGlRenderer; }
+    size_t textureCacheCount() const {
+        return mImageTexCache.size() + mTextTexCache.size() + mCanvasTexCache.size();
+    }
+    int64_t lastFrameUs() const { return mLastFrameUs; }
+
+    void clearCaches();
+
+    void renderAndPresent(DomNode *root,
+                          bool stripMode,
+                          int logicalW,
+                          int logicalH,
+                          int offsetY,
+                          cairo_t *measureCr,
+                          const ImageResolver &imgResolver,
+                          bool hasModalOverlay,
+                          const std::string &modalOverlaySignature,
+                          const OverlayPainter &modalPainter,
+                          const std::string &toastText,
+                          const OverlayPainter &toastPainter);
+
+    bool captureViewportPng(const std::string &outPath,
+                            DomNode *root,
+                            int logicalW,
+                            int logicalH,
+                            cairo_t *measureCr,
+                            const ImageResolver &imgResolver,
+                            bool hasModalOverlay,
+                            const std::string &modalOverlaySignature,
+                            const OverlayPainter &modalPainter,
+                            const std::string &toastText,
+                            const OverlayPainter &toastPainter);
+
+private:
+    struct GlVertex {
+        float x, y, u, v;
+        float r, g, b, a;
+        float cx, cy, hw, hh;
+        float radius, borderW, mode;
+    };
+
+    struct ClipState {
+        float x0, y0, x1, y1;
+        float rcx, rcy, rhw, rhh, rrad;
+    };
+
+    struct GlTexEntry {
+        uint32_t tex = 0;
+        int w = 0;
+        int h = 0;
+    };
+
+    struct TextTexEntry {
+        uint32_t tex = 0;
+        int w = 0;
+        int h = 0;
+        uint64_t lastFrame = 0;
+    };
+
+    struct CanvasTexEntry {
+        uint32_t tex = 0;
+        int w = 0;
+        int h = 0;
+        uint32_t gen = 0;
+    };
+
+    void renderTargetPass(int targetW,
+                          int targetH,
+                          int offsetY,
+                          DomNode *root,
+                          int logicalW,
+                          int logicalH,
+                          cairo_t *measureCr,
+                          const ImageResolver &imgResolver,
+                          bool hasModalOverlay,
+                          const std::string &modalOverlaySignature,
+                          const OverlayPainter &modalPainter,
+                          const std::string &toastText,
+                          const OverlayPainter &toastPainter);
+
+    void paintNodeGl(DomNode *node,
+                     float baseX,
+                     float baseY,
+                     float baseOpacity,
+                     int stripOffsetY,
+                     int logicalW,
+                     int logicalH,
+                     const ImageResolver &imgResolver);
+
+    void applyClipState(const ClipState &cs);
+    void pushClip(float x, float y, float w, float h, float radius);
+    void popClip();
+    void flushBatch();
+
+    void emitSolidRoundedRect(float x, float y, float w, float h, float radius,
+                              float r, float g, float b, float a);
+    void emitRoundedBorder(float x, float y, float w, float h, float radius, float borderW,
+                           float r, float g, float b, float a);
+    void emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
+                          float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
+                          float clipRadius, float opacity);
+
+    uint32_t uploadCairoSurface(cairo_surface_t *surf, uint32_t existingTex, int *outW, int *outH);
+    const GlTexEntry *resolveImageTex(const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver);
+    const TextTexEntry *resolveTextTex(DomNode *node, const std::string &txt, ColorRGBA col,
+                                       int logicalW, int logicalH);
+    const CanvasTexEntry *resolveCanvasTex(DomNode *node);
+    void pruneTextCacheIfNeeded();
+
+    struct wl_egl_window *mWlEglWindow = nullptr;
+    void *mEglDisplay = nullptr;
+    void *mEglContext = nullptr;
+    void *mEglSurface = nullptr;
+
+    bool mReady = false;
+    int mBufW = 0;
+    int mBufH = 0;
+    int mActiveTargetH = 0;
+
+    uint32_t mProgram = 0;
+    uint32_t mVbo = 0;
+    uint32_t mWhiteTex = 0;
+
+    int mAttrPosUV = -1;
+    int mAttrColor = -1;
+    int mAttrBox = -1;
+    int mAttrParams = -1;
+
+    int mUniScreenSize = -1;
+    int mUniTex = -1;
+    int mUniClipBox = -1;
+    int mUniClipRadius = -1;
+
+    uint32_t mBoundTex = 0;
+    std::vector<GlVertex> mBatch;
+    std::vector<ClipState> mClipStack;
+
+    uint64_t mFrameSeq = 0;
+    int64_t mLastFrameUs = 0;
+
+    std::string mGlVendor;
+    std::string mGlRenderer;
+    std::string mGlVersion;
+    std::string mSummary = "Cairo-SHM";
+
+    std::unordered_map<std::string, GlTexEntry> mImageTexCache;
+    std::unordered_map<uint64_t, TextTexEntry> mTextTexCache;
+    std::unordered_map<int, CanvasTexEntry> mCanvasTexCache;
+
+    uint32_t mModalOverlayTex = 0;
+    int mModalOverlayW = 0;
+    int mModalOverlayH = 0;
+    std::string mModalOverlaySig;
+
+    uint32_t mToastOverlayTex = 0;
+    int mToastOverlayW = 0;
+    int mToastOverlayH = 0;
+    std::string mToastOverlaySig;
+};
+
+} // namespace openfalcon

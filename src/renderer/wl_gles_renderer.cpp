@@ -1,0 +1,1240 @@
+// SPDX-License-Identifier: MIT
+#define WL_EGL_PLATFORM 1
+
+#include "wl_gles_renderer.h"
+
+#include <wayland-client.h>
+#include <wayland-egl.h>
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+namespace openfalcon {
+
+namespace {
+
+int64_t monotonicUs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000LL + ts.tv_nsec / 1000LL;
+}
+
+size_t nextUtf8Step(const std::string &s, size_t pos) {
+    if (pos >= s.size()) return s.size();
+    unsigned char c = static_cast<unsigned char>(s[pos]);
+    if (c < 0x80) return pos + 1;
+    if ((c & 0xE0) == 0xC0) return std::min(s.size(), pos + 2);
+    if ((c & 0xF0) == 0xE0) return std::min(s.size(), pos + 3);
+    if ((c & 0xF8) == 0xF0) return std::min(s.size(), pos + 4);
+    return pos + 1;
+}
+
+void popLastUtf8Char(std::string &s) {
+    if (s.empty()) return;
+    size_t i = s.size() - 1;
+    while (i > 0 && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80) {
+        --i;
+    }
+    s.erase(i);
+}
+
+struct Hash64 {
+    uint64_t h = 14695981039346656037ULL;
+    void addBytes(const void *p, size_t n) {
+        const auto *b = static_cast<const uint8_t *>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    void addInt(int32_t v) { addBytes(&v, sizeof(v)); }
+    void addStr(const std::string &s) {
+        int32_t len = static_cast<int32_t>(s.size());
+        addInt(len);
+        if (!s.empty()) addBytes(s.data(), s.size());
+    }
+};
+
+static const char *const kVertShaderSrc = R"GLSL(
+attribute vec4 aPosUV;
+attribute vec4 aColor;
+attribute vec4 aBox;
+attribute vec3 aParams;
+
+uniform vec2 uScreenSize;
+
+varying vec4 vScreenUV;
+varying vec4 vColor;
+varying vec4 vBox;
+varying vec3 vParams;
+
+void main() {
+    vec2 ndc = vec2((aPosUV.x / uScreenSize.x) * 2.0 - 1.0,
+                    1.0 - (aPosUV.y / uScreenSize.y) * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    vScreenUV = aPosUV;
+    vColor = aColor;
+    vBox = aBox;
+    vParams = aParams;
+}
+)GLSL";
+
+static const char *const kFragShaderSrc = R"GLSL(
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+uniform sampler2D uTex;
+uniform vec4 uClipBox;
+uniform float uClipRadius;
+
+varying vec4 vScreenUV;
+varying vec4 vColor;
+varying vec4 vBox;
+varying vec3 vParams;
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    float rr = min(r, min(b.x, b.y));
+    vec2 q = abs(p) - b + vec2(rr);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rr;
+}
+
+void main() {
+    vec2 sp = vScreenUV.xy;
+    float clipCov = 1.0;
+    if (uClipRadius > 0.25) {
+        clipCov = clamp(0.5 - sdRoundBox(sp - uClipBox.xy, uClipBox.zw, uClipRadius), 0.0, 1.0);
+        if (clipCov <= 0.001) discard;
+    }
+
+    vec2 p = sp - vBox.xy;
+    vec2 b = vBox.zw;
+    float rad = vParams.x;
+    float bw = vParams.y;
+    float mode = vParams.z;
+
+    vec4 outCol;
+    if (mode < 0.5) {
+        float cov = clamp(0.5 - sdRoundBox(p, b, rad), 0.0, 1.0) * clipCov;
+        outCol = vColor * cov;
+    } else if (mode < 1.5) {
+        float dOut = sdRoundBox(p, b, rad);
+        float dIn = sdRoundBox(p, max(b - vec2(bw), vec2(0.0)), max(rad - bw, 0.0));
+        float cov = clamp(0.5 - dOut, 0.0, 1.0) * clamp(0.5 + dIn, 0.0, 1.0) * clipCov;
+        outCol = vColor * cov;
+    } else {
+        vec4 tex = texture2D(uTex, vScreenUV.zw).bgra;
+        float boxCov = (rad > 0.25)
+            ? clamp(0.5 - sdRoundBox(p, b, rad), 0.0, 1.0)
+            : clamp(0.5 - max(abs(p.x) - b.x, abs(p.y) - b.y), 0.0, 1.0);
+        outCol = tex * (vColor.a * boxCov * clipCov);
+    }
+    gl_FragColor = outCol;
+}
+)GLSL";
+
+GLuint compileGlShader(GLenum type, const char *src) {
+    GLuint sh = glCreateShader(type);
+    if (!sh) return 0;
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512] = {0};
+        glGetShaderInfoLog(sh, sizeof(log) - 1, nullptr, log);
+        fprintf(stderr, "[OpenFalcon/GLES2] Shader compile error: %s\n", log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+} // namespace
+
+Gles2Renderer::Gles2Renderer() {
+    mBatch.reserve(2048);
+}
+
+Gles2Renderer::~Gles2Renderer() {
+    shutdown();
+}
+
+bool Gles2Renderer::init(struct wl_display *display, struct wl_surface *surface, int bufW, int bufH) {
+    if (!display || !surface || bufW <= 0 || bufH <= 0) return false;
+
+    if (const char *envBackend = getenv("OPENFALCON_RENDERER")) {
+        if (strcmp(envBackend, "shm") == 0 || strcmp(envBackend, "cairo") == 0 ||
+            strcmp(envBackend, "cpu") == 0 || strcmp(envBackend, "0") == 0) {
+            fprintf(stderr, "[OpenFalcon] GPU renderer disabled via OPENFALCON_RENDERER=%s (using Cairo-SHM)\n",
+                    envBackend);
+            return false;
+        }
+    }
+
+    mBufW = bufW;
+    mBufH = bufH;
+
+    EGLDisplay edpy = eglGetDisplay(reinterpret_cast<EGLNativeDisplayType>(display));
+    if (edpy == EGL_NO_DISPLAY) {
+        fprintf(stderr, "[OpenFalcon/GLES2] eglGetDisplay failed, falling back to Cairo-SHM\n");
+        return false;
+    }
+
+    EGLint maj = 0, min = 0;
+    if (!eglInitialize(edpy, &maj, &min)) {
+        fprintf(stderr, "[OpenFalcon/GLES2] eglInitialize failed (0x%x), falling back to Cairo-SHM\n",
+                eglGetError());
+        return false;
+    }
+
+    if (!eglBindAPI(EGL_OPENGL_ES_API)) {
+        eglTerminate(edpy);
+        return false;
+    }
+
+    EGLConfig cfg = nullptr;
+    EGLint numCfg = 0;
+    const EGLint cfgAttribsAlpha[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_NONE
+    };
+    const EGLint cfgAttribsOpaque[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_NONE
+    };
+    if (!eglChooseConfig(edpy, cfgAttribsAlpha, &cfg, 1, &numCfg) || numCfg < 1) {
+        if (!eglChooseConfig(edpy, cfgAttribsOpaque, &cfg, 1, &numCfg) || numCfg < 1) {
+            fprintf(stderr, "[OpenFalcon/GLES2] No suitable EGLConfig found\n");
+            eglTerminate(edpy);
+            return false;
+        }
+    }
+
+    const EGLint ctxAttribs[] = {
+        EGL_CONTEXT_CLIENT_VERSION, 2,
+        EGL_NONE
+    };
+    EGLContext ectx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, ctxAttribs);
+    if (ectx == EGL_NO_CONTEXT) {
+        fprintf(stderr, "[OpenFalcon/GLES2] eglCreateContext failed (0x%x)\n", eglGetError());
+        eglTerminate(edpy);
+        return false;
+    }
+
+    mWlEglWindow = wl_egl_window_create(surface, bufW, bufH);
+    if (!mWlEglWindow) {
+        eglDestroyContext(edpy, ectx);
+        eglTerminate(edpy);
+        return false;
+    }
+
+    EGLSurface esurf = eglCreateWindowSurface(
+        edpy, cfg, reinterpret_cast<EGLNativeWindowType>(mWlEglWindow), nullptr);
+    if (esurf == EGL_NO_SURFACE) {
+        fprintf(stderr, "[OpenFalcon/GLES2] eglCreateWindowSurface failed (0x%x)\n", eglGetError());
+        wl_egl_window_destroy(mWlEglWindow);
+        mWlEglWindow = nullptr;
+        eglDestroyContext(edpy, ectx);
+        eglTerminate(edpy);
+        return false;
+    }
+
+    if (!eglMakeCurrent(edpy, esurf, esurf, ectx)) {
+        fprintf(stderr, "[OpenFalcon/GLES2] eglMakeCurrent failed (0x%x)\n", eglGetError());
+        eglDestroySurface(edpy, esurf);
+        wl_egl_window_destroy(mWlEglWindow);
+        mWlEglWindow = nullptr;
+        eglDestroyContext(edpy, ectx);
+        eglTerminate(edpy);
+        return false;
+    }
+
+    // Non-blocking swap so OpenFalcon's single-threaded poll() loop never stalls
+    eglSwapInterval(edpy, 0);
+
+    mEglDisplay = edpy;
+    mEglContext = ectx;
+    mEglSurface = esurf;
+
+    GLuint vs = compileGlShader(GL_VERTEX_SHADER, kVertShaderSrc);
+    GLuint fs = compileGlShader(GL_FRAGMENT_SHADER, kFragShaderSrc);
+    if (!vs || !fs) {
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+        shutdown();
+        return false;
+    }
+
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    GLint linked = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[512] = {0};
+        glGetProgramInfoLog(prog, sizeof(log) - 1, nullptr, log);
+        fprintf(stderr, "[OpenFalcon/GLES2] Program link error: %s\n", log);
+        glDeleteProgram(prog);
+        shutdown();
+        return false;
+    }
+
+    mProgram = prog;
+    mAttrPosUV   = glGetAttribLocation(prog, "aPosUV");
+    mAttrColor   = glGetAttribLocation(prog, "aColor");
+    mAttrBox     = glGetAttribLocation(prog, "aBox");
+    mAttrParams  = glGetAttribLocation(prog, "aParams");
+
+    mUniScreenSize = glGetUniformLocation(prog, "uScreenSize");
+    mUniTex        = glGetUniformLocation(prog, "uTex");
+    mUniClipBox    = glGetUniformLocation(prog, "uClipBox");
+    mUniClipRadius = glGetUniformLocation(prog, "uClipRadius");
+
+    GLuint vbo = 0;
+    glGenBuffers(1, &vbo);
+    mVbo = vbo;
+
+    GLuint wtex = 0;
+    glGenTextures(1, &wtex);
+    glBindTexture(GL_TEXTURE_2D, wtex);
+    const uint8_t whitePx[4] = {255, 255, 255, 255};
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, whitePx);
+    mWhiteTex = wtex;
+
+    const char *vend = reinterpret_cast<const char *>(glGetString(GL_VENDOR));
+    const char *rend = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
+    const char *ver  = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+    mGlVendor   = vend ? vend : "Unknown";
+    mGlRenderer = rend ? rend : "OpenGL ES 2.0";
+    mGlVersion  = ver  ? ver  : "GLES2";
+    mSummary    = "GLES2 (" + mGlRenderer + ")";
+
+    mReady = true;
+    fprintf(stderr, "[OpenFalcon] GPU acceleration enabled: %s | %s (%dx%d Wayland-EGL)\n",
+            mGlRenderer.c_str(), mGlVersion.c_str(), bufW, bufH);
+    return true;
+}
+
+void Gles2Renderer::clearCaches() {
+    if (!mEglDisplay || !mEglContext) {
+        mImageTexCache.clear();
+        mTextTexCache.clear();
+        mCanvasTexCache.clear();
+        return;
+    }
+    eglMakeCurrent(static_cast<EGLDisplay>(mEglDisplay),
+                   static_cast<EGLSurface>(mEglSurface),
+                   static_cast<EGLSurface>(mEglSurface),
+                   static_cast<EGLContext>(mEglContext));
+
+    for (auto &kv : mImageTexCache) {
+        if (kv.second.tex) {
+            GLuint t = kv.second.tex;
+            glDeleteTextures(1, &t);
+        }
+    }
+    mImageTexCache.clear();
+
+    for (auto &kv : mTextTexCache) {
+        if (kv.second.tex) {
+            GLuint t = kv.second.tex;
+            glDeleteTextures(1, &t);
+        }
+    }
+    mTextTexCache.clear();
+
+    for (auto &kv : mCanvasTexCache) {
+        if (kv.second.tex) {
+            GLuint t = kv.second.tex;
+            glDeleteTextures(1, &t);
+        }
+    }
+    mCanvasTexCache.clear();
+
+    if (mModalOverlayTex) {
+        GLuint t = mModalOverlayTex;
+        glDeleteTextures(1, &t);
+        mModalOverlayTex = 0;
+        mModalOverlaySig.clear();
+    }
+    if (mToastOverlayTex) {
+        GLuint t = mToastOverlayTex;
+        glDeleteTextures(1, &t);
+        mToastOverlayTex = 0;
+        mToastOverlaySig.clear();
+    }
+}
+
+void Gles2Renderer::shutdown() {
+    clearCaches();
+
+    if (mEglDisplay && mEglContext) {
+        EGLDisplay edpy = static_cast<EGLDisplay>(mEglDisplay);
+        eglMakeCurrent(edpy,
+                       static_cast<EGLSurface>(mEglSurface),
+                       static_cast<EGLSurface>(mEglSurface),
+                       static_cast<EGLContext>(mEglContext));
+        if (mWhiteTex) {
+            GLuint t = mWhiteTex;
+            glDeleteTextures(1, &t);
+            mWhiteTex = 0;
+        }
+        if (mVbo) {
+            GLuint b = mVbo;
+            glDeleteBuffers(1, &b);
+            mVbo = 0;
+        }
+        if (mProgram) {
+            glDeleteProgram(mProgram);
+            mProgram = 0;
+        }
+        eglMakeCurrent(edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (mEglSurface) {
+            eglDestroySurface(edpy, static_cast<EGLSurface>(mEglSurface));
+            mEglSurface = nullptr;
+        }
+        if (mWlEglWindow) {
+            wl_egl_window_destroy(mWlEglWindow);
+            mWlEglWindow = nullptr;
+        }
+        eglDestroyContext(edpy, static_cast<EGLContext>(mEglContext));
+        mEglContext = nullptr;
+        eglTerminate(edpy);
+        mEglDisplay = nullptr;
+    } else if (mWlEglWindow) {
+        wl_egl_window_destroy(mWlEglWindow);
+        mWlEglWindow = nullptr;
+    }
+    mReady = false;
+}
+
+uint32_t Gles2Renderer::uploadCairoSurface(cairo_surface_t *surf, uint32_t existingTex, int *outW, int *outH) {
+    if (!surf) return 0;
+    cairo_surface_flush(surf);
+    int w = cairo_image_surface_get_width(surf);
+    int h = cairo_image_surface_get_height(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+    const unsigned char *data = cairo_image_surface_get_data(surf);
+    if (w <= 0 || h <= 0 || !data) return 0;
+
+    GLuint tex = existingTex;
+    if (!tex) {
+        glGenTextures(1, &tex);
+    }
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    if (stride == w * 4) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    } else {
+        std::vector<uint8_t> tight(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+        for (int y = 0; y < h; ++y) {
+            memcpy(tight.data() + static_cast<size_t>(y) * w * 4,
+                   data + static_cast<size_t>(y) * stride,
+                   static_cast<size_t>(w) * 4);
+        }
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, tight.data());
+    }
+
+    if (mBoundTex) {
+        glBindTexture(GL_TEXTURE_2D, mBoundTex);
+    }
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    return tex;
+}
+
+const Gles2Renderer::GlTexEntry *Gles2Renderer::resolveImageTex(
+    const std::string &src, DomNode *ownerNode, const ImageResolver &imgResolver) {
+    if (src.empty()) return nullptr;
+    auto it = mImageTexCache.find(src);
+    if (it != mImageTexCache.end()) {
+        if (ownerNode) {
+            if (!ownerNode->attrs.count("__natW")) {
+                ownerNode->attrs["__natW"] = std::to_string(it->second.w);
+                ownerNode->attrs["__natH"] = std::to_string(it->second.h);
+            }
+            if (ownerNode->hasEventLoad &&
+                (ownerNode->notifiedImgSrc != src || ownerNode->notifiedImgState != 1) &&
+                imgResolver) {
+                (void)imgResolver(src, ownerNode);
+            }
+        }
+        return &it->second;
+    }
+
+    cairo_surface_t *surf = imgResolver ? imgResolver(src, ownerNode) : nullptr;
+    if (!surf) return nullptr;
+
+    if (mImageTexCache.size() >= 96) {
+        flushBatch();
+        mBoundTex = mWhiteTex;
+        glBindTexture(GL_TEXTURE_2D, mWhiteTex);
+        for (auto &kv : mImageTexCache) {
+            if (kv.second.tex) {
+                GLuint t = kv.second.tex;
+                glDeleteTextures(1, &t);
+            }
+        }
+        mImageTexCache.clear();
+    }
+
+    int w = 0, h = 0;
+    uint32_t tex = uploadCairoSurface(surf, 0, &w, &h);
+    if (!tex) return nullptr;
+
+    auto res = mImageTexCache.emplace(src, GlTexEntry{tex, w, h});
+    return &res.first->second;
+}
+
+void Gles2Renderer::pruneTextCacheIfNeeded() {
+    if (mTextTexCache.size() < 320) return;
+    flushBatch();
+    mBoundTex = mWhiteTex;
+    glBindTexture(GL_TEXTURE_2D, mWhiteTex);
+    for (auto it = mTextTexCache.begin(); it != mTextTexCache.end(); ) {
+        if (mFrameSeq > it->second.lastFrame + 4) {
+            GLuint t = it->second.tex;
+            if (t) glDeleteTextures(1, &t);
+            it = mTextTexCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (mTextTexCache.size() >= 380) {
+        for (auto &kv : mTextTexCache) {
+            if (kv.second.tex) {
+                GLuint t = kv.second.tex;
+                glDeleteTextures(1, &t);
+            }
+        }
+        mTextTexCache.clear();
+    }
+}
+
+const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
+    DomNode *node, const std::string &txt, ColorRGBA col, int logicalW, int logicalH) {
+    const LayoutBox &box = node->layout;
+    const ComputedStyle &st = node->style;
+
+    int texW = std::clamp(static_cast<int>(std::ceil(box.w)), 1, 1600);
+    int texH = std::clamp(static_cast<int>(std::ceil(box.h)), 1, 1024);
+
+    float padL = st.paddingLeft.resolve(box.w, static_cast<float>(logicalW), static_cast<float>(logicalH));
+    float padR = st.paddingRight.resolve(box.w, static_cast<float>(logicalW), static_cast<float>(logicalH));
+    float padT = st.paddingTop.resolve(box.w, static_cast<float>(logicalW), static_cast<float>(logicalH));
+    if (std::isnan(padL)) padL = 0;
+    if (std::isnan(padR)) padR = 0;
+    if (std::isnan(padT)) padT = 0;
+    padL += st.borderLeftWidth;
+    padR += st.borderRightWidth;
+    padT += st.borderTopWidth;
+
+    float availW = std::max(1.0f, box.w - padL - padR);
+    float lineH = st.lineHeight > 0.0f
+                      ? (st.lineHeight <= 4.0f ? st.fontSize * st.lineHeight : st.lineHeight)
+                      : std::round(st.fontSize * 1.32f);
+
+    Hash64 h;
+    h.addStr(txt);
+    h.addInt(texW);
+    h.addInt(texH);
+    h.addInt(static_cast<int32_t>(std::round(availW * 4.0f)));
+    h.addInt(static_cast<int32_t>(std::round(st.fontSize * 4.0f)));
+    h.addInt(st.fontWeight >= 600 ? 1 : 0);
+    h.addInt(static_cast<int32_t>(st.textAlign));
+    h.addInt(st.maxLines);
+    h.addInt(static_cast<int32_t>(std::round(lineH * 4.0f)));
+    h.addInt(static_cast<int32_t>(std::round(padL * 2.0f)));
+    h.addInt(static_cast<int32_t>(std::round(padT * 2.0f)));
+    h.addInt(static_cast<int32_t>(std::round(col.r * 255.0f)));
+    h.addInt(static_cast<int32_t>(std::round(col.g * 255.0f)));
+    h.addInt(static_cast<int32_t>(std::round(col.b * 255.0f)));
+    h.addInt(static_cast<int32_t>(std::round(col.a * 255.0f)));
+
+    auto it = mTextTexCache.find(h.h);
+    if (it != mTextTexCache.end()) {
+        it->second.lastFrame = mFrameSeq;
+        return &it->second;
+    }
+
+    pruneTextCacheIfNeeded();
+
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, texW, texH);
+    cairo_t *cr = cairo_create(surf);
+
+    cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL,
+                           st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, st.fontSize);
+    cairo_font_extents_t fext{};
+    cairo_font_extents(cr, &fext);
+    cairo_set_source_rgba(cr, col.r, col.g, col.b, col.a);
+
+    std::vector<std::string> drawLines;
+    size_t lineStart = 0;
+    while (lineStart <= txt.size()) {
+        size_t nl = txt.find('\n', lineStart);
+        std::string para = (nl == std::string::npos) ? txt.substr(lineStart)
+                                                     : txt.substr(lineStart, nl - lineStart);
+        if (para.empty()) {
+            drawLines.emplace_back("");
+        } else {
+            cairo_text_extents_t fullExt{};
+            cairo_text_extents(cr, para.c_str(), &fullExt);
+            double fullW = fullExt.x_advance > 0 ? fullExt.x_advance : fullExt.width;
+            if (fullW <= availW + 1.5) {
+                drawLines.push_back(para);
+                if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines &&
+                    nl != std::string::npos && !drawLines.back().empty()) {
+                    popLastUtf8Char(drawLines.back());
+                    drawLines.back() += "…";
+                }
+            } else {
+                size_t pos = 0;
+                while (pos < para.size()) {
+                    size_t cur = pos;
+                    size_t lastFit = pos;
+                    while (cur < para.size()) {
+                        size_t nxt = nextUtf8Step(para, cur);
+                        std::string sub = para.substr(pos, nxt - pos);
+                        cairo_text_extents_t ext{};
+                        cairo_text_extents(cr, sub.c_str(), &ext);
+                        double w = ext.x_advance > 0 ? ext.x_advance : ext.width;
+                        if (w > availW + 1.5 && cur > pos) break;
+                        lastFit = nxt;
+                        cur = nxt;
+                    }
+                    if (lastFit == pos) lastFit = nextUtf8Step(para, pos);
+                    drawLines.push_back(para.substr(pos, lastFit - pos));
+                    pos = lastFit;
+                    if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines) {
+                        if (pos < para.size() || nl != std::string::npos) {
+                            if (!drawLines.back().empty()) {
+                                popLastUtf8Char(drawLines.back());
+                                drawLines.back() += "…";
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (st.maxLines > 0 && static_cast<int>(drawLines.size()) >= st.maxLines) break;
+        if (nl == std::string::npos) break;
+        lineStart = nl + 1;
+    }
+
+    float totalTextH = static_cast<float>(drawLines.size()) * lineH;
+    float baseTop = padT;
+    if (drawLines.size() == 1 && box.h > totalTextH + padT) {
+        baseTop = std::max(padT, (box.h - lineH) * 0.5f);
+    }
+
+    for (size_t i = 0; i < drawLines.size(); ++i) {
+        const std::string &ln = drawLines[i];
+        if (ln.empty()) continue;
+        cairo_text_extents_t ext{};
+        cairo_text_extents(cr, ln.c_str(), &ext);
+        double tw = ext.x_advance > 0 ? ext.x_advance : ext.width;
+        double tx = padL;
+        if (st.textAlign == TextAlign::Center) {
+            tx = padL + std::max(0.0, (availW - tw) * 0.5);
+        } else if (st.textAlign == TextAlign::Right) {
+            tx = padL + std::max(0.0, availW - tw);
+        }
+        double ty = baseTop + i * lineH + (lineH + fext.ascent - fext.descent) * 0.5;
+        cairo_move_to(cr, tx, ty);
+        cairo_show_text(cr, ln.c_str());
+    }
+
+    cairo_destroy(cr);
+    int outW = 0, outH = 0;
+    uint32_t tex = uploadCairoSurface(surf, 0, &outW, &outH);
+    cairo_surface_destroy(surf);
+    if (!tex) return nullptr;
+
+    auto res = mTextTexCache.emplace(h.h, TextTexEntry{tex, outW, outH, mFrameSeq});
+    return &res.first->second;
+}
+
+const Gles2Renderer::CanvasTexEntry *Gles2Renderer::resolveCanvasTex(DomNode *node) {
+    if (!node || !node->canvasSurface) return nullptr;
+    int cw = cairo_image_surface_get_width(node->canvasSurface);
+    int ch = cairo_image_surface_get_height(node->canvasSurface);
+    if (cw <= 0 || ch <= 0) return nullptr;
+
+    auto &entry = mCanvasTexCache[node->id];
+    if (!entry.tex || entry.gen != node->canvasGen || entry.w != cw || entry.h != ch) {
+        entry.tex = uploadCairoSurface(node->canvasSurface, entry.tex, &entry.w, &entry.h);
+        entry.gen = node->canvasGen;
+    }
+    return entry.tex ? &entry : nullptr;
+}
+
+void Gles2Renderer::flushBatch() {
+    if (mBatch.empty()) return;
+
+    glBindBuffer(GL_ARRAY_BUFFER, mVbo);
+    glBufferData(GL_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(mBatch.size() * sizeof(GlVertex)),
+                 mBatch.data(),
+                 GL_STREAM_DRAW);
+
+    const GLsizei stride = sizeof(GlVertex);
+    glEnableVertexAttribArray(mAttrPosUV);
+    glVertexAttribPointer(mAttrPosUV, 4, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, x)));
+
+    glEnableVertexAttribArray(mAttrColor);
+    glVertexAttribPointer(mAttrColor, 4, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, r)));
+
+    glEnableVertexAttribArray(mAttrBox);
+    glVertexAttribPointer(mAttrBox, 4, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, cx)));
+
+    glEnableVertexAttribArray(mAttrParams);
+    glVertexAttribPointer(mAttrParams, 3, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void *>(offsetof(GlVertex, radius)));
+
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mBatch.size()));
+    mBatch.clear();
+}
+
+void Gles2Renderer::applyClipState(const ClipState &cs) {
+    int sx0 = static_cast<int>(std::floor(cs.x0));
+    int sy0 = static_cast<int>(std::floor(cs.y0));
+    int sx1 = static_cast<int>(std::ceil(cs.x1));
+    int sy1 = static_cast<int>(std::ceil(cs.y1));
+    int sw = std::max(0, sx1 - sx0);
+    int sh = std::max(0, sy1 - sy0);
+    int glY = mActiveTargetH - (sy0 + sh);
+    glScissor(sx0, glY, sw, sh);
+    glUniform4f(mUniClipBox, cs.rcx, cs.rcy, cs.rhw, cs.rhh);
+    glUniform1f(mUniClipRadius, cs.rrad);
+}
+
+void Gles2Renderer::pushClip(float x, float y, float w, float h, float radius) {
+    flushBatch();
+    ClipState next{};
+    if (mClipStack.empty()) {
+        next.x0 = x;
+        next.y0 = y;
+        next.x1 = x + w;
+        next.y1 = y + h;
+        next.rcx = x + w * 0.5f;
+        next.rcy = y + h * 0.5f;
+        next.rhw = w * 0.5f;
+        next.rhh = h * 0.5f;
+        next.rrad = radius;
+    } else {
+        const ClipState &prev = mClipStack.back();
+        next.x0 = std::max(prev.x0, x);
+        next.y0 = std::max(prev.y0, y);
+        next.x1 = std::min(prev.x1, x + w);
+        next.y1 = std::min(prev.y1, y + h);
+        if (radius > 0.5f) {
+            next.rcx = x + w * 0.5f;
+            next.rcy = y + h * 0.5f;
+            next.rhw = w * 0.5f;
+            next.rhh = h * 0.5f;
+            next.rrad = radius;
+        } else {
+            next.rcx = prev.rcx;
+            next.rcy = prev.rcy;
+            next.rhw = prev.rhw;
+            next.rhh = prev.rhh;
+            next.rrad = prev.rrad;
+        }
+    }
+    mClipStack.push_back(next);
+    applyClipState(next);
+}
+
+void Gles2Renderer::popClip() {
+    if (mClipStack.empty()) return;
+    flushBatch();
+    mClipStack.pop_back();
+    if (!mClipStack.empty()) {
+        applyClipState(mClipStack.back());
+    }
+}
+
+void Gles2Renderer::emitSolidRoundedRect(float x, float y, float w, float h, float radius,
+                                         float r, float g, float b, float a) {
+    if (w <= 0.05f || h <= 0.05f || a <= 0.002f) return;
+    if (!mClipStack.empty()) {
+        const ClipState &cs = mClipStack.back();
+        if (x + w < cs.x0 || x > cs.x1 || y + h < cs.y0 || y > cs.y1) return;
+    }
+
+    float pr = r * a;
+    float pg = g * a;
+    float pb = b * a;
+    float cx = x + w * 0.5f;
+    float cy = y + h * 0.5f;
+    float hw = w * 0.5f;
+    float hh = h * 0.5f;
+    float rr = std::clamp(radius, 0.0f, std::min(hw, hh));
+
+    float x0 = x - 1.0f, y0 = y - 1.0f;
+    float x1 = x + w + 1.0f, y1 = y + h + 1.0f;
+
+    GlVertex v0{x0, y0, 0.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, 0.0f, 0.0f};
+    GlVertex v1{x1, y0, 1.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, 0.0f, 0.0f};
+    GlVertex v2{x1, y1, 1.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, 0.0f, 0.0f};
+    GlVertex v3{x0, y1, 0.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, 0.0f, 0.0f};
+
+    mBatch.push_back(v0); mBatch.push_back(v1); mBatch.push_back(v2);
+    mBatch.push_back(v0); mBatch.push_back(v2); mBatch.push_back(v3);
+}
+
+void Gles2Renderer::emitRoundedBorder(float x, float y, float w, float h, float radius, float borderW,
+                                      float r, float g, float b, float a) {
+    if (w <= 0.05f || h <= 0.05f || borderW <= 0.05f || a <= 0.002f) return;
+    if (!mClipStack.empty()) {
+        const ClipState &cs = mClipStack.back();
+        if (x + w < cs.x0 || x > cs.x1 || y + h < cs.y0 || y > cs.y1) return;
+    }
+
+    float pr = r * a;
+    float pg = g * a;
+    float pb = b * a;
+    float cx = x + w * 0.5f;
+    float cy = y + h * 0.5f;
+    float hw = w * 0.5f;
+    float hh = h * 0.5f;
+    float rr = std::clamp(radius, 0.0f, std::min(hw, hh));
+
+    float x0 = x - 1.0f, y0 = y - 1.0f;
+    float x1 = x + w + 1.0f, y1 = y + h + 1.0f;
+
+    GlVertex v0{x0, y0, 0.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, borderW, 1.0f};
+    GlVertex v1{x1, y0, 1.0f, 0.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, borderW, 1.0f};
+    GlVertex v2{x1, y1, 1.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, borderW, 1.0f};
+    GlVertex v3{x0, y1, 0.0f, 1.0f, pr, pg, pb, a, cx, cy, hw, hh, rr, borderW, 1.0f};
+
+    mBatch.push_back(v0); mBatch.push_back(v1); mBatch.push_back(v2);
+    mBatch.push_back(v0); mBatch.push_back(v2); mBatch.push_back(v3);
+}
+
+void Gles2Renderer::emitTexturedQuad(uint32_t tex, float x, float y, float w, float h,
+                                     float clipBoxX, float clipBoxY, float clipBoxW, float clipBoxH,
+                                     float clipRadius, float opacity) {
+    if (!tex || w <= 0.05f || h <= 0.05f || opacity <= 0.002f) return;
+    if (!mClipStack.empty()) {
+        const ClipState &cs = mClipStack.back();
+        if (clipBoxX + clipBoxW < cs.x0 || clipBoxX > cs.x1 ||
+            clipBoxY + clipBoxH < cs.y0 || clipBoxY > cs.y1) {
+            return;
+        }
+    }
+
+    if (mBoundTex != tex) {
+        flushBatch();
+        mBoundTex = tex;
+        glBindTexture(GL_TEXTURE_2D, tex);
+    }
+
+    float cx = clipBoxX + clipBoxW * 0.5f;
+    float cy = clipBoxY + clipBoxH * 0.5f;
+    float hw = clipBoxW * 0.5f;
+    float hh = clipBoxH * 0.5f;
+    float rr = std::clamp(clipRadius, 0.0f, std::min(hw, hh));
+
+    float x0 = x, y0 = y;
+    float x1 = x + w, y1 = y + h;
+
+    GlVertex v0{x0, y0, 0.0f, 0.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr, 0.0f, 2.0f};
+    GlVertex v1{x1, y0, 1.0f, 0.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr, 0.0f, 2.0f};
+    GlVertex v2{x1, y1, 1.0f, 1.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr, 0.0f, 2.0f};
+    GlVertex v3{x0, y1, 0.0f, 1.0f, opacity, opacity, opacity, opacity, cx, cy, hw, hh, rr, 0.0f, 2.0f};
+
+    mBatch.push_back(v0); mBatch.push_back(v1); mBatch.push_back(v2);
+    mBatch.push_back(v0); mBatch.push_back(v2); mBatch.push_back(v3);
+}
+
+void Gles2Renderer::paintNodeGl(DomNode *node,
+                                float baseX,
+                                float baseY,
+                                float baseOpacity,
+                                int stripOffsetY,
+                                int logicalW,
+                                int logicalH,
+                                const ImageResolver &imgResolver) {
+    if (!node || node->style.displayNone || node->tag == "#comment") return;
+    const LayoutBox &box = node->layout;
+    const ComputedStyle &st = node->style;
+    if (box.w <= 0.1f || box.h <= 0.1f || st.opacity <= 0.002f) {
+        if ((node->tag == "image" || node->tag == "img") && imgResolver) {
+            auto it = node->attrs.find("src");
+            if (it != node->attrs.end() && !it->second.empty()) {
+                (void)imgResolver(it->second, node);
+            }
+        }
+        return;
+    }
+
+    float nx = (st.position == PositionType::Fixed) ? box.x : (baseX + box.x);
+    float ny = (st.position == PositionType::Fixed) ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
+    float effOpacity = baseOpacity * st.opacity;
+
+    if (st.backgroundColor.isVisible()) {
+        emitSolidRoundedRect(nx, ny, box.w, box.h, st.borderRadius,
+                             st.backgroundColor.r, st.backgroundColor.g,
+                             st.backgroundColor.b, st.backgroundColor.a * effOpacity);
+    }
+
+    bool doClip = st.overflowHidden || node->isScrollable() ||
+                  (st.borderRadius > 0.5f && (!node->children.empty() || node->tag == "image"));
+    if (doClip) {
+        pushClip(nx, ny, box.w, box.h, st.borderRadius);
+    }
+
+    if (node->tag == "image" || node->tag == "img") {
+        std::string src = node->attrs.count("src") ? node->attrs.at("src") : "";
+        const GlTexEntry *img = resolveImageTex(src, node, imgResolver);
+        if (img && img->w > 0 && img->h > 0) {
+            std::string resize = node->attrs.count("resize") ? node->attrs.at("resize")
+                               : (node->attrs.count("mode") ? node->attrs.at("mode") : "contain");
+            float sx = box.w / static_cast<float>(img->w);
+            float sy = box.h / static_cast<float>(img->h);
+            float dx = 0.0f, dy = 0.0f;
+            if (resize == "cover" || resize == "aspectFill") {
+                float sc = std::max(sx, sy);
+                dx = (box.w - img->w * sc) * 0.5f;
+                dy = (box.h - img->h * sc) * 0.5f;
+                sx = sy = sc;
+            } else if (resize != "stretch" && resize != "scaleToFill") {
+                float sc = std::min(sx, sy);
+                dx = (box.w - img->w * sc) * 0.5f;
+                dy = (box.h - img->h * sc) * 0.5f;
+                sx = sy = sc;
+            }
+            emitTexturedQuad(img->tex,
+                             nx + dx, ny + dy,
+                             img->w * sx, img->h * sy,
+                             nx, ny, box.w, box.h,
+                             st.borderRadius, effOpacity);
+        }
+    } else if (node->tag == "canvas" && node->canvasSurface) {
+        const CanvasTexEntry *ct = resolveCanvasTex(node);
+        if (ct) {
+            emitTexturedQuad(ct->tex, nx, ny, box.w, box.h,
+                             nx, ny, box.w, box.h, st.borderRadius, effOpacity);
+        }
+    } else if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext" ||
+               node->tag == "input" || node->tag == "textarea") {
+        std::string txt;
+        ColorRGBA col = st.color;
+        if (node->tag == "input" || node->tag == "textarea") {
+            txt = node->attrs.count("value") ? node->attrs.at("value") : "";
+            if (txt.empty() && node->attrs.count("placeholder")) {
+                txt = node->attrs.at("placeholder");
+                col = ColorRGBA{0.52f, 0.53f, 0.56f, 1.0f};
+            }
+        } else {
+            txt = node->collectText();
+        }
+        if (!txt.empty()) {
+            bool visible = true;
+            if (!mClipStack.empty()) {
+                const ClipState &cs = mClipStack.back();
+                if (nx + box.w < cs.x0 || nx > cs.x1 || ny + box.h < cs.y0 || ny > cs.y1) {
+                    visible = false;
+                }
+            }
+            if (visible) {
+                const TextTexEntry *tt = resolveTextTex(node, txt, col, logicalW, logicalH);
+                if (tt) {
+                    float sx = std::round(nx);
+                    float sy = std::round(ny);
+                    auto fw = static_cast<float>(tt->w);
+                    auto fh = static_cast<float>(tt->h);
+                    emitTexturedQuad(tt->tex, sx, sy, fw, fh, sx, sy, fw, fh, 0.0f, effOpacity);
+                }
+            }
+        }
+    }
+
+    if (node->tag != "text") {
+        float childX = node->isScrollable() ? (nx - node->scrollX) : nx;
+        float childY = node->isScrollable() ? (ny - node->scrollY) : ny;
+        for (DomNode *ch : node->children) {
+            if (ch->tag == "#text" && node->children.size() > 1) {
+                bool wsOnly = true;
+                for (char c : ch->text) {
+                    if (!std::isspace(static_cast<unsigned char>(c))) { wsOnly = false; break; }
+                }
+                if (wsOnly) continue;
+            }
+            paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH, imgResolver);
+        }
+
+        if (node->isScrollable() && node->layout.contentH > box.h + 4.0f) {
+            float ratio = box.h / node->layout.contentH;
+            float thumbH = std::max(18.0f, box.h * ratio);
+            float maxScroll = node->layout.contentH - box.h;
+            float thumbY = (maxScroll > 0.0f) ? (node->scrollY / maxScroll) * (box.h - thumbH) : 0.0f;
+            emitSolidRoundedRect(nx + box.w - 4.0f, ny + thumbY + 2.0f,
+                                 2.5f, std::max(8.0f, thumbH - 4.0f), 1.25f,
+                                 0.55f, 0.56f, 0.60f, 0.45f * effOpacity);
+        }
+    }
+
+    if (doClip) {
+        popClip();
+    }
+
+    if (st.borderColor.isVisible()) {
+        float bw = std::max({st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth});
+        if (bw > 0.1f) {
+            float ba = st.borderColor.a * effOpacity;
+            if (st.borderTopWidth > 0 && st.borderRightWidth > 0 &&
+                st.borderBottomWidth > 0 && st.borderLeftWidth > 0) {
+                emitRoundedBorder(nx, ny, box.w, box.h, st.borderRadius, bw,
+                                  st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+            } else {
+                if (st.borderTopWidth > 0) {
+                    emitSolidRoundedRect(nx, ny, box.w, st.borderTopWidth, 0.0f,
+                                         st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+                }
+                if (st.borderBottomWidth > 0) {
+                    emitSolidRoundedRect(nx, ny + box.h - st.borderBottomWidth, box.w, st.borderBottomWidth, 0.0f,
+                                         st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+                }
+                if (st.borderLeftWidth > 0) {
+                    emitSolidRoundedRect(nx, ny, st.borderLeftWidth, box.h, 0.0f,
+                                         st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+                }
+                if (st.borderRightWidth > 0) {
+                    emitSolidRoundedRect(nx + box.w - st.borderRightWidth, ny, st.borderRightWidth, box.h, 0.0f,
+                                         st.borderColor.r, st.borderColor.g, st.borderColor.b, ba);
+                }
+            }
+        }
+    }
+}
+
+void Gles2Renderer::renderTargetPass(int targetW,
+                                     int targetH,
+                                     int offsetY,
+                                     DomNode *root,
+                                     int logicalW,
+                                     int logicalH,
+                                     cairo_t *measureCr,
+                                     const ImageResolver &imgResolver,
+                                     bool hasModalOverlay,
+                                     const std::string &modalOverlaySignature,
+                                     const OverlayPainter &modalPainter,
+                                     const std::string &toastText,
+                                     const OverlayPainter &toastPainter) {
+    ++mFrameSeq;
+    mActiveTargetH = targetH;
+    mBatch.clear();
+    mClipStack.clear();
+
+    glViewport(0, 0, targetW, targetH);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    // Full-frame pure-black tile clear on Mali-G52 TBDR (avoids loading prior frame from DDR)
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(mProgram);
+    glUniform2f(mUniScreenSize, static_cast<float>(targetW), static_cast<float>(targetH));
+    glUniform1i(mUniTex, 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    mBoundTex = mWhiteTex;
+    glBindTexture(GL_TEXTURE_2D, mWhiteTex);
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_SCISSOR_TEST);
+
+    pushClip(0.0f, static_cast<float>(offsetY),
+             static_cast<float>(logicalW), static_cast<float>(logicalH), 0.0f);
+
+    if (hasModalOverlay) {
+        if (!mModalOverlayTex || mModalOverlaySig != modalOverlaySignature ||
+            mModalOverlayW != logicalW || mModalOverlayH != logicalH) {
+            cairo_surface_t *ov = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, logicalW, logicalH);
+            cairo_t *cr = cairo_create(ov);
+            if (modalPainter) modalPainter(cr);
+            cairo_destroy(cr);
+            mModalOverlayTex = uploadCairoSurface(ov, mModalOverlayTex, &mModalOverlayW, &mModalOverlayH);
+            cairo_surface_destroy(ov);
+            mModalOverlaySig = modalOverlaySignature;
+        }
+        if (mModalOverlayTex) {
+            emitTexturedQuad(mModalOverlayTex,
+                             0.0f, static_cast<float>(offsetY),
+                             static_cast<float>(logicalW), static_cast<float>(logicalH),
+                             0.0f, static_cast<float>(offsetY),
+                             static_cast<float>(logicalW), static_cast<float>(logicalH),
+                             0.0f, 1.0f);
+        }
+    } else if (root) {
+        computeFlexLayout(root, static_cast<float>(logicalW), static_cast<float>(logicalH), measureCr);
+        paintNodeGl(root, 0.0f, static_cast<float>(offsetY), 1.0f,
+                    offsetY, logicalW, logicalH, imgResolver);
+    }
+
+    if (!toastText.empty()) {
+        if (!mToastOverlayTex || mToastOverlaySig != toastText ||
+            mToastOverlayW != logicalW || mToastOverlayH != logicalH) {
+            cairo_surface_t *ts = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, logicalW, logicalH);
+            cairo_t *cr = cairo_create(ts);
+            if (toastPainter) toastPainter(cr);
+            cairo_destroy(cr);
+            mToastOverlayTex = uploadCairoSurface(ts, mToastOverlayTex, &mToastOverlayW, &mToastOverlayH);
+            cairo_surface_destroy(ts);
+            mToastOverlaySig = toastText;
+        }
+        if (mToastOverlayTex) {
+            emitTexturedQuad(mToastOverlayTex,
+                             0.0f, static_cast<float>(offsetY),
+                             static_cast<float>(logicalW), static_cast<float>(logicalH),
+                             0.0f, static_cast<float>(offsetY),
+                             static_cast<float>(logicalW), static_cast<float>(logicalH),
+                             0.0f, 1.0f);
+        }
+    }
+
+    popClip();
+    flushBatch();
+    glDisable(GL_SCISSOR_TEST);
+}
+
+void Gles2Renderer::renderAndPresent(DomNode *root,
+                                     bool stripMode,
+                                     int logicalW,
+                                     int logicalH,
+                                     int offsetY,
+                                     cairo_t *measureCr,
+                                     const ImageResolver &imgResolver,
+                                     bool hasModalOverlay,
+                                     const std::string &modalOverlaySignature,
+                                     const OverlayPainter &modalPainter,
+                                     const std::string &toastText,
+                                     const OverlayPainter &toastPainter) {
+    if (!mReady) return;
+    int64_t t0 = monotonicUs();
+
+    EGLDisplay edpy = static_cast<EGLDisplay>(mEglDisplay);
+    EGLSurface esurf = static_cast<EGLSurface>(mEglSurface);
+    EGLContext ectx = static_cast<EGLContext>(mEglContext);
+    eglMakeCurrent(edpy, esurf, esurf, ectx);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    renderTargetPass(mBufW, mBufH, stripMode ? offsetY : 0, root,
+                     logicalW, logicalH, measureCr, imgResolver,
+                     hasModalOverlay, modalOverlaySignature, modalPainter,
+                     toastText, toastPainter);
+
+    eglSwapBuffers(edpy, esurf);
+    mLastFrameUs = monotonicUs() - t0;
+}
+
+bool Gles2Renderer::captureViewportPng(const std::string &outPath,
+                                       DomNode *root,
+                                       int logicalW,
+                                       int logicalH,
+                                       cairo_t *measureCr,
+                                       const ImageResolver &imgResolver,
+                                       bool hasModalOverlay,
+                                       const std::string &modalOverlaySignature,
+                                       const OverlayPainter &modalPainter,
+                                       const std::string &toastText,
+                                       const OverlayPainter &toastPainter) {
+    if (!mReady || logicalW <= 0 || logicalH <= 0) return false;
+
+    EGLDisplay edpy = static_cast<EGLDisplay>(mEglDisplay);
+    EGLSurface esurf = static_cast<EGLSurface>(mEglSurface);
+    EGLContext ectx = static_cast<EGLContext>(mEglContext);
+    eglMakeCurrent(edpy, esurf, esurf, ectx);
+
+    GLuint fbo = 0, colorTex = 0;
+    glGenTextures(1, &colorTex);
+    glBindTexture(GL_TEXTURE_2D, colorTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, logicalW, logicalH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &colorTex);
+        return false;
+    }
+
+    renderTargetPass(logicalW, logicalH, 0, root,
+                     logicalW, logicalH, measureCr, imgResolver,
+                     hasModalOverlay, modalOverlaySignature, modalPainter,
+                     toastText, toastPainter);
+
+    std::vector<uint8_t> rgba(static_cast<size_t>(logicalW) * static_cast<size_t>(logicalH) * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, logicalW, logicalH, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &colorTex);
+
+    cairo_surface_t *cap = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, logicalW, logicalH);
+    unsigned char *dst = cairo_image_surface_get_data(cap);
+    int stride = cairo_image_surface_get_stride(cap);
+    for (int y = 0; y < logicalH; ++y) {
+        const uint8_t *srcRow = rgba.data() + static_cast<size_t>(logicalH - 1 - y) * logicalW * 4;
+        auto *dstRow = reinterpret_cast<uint32_t *>(dst + static_cast<size_t>(y) * stride);
+        for (int x = 0; x < logicalW; ++x) {
+            uint8_t r = srcRow[x * 4 + 0];
+            uint8_t g = srcRow[x * 4 + 1];
+            uint8_t b = srcRow[x * 4 + 2];
+            dstRow[x] = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) |
+                        (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+        }
+    }
+    cairo_surface_mark_dirty(cap);
+    cairo_status_t st = cairo_surface_write_to_png(cap, outPath.c_str());
+    cairo_surface_destroy(cap);
+    return st == CAIRO_STATUS_SUCCESS;
+}
+
+} // namespace openfalcon

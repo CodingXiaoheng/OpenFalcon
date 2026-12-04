@@ -35,6 +35,9 @@ public:
     // Input dispatch from WlCairoWindow
     void onTouch(TouchPhase phase, float lx, float ly);
 
+    // Post-render image load/error & viewport appear/disappear event dispatch
+    void flushPostRenderEvents();
+
     // Hardware key navigation: returns true if consumed by JS or page stack back
     bool dispatchNavigateBack();
     void dispatchHardwareKey(const std::string &keyName, int action);
@@ -49,7 +52,7 @@ public:
 private:
     DomNode *hitTest(DomNode *node, float px, float py, float offsetX, float offsetY);
     DomNode *findScrollableAncestor(DomNode *node);
-    void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble);
+    void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj = JS_UNDEFINED);
 
     WlCairoWindow *mWindow = nullptr;
     JSContext *mCtx = nullptr;
