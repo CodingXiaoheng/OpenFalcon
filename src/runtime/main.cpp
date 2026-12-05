@@ -253,9 +253,11 @@ public:
                 [this](bool ok, const std::string &resp) {
                     if (!ok) {
                         std::string err = jsonExtractFieldStr(resp, "error");
-                        std::lock_guard<std::mutex> lk(mControlMutex);
-                        mPendingAidEvents.emplace_back("__toast__",
-                            err.empty() ? "语音服务 openpen-aid 未就绪" : ("语音不可用: " + err));
+                        {
+                            std::lock_guard<std::mutex> lk(mControlMutex);
+                            mPendingAidEvents.emplace_back("__toast__",
+                                err.empty() ? "语音服务 openpen-aid 未就绪" : ("语音不可用: " + err));
+                        }
                         wakeMainLooper();
                     }
                 });
@@ -387,6 +389,9 @@ public:
                 }
                 if (mPowerMgr) mPowerMgr->setDomBridge(mSession->domBridge.get());
                 mSession->domBridge->setForeground(true);
+                if (mSession->hasNativeJsapi) {
+                    mLastNativePluginAppId = mCurrentAppId;
+                }
 
                 JQuick::notifyAppLifecycle(JQuick::LifecycleOnShow, mCurrentAppId);
                 mSession->domBridge->dispatchLifecycleAppShow(true);
@@ -489,7 +494,10 @@ public:
         // Register built-in OpenPenOS system JSAPIs + app's native libs/libjsapi_*.so plugins
         JQuick::clearCModuleLoaders();
         openfalcon::registerAllSystemJsapis(&mWindow, &mPkgMgr, mPowerMgr.get(), makeSessionHooks());
-        loadAppNativeLibraries(workspaceDir + "/libs");
+        mSession->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
+        if (mSession->hasNativeJsapi) {
+            mLastNativePluginAppId = appId;
+        }
         mSession->domBridge->setCModuleLoaders(JQuick::snapshotCModuleLoaders());
 
         JQuick::notifyAppLifecycle(JQuick::LifecycleOnCreate, appId);
@@ -499,9 +507,11 @@ public:
         mSession->domBridge->attachContext(mCtx, mVueRuntimeJs, appId, workspaceDir, dataDir);
 
         // Boot app entry
+        bool bootExc = false;
         std::string bootCall = "__of_boot_app('" + jsonEscapeStr(entryPage.empty() ? "index" : entryPage) + "');";
         JSValue r = JS_Eval(mCtx, bootCall.c_str(), bootCall.size(), "<boot>", JS_EVAL_TYPE_GLOBAL);
         if (JS_IsException(r)) {
+            bootExc = true;
             JSValue exc = JS_GetException(mCtx);
             const char *es = JS_ToCString(mCtx, exc);
             fprintf(stderr, "[OpenFalcon] Boot exception: %s\n", es ? es : "?");
@@ -510,6 +520,15 @@ public:
         }
         JS_FreeValue(mCtx, r);
         drainAllLoopersAndJobs();
+        if (mSession && mCtx) {
+            JSValue g = JS_GetGlobalObject(mCtx);
+            JSValue bf = JS_GetPropertyStr(mCtx, g, "__of_boot_failed");
+            if (bootExc || JS_ToBool(mCtx, bf) > 0) {
+                mSession->bootFailed = true;
+            }
+            JS_FreeValue(mCtx, bf);
+            JS_FreeValue(mCtx, g);
+        }
         mWindow.markDirty();
         fprintf(stderr, "[OpenFalcon] Launched '%s' (page='%s') from %s\n",
                 appId.c_str(), entryPage.c_str(), workspaceDir.c_str());
@@ -636,7 +655,57 @@ private:
         int64_t lastActiveMs = 0;
         int reapAttempts = 0;
         int64_t nextReapMs = 0;
+        bool hasNativeJsapi = false;
+        bool bootFailed = false;
     };
+
+    static bool isProcessAlsaPlaybackRunning() {
+        const pid_t selfPid = getpid();
+        for (const char *p : {"/proc/asound/card0/pcm0p/sub0/status",
+                              "/proc/asound/card1/pcm0p/sub0/status"}) {
+            std::ifstream ifs(p);
+            if (!ifs) continue;
+            bool running = false;
+            pid_t ownerPid = -1;
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (line.find("state:") != std::string::npos &&
+                    line.find("RUNNING") != std::string::npos) {
+                    running = true;
+                } else if (line.find("owner_pid") != std::string::npos) {
+                    size_t col = line.find(':');
+                    if (col != std::string::npos) {
+                        ownerPid = static_cast<pid_t>(std::atoi(line.c_str() + col + 1));
+                    }
+                }
+            }
+            if (running && (ownerPid <= 0 || ownerPid == selfPid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool hasLiveSession(const std::string &appId) const {
+        if (appId.empty()) return false;
+        if (mSession && mSession->appId == appId) return true;
+        for (const auto &bg : mBackgroundSessions) {
+            if (bg && bg->appId == appId) return true;
+        }
+        return false;
+    }
+
+    bool isAppPlayingAudio(const std::string &appId) const {
+        if (appId.empty() || appId == "openpen-home") return false;
+        auto st = openfalcon::AudioPlayerEngine::instance().status();
+        if (st.playing) {
+            return st.appId == appId;
+        }
+        if (appId == mLastNativePluginAppId && hasLiveSession(appId)) {
+            return isProcessAlsaPlaybackRunning();
+        }
+        return false;
+    }
 
     openfalcon::DomBridge *activeDom() const {
         return mSession ? mSession->domBridge.get() : nullptr;
@@ -646,13 +715,12 @@ private:
         openfalcon::SystemSessionHooks hooks;
         hooks.listRunningApps = [this]() {
             std::vector<openfalcon::RunningAppStatus> out;
-            auto &audio = openfalcon::AudioPlayerEngine::instance();
             if (mSession && !mSession->appId.empty()) {
-                out.push_back({mSession->appId, true, audio.isPlayingForApp(mSession->appId)});
+                out.push_back({mSession->appId, true, isAppPlayingAudio(mSession->appId)});
             }
             for (auto it = mBackgroundSessions.rbegin(); it != mBackgroundSessions.rend(); ++it) {
                 if (*it && !(*it)->appId.empty()) {
-                    out.push_back({(*it)->appId, false, audio.isPlayingForApp((*it)->appId)});
+                    out.push_back({(*it)->appId, false, isAppPlayingAudio((*it)->appId)});
                 }
             }
             return out;
@@ -676,10 +744,12 @@ private:
             }
         }
         if (mSession && mSession->appId == targetAppId) {
-            std::lock_guard<std::mutex> lk(mControlMutex);
-            mPendingLaunchApp = "openpen-home";
-            mPendingLaunchPage = "index";
-            mPendingForceCloseCurrent = true;
+            {
+                std::lock_guard<std::mutex> lk(mControlMutex);
+                mPendingLaunchApp = "openpen-home";
+                mPendingLaunchPage = "index";
+                mPendingForceCloseCurrent = true;
+            }
             wakeMainLooper();
             return true;
         }
@@ -1008,7 +1078,7 @@ private:
         JS_FreeValue(mCtx, global);
 
         if (wantClose) {
-            bool keepInBg = openfalcon::AudioPlayerEngine::instance().isPlayingForApp(mCurrentAppId);
+            bool keepInBg = isAppPlayingAudio(mCurrentAppId);
             launchApp("openpen-home", "index", /*forceCloseCurrent=*/!keepInBg);
             return;
         }
@@ -1019,6 +1089,14 @@ private:
 
     void suspendCurrentSession() {
         if (!mSession) return;
+        if (!mSession->domBridge || !mSession->domBridge->activeRoot() || mSession->bootFailed) {
+            fprintf(stderr, "[OpenFalcon] Not suspending broken/unmounted session '%s'\n",
+                    mSession->appId.c_str());
+            destroySession(std::move(mSession));
+            mRt = nullptr;
+            mCtx = nullptr;
+            return;
+        }
         if (mWindow.isImeActive()) mWindow.closeIme("", false);
         if (mPowerMgr && mPowerMgr->domBridge() == mSession->domBridge.get()) {
             mPowerMgr->setDomBridge(nullptr);
@@ -1041,7 +1119,6 @@ private:
 
     void pruneBackgroundSessions() {
         const size_t kMaxIdleMiniApps = 2;
-        auto &audio = openfalcon::AudioPlayerEngine::instance();
         for (;;) {
             size_t idleCount = 0;
             size_t oldestIdleIdx = mBackgroundSessions.size();
@@ -1049,7 +1126,7 @@ private:
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
                 if (s->appId == "openpen-home") continue;
-                if (audio.isPlayingForApp(s->appId)) continue;
+                if (isAppPlayingAudio(s->appId)) continue;
                 ++idleCount;
                 if (oldestIdleIdx == mBackgroundSessions.size()) {
                     oldestIdleIdx = i;
@@ -1072,6 +1149,9 @@ private:
         }
         if (!s->appId.empty()) {
             openfalcon::AudioPlayerEngine::instance().stopForApp(s->appId);
+            if (mLastNativePluginAppId == s->appId) {
+                mLastNativePluginAppId.clear();
+            }
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnHide, s->appId);
             JQuick::notifyAppLifecycle(JQuick::LifecycleOnDestroy, s->appId);
         }
@@ -1149,11 +1229,35 @@ private:
         return nextWakeMs;
     }
 
-    void loadAppNativeLibraries(const std::string &libsDir) {
+    static bool isSystemCoreHelperLib(const std::string &fn) {
+        static const char *const kSkipPrefixes[] = {
+            "libc.so", "libm.so", "libdl.so", "libpthread.so", "librt.so",
+            "libstdc++.so", "libgcc_s.so", "libcurl.so", "libsqlite3.so", "libz.so"
+        };
+        for (const char *pfx : kSkipPrefixes) {
+            if (fn.rfind(pfx, 0) == 0) return true;
+        }
+        return false;
+    }
+
+    bool loadAppNativeLibraries(const std::string &libsDir) {
         std::vector<std::string> searchDirs;
 #if defined(__aarch64__)
         searchDirs.push_back(libsDir + "/arm64");
         searchDirs.push_back(libsDir + "/arm64-v8a");
+        if (DIR *ld = opendir(libsDir.c_str())) {
+            std::vector<std::string> extraArmDirs;
+            struct dirent *ent;
+            while ((ent = readdir(ld)) != nullptr) {
+                std::string dn = ent->d_name;
+                if (dn.rfind("arm64-", 0) == 0 && dn != "arm64-v8a") {
+                    extraArmDirs.push_back(libsDir + "/" + dn);
+                }
+            }
+            closedir(ld);
+            std::sort(extraArmDirs.begin(), extraArmDirs.end());
+            searchDirs.insert(searchDirs.end(), extraArmDirs.begin(), extraArmDirs.end());
+        }
 #endif
         searchDirs.push_back(libsDir);
 
@@ -1179,21 +1283,37 @@ private:
                 std::string fullPath = dirPath + "/" + fn;
                 if (fn.rfind("libjsapi_", 0) == 0) {
                     jsapiPlugins.push_back(fullPath);
-                } else {
+                } else if (!isSystemCoreHelperLib(fn)) {
                     helperLibs.push_back(fullPath);
                 }
             }
         }
 
-        // Preload bundled dependency .so files (e.g. libs/libcurl.so, libs/libsqlite3.so) with RTLD_GLOBAL
-        for (const auto &hl : helperLibs) {
-            if (!dlopen(hl.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
-                fprintf(stderr, "[OpenFalcon] Helper lib note (%s): %s\n", hl.c_str(), dlerror());
+        // Load libjsapi_*.so plugins first so system libraries (libcurl.so.4, libsqlite3.so.0)
+        // satisfy DT_NEEDED cleanly without RTLD_GLOBAL symbol interposition across apps.
+        bool loadedAnyPlugin = false;
+        std::vector<std::string> failedPlugins;
+        for (const auto &pl : jsapiPlugins) {
+            if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
+                loadedAnyPlugin = true;
+            } else {
+                failedPlugins.push_back(pl);
             }
         }
-        for (const auto &pl : jsapiPlugins) {
-            JQuick::loadNativeJsapiPlugin(pl.c_str());
+
+        if (!failedPlugins.empty() && !helperLibs.empty()) {
+            for (const auto &hl : helperLibs) {
+                if (!dlopen(hl.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+                    fprintf(stderr, "[OpenFalcon] Helper lib note (%s): %s\n", hl.c_str(), dlerror());
+                }
+            }
+            for (const auto &pl : failedPlugins) {
+                if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
+                    loadedAnyPlugin = true;
+                }
+            }
         }
+        return loadedAnyPlugin;
     }
 
     std::string handleControlCommand(const std::string & /*method*/, const std::string &uri, const std::string &body) {
@@ -1377,7 +1497,16 @@ private:
                 }
                 long rssKb = rssPages * (sysconf(_SC_PAGESIZE) / 1024);
                 openfalcon::PenGripHand grip = mWindow.gripHand();
+                std::string audioApp;
+                bool audioPlaying = false;
                 auto audioSt = openfalcon::AudioPlayerEngine::instance().status();
+                if (audioSt.playing) {
+                    audioPlaying = true;
+                    audioApp = audioSt.appId;
+                } else if (!mLastNativePluginAppId.empty() && isAppPlayingAudio(mLastNativePluginAppId)) {
+                    audioPlaying = true;
+                    audioApp = mLastNativePluginAppId;
+                }
                 char buf[1024];
                 snprintf(buf, sizeof(buf),
                          "{\"ret\":0,\"code\":0,\"activeApp\":\"%s\",\"backgroundSessionCount\":%zu,"
@@ -1388,8 +1517,8 @@ private:
                          "\"gripHand\":\"%s\",\"screenRotation\":%d,\"ocrStitchDirection\":\"%s\"}",
                          jsonEscapeStr(mCurrentAppId).c_str(),
                          mBackgroundSessions.size(),
-                         audioSt.playing ? "true" : "false",
-                         jsonEscapeStr(audioSt.appId).c_str(),
+                         audioPlaying ? "true" : "false",
+                         jsonEscapeStr(audioApp).c_str(),
                          rssKb,
                          static_cast<long long>(mu.malloc_size),
                          static_cast<long long>(mu.memory_used_size),
@@ -1497,6 +1626,121 @@ private:
             return cmod(ctx, module_name);
         }
 
+        if (module_name && strcmp(module_name, "events") == 0) {
+            static const char kEventsModuleJs[] = R"JS(
+export function EventEmitter() {
+  this._events = Object.create(null);
+}
+EventEmitter.prototype.on = function(type, fn) {
+  if (typeof fn !== "function") return this;
+  (this._events[type] || (this._events[type] = [])).push(fn);
+  return this;
+};
+EventEmitter.prototype.addListener = EventEmitter.prototype.on;
+EventEmitter.prototype.once = function(type, fn) {
+  if (typeof fn !== "function") return this;
+  var self = this;
+  function wrap() {
+    self.off(type, wrap);
+    fn.apply(this, arguments);
+  }
+  wrap._orig = fn;
+  return this.on(type, wrap);
+};
+EventEmitter.prototype.off = function(type, fn) {
+  var list = this._events[type];
+  if (!list) return this;
+  this._events[type] = list.filter(function(f) { return f !== fn && f._orig !== fn; });
+  return this;
+};
+EventEmitter.prototype.removeListener = EventEmitter.prototype.off;
+EventEmitter.prototype.removeAllListeners = function(type) {
+  if (type === undefined) this._events = Object.create(null);
+  else delete this._events[type];
+  return this;
+};
+EventEmitter.prototype.listeners = function(type) {
+  return (this._events[type] || []).slice();
+};
+EventEmitter.prototype.listenerCount = function(type) {
+  return (this._events[type] || []).length;
+};
+EventEmitter.prototype.emit = function(type) {
+  var list = this._events[type];
+  if (!list || !list.length) return false;
+  var args = Array.prototype.slice.call(arguments, 1);
+  var snap = list.slice();
+  for (var i = 0; i < snap.length; i++) snap[i].apply(this, args);
+  return true;
+};
+export default EventEmitter;
+)JS";
+            JSValue funcVal = JS_Eval(ctx, kEventsModuleJs, sizeof(kEventsModuleJs) - 1,
+                                      "events", JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+            if (JS_IsException(funcVal)) return nullptr;
+            auto *m = static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(funcVal));
+            JS_FreeValue(ctx, funcVal);
+            return m;
+        }
+
+        if (module_name && strcmp(module_name, "util") == 0) {
+            static const char kUtilModuleJs[] = R"JS(
+export function inherits(ctor, superCtor) {
+  if (ctor && superCtor) {
+    ctor.super_ = superCtor;
+    Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+  }
+}
+export function format(fmt) {
+  var args = Array.prototype.slice.call(arguments, 1);
+  if (typeof fmt !== "string") {
+    return Array.prototype.map.call(arguments, function(a) {
+      return typeof a === "string" ? a : inspect(a);
+    }).join(" ");
+  }
+  var i = 0;
+  var out = fmt.replace(/%[sdjifO%]/g, function(tok) {
+    if (tok === "%%") return "%";
+    if (i >= args.length) return tok;
+    var v = args[i++];
+    if (tok === "%s") return String(v);
+    if (tok === "%d" || tok === "%i") return String(parseInt(v, 10));
+    if (tok === "%f") return String(parseFloat(v));
+    try { return JSON.stringify(v); } catch (_) { return String(v); }
+  });
+  while (i < args.length) out += " " + inspect(args[i++]);
+  return out;
+}
+export function inspect(v) {
+  if (typeof v === "string") return JSON.stringify(v);
+  if (v && typeof v === "object") {
+    try { return JSON.stringify(v); } catch (_) {}
+  }
+  return String(v);
+}
+export function promisify(fn) {
+  return function() {
+    var args = Array.prototype.slice.call(arguments);
+    var self = this;
+    return new Promise(function(resolve, reject) {
+      args.push(function(err, res) {
+        if (err) reject(err);
+        else resolve(res);
+      });
+      fn.apply(self, args);
+    });
+  };
+}
+export default { inherits: inherits, format: format, inspect: inspect, promisify: promisify };
+)JS";
+            JSValue funcVal = JS_Eval(ctx, kUtilModuleJs, sizeof(kUtilModuleJs) - 1,
+                                      "util", JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+            if (JS_IsException(funcVal)) return nullptr;
+            auto *m = static_cast<JSModuleDef *>(JS_VALUE_GET_PTR(funcVal));
+            JS_FreeValue(ctx, funcVal);
+            return m;
+        }
+
         std::string rel = module_name ? module_name : "";
         while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
         if (rel.rfind("./", 0) == 0) rel.erase(0, 2);
@@ -1570,6 +1814,7 @@ private:
 
     std::string mCurrentAppId;
     std::string mCurrentWorkspace;
+    std::string mLastNativePluginAppId;
 
     std::mutex mControlMutex;
     JQuick::sp<JQuick::Looper> mActiveLooper;

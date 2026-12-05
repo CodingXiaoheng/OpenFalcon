@@ -7,12 +7,21 @@ namespace openfalcon {
 static const char *const kPreVueBootstrapJs = R"JS(
 (function(g) {
   g.global = g;
-  g.window = g;
+  Object.defineProperty(g, "window", {
+    get: function() { return g; },
+    set: function() {},
+    configurable: false,
+    enumerable: true
+  });
   g.self = g;
 
-  if (!g.process) {
-    g.process = { env: { NODE_ENV: "production" }, nextTick: function(fn) { Promise.resolve().then(fn); } };
-  }
+  var _proc = g.process || { env: { NODE_ENV: "production" }, nextTick: function(fn) { Promise.resolve().then(fn); } };
+  Object.defineProperty(g, "process", {
+    get: function() { return _proc; },
+    set: function() {},
+    configurable: false,
+    enumerable: true
+  });
   if (!g.navigator) {
     g.navigator = { userAgent: "OpenFalcon/1.0 (Linux; aarch64; X3S)", language: "zh-CN", platform: "Linux aarch64" };
   }
@@ -482,6 +491,50 @@ static const char *const kPreVueBootstrapJs = R"JS(
     }
   };
   DomNodeJS.prototype.blur = function() {};
+  DomNodeJS.prototype.getCursorPosition = function() {
+    var val = String((this._attrs && this._attrs.value) || "");
+    if (typeof this._cursorPos !== "number") return val.length;
+    return Math.max(0, Math.min(val.length, this._cursorPos));
+  };
+  DomNodeJS.prototype.setCursorPosition = function(pos) {
+    var val = String((this._attrs && this._attrs.value) || "");
+    var n = Number(pos);
+    this._cursorPos = isNaN(n) ? val.length : Math.max(0, Math.min(val.length, Math.floor(n)));
+    return this._cursorPos;
+  };
+  function updateInputValueAndNotify(node, nextVal, nextCursor) {
+    if (!node._attrs) node._attrs = {};
+    node._attrs.value = nextVal;
+    node._cursorPos = Math.max(0, Math.min(nextVal.length, nextCursor));
+    __of_set_attr(node._nid, "value", nextVal);
+    if (node._listeners && node._listeners.input) {
+      __of_dispatch_dom_event(node._nid, "input", 0, 0, false, { value: nextVal, detail: { value: nextVal } });
+    }
+  }
+  DomNodeJS.prototype.appendText = function(txt) {
+    var s = String(txt == null ? "" : txt);
+    var cur = String((this._attrs && this._attrs.value) || "");
+    var pos = this.getCursorPosition();
+    var next = cur.slice(0, pos) + s + cur.slice(pos);
+    updateInputValueAndNotify(this, next, pos + s.length);
+  };
+  DomNodeJS.prototype.popBack = function() {
+    var cur = String((this._attrs && this._attrs.value) || "");
+    var pos = this.getCursorPosition();
+    if (pos <= 0) return;
+    var next = cur.slice(0, pos - 1) + cur.slice(pos);
+    updateInputValueAndNotify(this, next, pos - 1);
+  };
+  DomNodeJS.prototype.commitText = function(txt) {
+    var s = String(txt == null ? "" : txt);
+    updateInputValueAndNotify(this, s, s.length);
+  };
+  DomNodeJS.prototype.commitComplete = function() {
+    var val = String((this._attrs && this._attrs.value) || "");
+    if (this._listeners && this._listeners.change) {
+      __of_dispatch_dom_event(this._nid, "change", 0, 0, false, { value: val, detail: { value: val } });
+    }
+  };
   DomNodeJS.prototype.resetLoadmore = function() {
     __of_set_attr(this._nid, "__resetLoadmore", "1");
   };
@@ -596,7 +649,8 @@ static const char *const kPostVueBootstrapJs = R"JS(
   var kReserved = {
     div:1, text:1, image:1, img:1, scroller:1, list:1, cell:1, header:1,
     textarea:1, input:1, richtext:1, canvas:1, span:1, p:1, a:1, button:1,
-    switch:1, slider:1, indicator:1, loading:1, refresh:1, waterfall:1
+    switch:1, slider:1, seekbar:1, modal:1, qrcode:1, hole:1, "image-frame":1, lottie:1,
+    indicator:1, loading:1, refresh:1, waterfall:1
   };
   Vue.config.isReservedTag = function(tag) {
     return !!kReserved[String(tag || "").toLowerCase()];
@@ -766,11 +820,55 @@ static const char *const kPostVueBootstrapJs = R"JS(
       if (typeof opts === "function") opts(res);
       else if (typeof cb === "function") cb(res);
       return Promise.resolve(res);
+    },
+    getStorageKeys: function(opts, cb) {
+      var keys = __of_storage_keys();
+      var res = { success: true, code: 0, data: keys, keys: keys };
+      if (opts && typeof opts.success === "function") opts.success(res);
+      if (opts && typeof opts.complete === "function") opts.complete(res);
+      if (typeof opts === "function") opts(res);
+      else if (typeof cb === "function") cb(res);
+      return Promise.resolve(res);
     }
   };
   g.localStorage = storageApi;
 
   // FalconBaseApp & FalconBasePage
+  var nextPageId = 1;
+  function makeNativePage() {
+    var np = {
+      _supportBack: true,
+      _listeners: {},
+      setSupportTopPanel: function() {},
+      setSupportBack: function(b) { this._supportBack = b !== false; },
+      on: function(evt, fn) {
+        if (!evt || typeof fn !== "function") return;
+        if (!this._listeners[evt]) this._listeners[evt] = [];
+        this._listeners[evt].push(fn);
+      },
+      off: function(evt, fn) {
+        var a = this._listeners[evt];
+        if (!a) return;
+        if (!fn) { delete this._listeners[evt]; return; }
+        var i = a.indexOf(fn);
+        if (i >= 0) a.splice(i, 1);
+      },
+      emit: function(evt, payload) {
+        var a = this._listeners[evt];
+        if (!a) return false;
+        var handled = false;
+        var c = a.slice();
+        for (var i = 0; i < c.length; i++) {
+          try {
+            if (c[i](payload) === true) handled = true;
+          } catch (e) { g.console.error("$npage listener err:", e); }
+        }
+        return handled;
+      }
+    };
+    return np;
+  }
+
   function FalconApp() {
     this.$options = {};
   }
@@ -780,7 +878,13 @@ static const char *const kPostVueBootstrapJs = R"JS(
   FalconApp.prototype.onDestroy = function() {};
   FalconApp.prototype.setBasePage = function(cls) { if (typeof cls === "function") $falcon.Page = cls; };
   FalconApp.prototype.useDefaultBasePageClass = function(cls) { if (typeof cls === "function") $falcon.Page = cls; };
-  FalconApp.prototype.setViewPort = function(_vp) {};
+  FalconApp.prototype.setViewPort = function(vp) {
+    var w = (typeof vp === "number") ? vp : (vp && typeof vp === "object" ? Number(vp.width) : 0);
+    if (w > 0 && !isNaN(w)) {
+      g.__of_viewportWidth = w;
+      if (typeof __of_set_viewport === "function") __of_set_viewport(w);
+    }
+  };
   FalconApp.prototype.finish = function() { $falcon.finish(); };
   FalconApp.prototype.closeApp = function() { $falcon.closeApp(); };
 
@@ -794,11 +898,12 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
     this.loadOptions = this.options;
     this.$options = this.options;
+    this.$pageId = nextPageId++;
     this.pageName = "";
     this.$pageName = "";
     this.$vm = null;
     this.$root = {};
-    this.$npage = { setSupportTopPanel: function() {} };
+    this.$npage = makeNativePage();
     this.$dom = domModuleApi;
     this._rootContainer = null;
     this._listeners = {};
@@ -853,7 +958,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
     getComponentRect: function(ref, cb) {
       var rect;
       if (ref === "viewport") {
-        rect = { x: 0, y: 0, left: 0, top: 0, width: 800, height: 254, right: 800, bottom: 254 };
+        var vw = g.__of_viewportWidth || 800;
+        var vh = Math.round(254 * vw / 800);
+        rect = { x: 0, y: 0, left: 0, top: 0, width: vw, height: vh, right: vw, bottom: vh };
       } else {
         var el = unwrapDomRef(ref);
         if (!el) {
@@ -1005,7 +1112,8 @@ static const char *const kPostVueBootstrapJs = R"JS(
     pageInst.options = pageOpts;
     pageInst.loadOptions = pageOpts;
     pageInst.$options = pageOpts;
-    if (!pageInst.$npage) pageInst.$npage = { setSupportTopPanel: function() {} };
+    if (!pageInst.$pageId) pageInst.$pageId = nextPageId++;
+    if (!pageInst.$npage || typeof pageInst.$npage.on !== "function") pageInst.$npage = makeNativePage();
     if (!pageInst.$dom) pageInst.$dom = domModuleApi;
     pageInst.$app = appInstance;
 
@@ -1013,8 +1121,8 @@ static const char *const kPostVueBootstrapJs = R"JS(
     try { pageInst.onLoad(pageOpts); } catch (e) { g.console.error("onLoad err:", e); }
 
     var rootWrap = g.document.createElement("div");
-    rootWrap.style.width = "800px";
-    rootWrap.style.height = "254px";
+    rootWrap.style.width = "100vw";
+    rootWrap.style.height = "100vh";
     rootWrap.style.backgroundColor = "#000000";
     var mountEl = g.document.createElement("div");
     rootWrap.appendChild(mountEl);
@@ -1081,9 +1189,34 @@ static const char *const kPostVueBootstrapJs = R"JS(
     return __of_require_jsapi(n);
   };
 
+  function ServiceProvider() {}
+
+  function closePageAtIndex(idx) {
+    if (idx < 0 || idx >= pageStack.length) return false;
+    var isTop = (idx === pageStack.length - 1);
+    if (pageStack.length === 1) {
+      __of_exit_app();
+      return true;
+    }
+    var p = pageStack.splice(idx, 1)[0];
+    if (isTop) callPageHide(p);
+    callPageUnload(p);
+    try { if (p.$vm) p.$vm.$destroy(); } catch (_) {}
+    if (isTop && pageStack.length) {
+      var prev = pageStack[pageStack.length - 1];
+      if (prev && prev._rootContainer) {
+        __of_set_active_root(prev._rootContainer._nid);
+        callPageShow(prev);
+      }
+    }
+    return true;
+  }
+
   var $falcon = {
     App: FalconApp,
     Page: FalconPage,
+    ServiceProvider: ServiceProvider,
+    get $app() { return appInstance; },
     setBasePage: function(cls) {
       if (typeof cls === "function") $falcon.Page = cls;
     },
@@ -1095,6 +1228,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     eventMap: eventMap,
     storage: storageApi,
     jsapi: jsapiProxy,
+    get soundPlayer() { return jsapiProxy.soundPlayer; },
     env: {
       appid: g.$appid || "",
       workspace: g.$workspace || "",
@@ -1102,6 +1236,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
       platform: "x3s_platform",
       deviceModel: "Youdao Dictionary Pen X3S",
       osName: "OpenPenOS",
+      version: "1.5.0",
+      apiVersion: 5,
+      jsframeworkVersion: "0.4.5",
       screenWidth: 800,
       screenHeight: 254,
       deviceWidth: 800,
@@ -1191,6 +1328,26 @@ static const char *const kPostVueBootstrapJs = R"JS(
     },
     getCurrentPages: function() {
       return pageStack.slice();
+    },
+    getPage: function(idOrName) {
+      for (var i = pageStack.length - 1; i >= 0; i--) {
+        var p = pageStack[i];
+        if (p.$pageId === idOrName || p.pageName === idOrName || p.$pageName === idOrName) return p;
+      }
+      return null;
+    },
+    closePageById: function(id) {
+      for (var i = pageStack.length - 1; i >= 0; i--) {
+        if (pageStack[i].$pageId === id) return closePageAtIndex(i);
+      }
+      return false;
+    },
+    closePageByName: function(name) {
+      for (var i = pageStack.length - 1; i >= 0; i--) {
+        var p = pageStack[i];
+        if (p.pageName === name || p.$pageName === name) return closePageAtIndex(i);
+      }
+      return false;
     }
   };
   g.$falcon = $falcon;
@@ -1248,6 +1405,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
   }
 
   g.__of_boot_app = async function(entryPage) {
+    g.__of_boot_failed = false;
     try {
       await import("./app.js");
       var AppCtor = $falcon.__AppClazz || FalconApp;
@@ -1257,10 +1415,17 @@ static const char *const kPostVueBootstrapJs = R"JS(
       }
       appInstance = new AppCtor();
       g.$app = appInstance;
-      try { appInstance.onLaunch({ page: entryPage || "index" }); } catch (e) { g.console.error("app.onLaunch err:", e); }
-      try { appInstance.onShow({ page: entryPage || "index" }); } catch (e) { g.console.error("app.onShow err:", e); }
+      try {
+        var lr = appInstance.onLaunch({ page: entryPage || "index" });
+        if (lr && typeof lr.then === "function") lr.catch(function(e) { g.console.error("app.onLaunch async err:", e); });
+      } catch (e) { g.console.error("app.onLaunch err:", e); }
+      try {
+        var sr = appInstance.onShow({ page: entryPage || "index" });
+        if (sr && typeof sr.then === "function") sr.catch(function(e) { g.console.error("app.onShow async err:", e); });
+      } catch (e) { g.console.error("app.onShow err:", e); }
       await openPageInternal(entryPage || "index", {}, false);
     } catch (e) {
+      g.__of_boot_failed = true;
       g.console.error("[OpenFalcon] Boot app error:", e);
     }
   };
@@ -1268,6 +1433,10 @@ static const char *const kPostVueBootstrapJs = R"JS(
   g.__of_handle_back = function() {
     var top = pageStack.length ? pageStack[pageStack.length - 1] : null;
     if (top) {
+      if (top.$npage) {
+        if (typeof top.$npage.emit === "function" && top.$npage.emit("backpressed") === true) return true;
+        if (top.$npage._supportBack === false) return true;
+      }
       if (typeof top.onBackPress === "function" && top.onBackPress() === true) return true;
       var vmBack = resolveVmHook(top.$vm, "onBackPress");
       if (vmBack && vmBack.call(top.$vm) === true) return true;

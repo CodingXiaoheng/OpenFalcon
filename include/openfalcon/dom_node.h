@@ -17,7 +17,8 @@ enum class UnitType : uint8_t {
     Px,
     Percent,
     Vw,
-    Vh
+    Vh,
+    Rpx
 };
 
 struct CssLength {
@@ -31,6 +32,7 @@ struct CssLength {
             case UnitType::Percent: return parent_px * (value * 0.01f);
             case UnitType::Vw: return vw_px * (value * 0.01f);
             case UnitType::Vh: return vh_px * (value * 0.01f);
+            case UnitType::Rpx: return vw_px * (value / 750.0f);
             case UnitType::Auto:
             default: return NAN;
         }
@@ -151,8 +153,13 @@ struct DomNode {
     float lastEmittedScrollY = -99999.0f;
     bool hasEventClick = false;
     bool hasEventScroll = false;
+    bool hasEventScrollStart = false;
+    bool hasEventScrollEnd = false;
+    bool hasEventScrollToLower = false;
     bool hasEventTouch = false;
     bool hasEventInput = false;
+    bool hasEventChanging = false;
+    bool hasEventDismiss = false;
     bool hasEventAppear = false;
     bool hasEventDisappear = false;
     bool hasEventLoad = false;
@@ -273,7 +280,7 @@ struct DomNode {
 CssLength parseCssLength(const std::string &str);
 ColorRGBA parseCssColor(const std::string &str);
 void applyStyleProp(ComputedStyle &st, const std::string &key, const std::string &val,
-                    float vw = 800.0f, float vh = 254.0f);
+                    float vw = 800.0f, float vh = 254.0f, float pxScale = 1.0f);
 
 void computeFlexLayout(DomNode *root, float viewportW, float viewportH, cairo_t *measureCr);
 

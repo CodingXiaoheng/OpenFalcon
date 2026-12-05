@@ -13,6 +13,7 @@ std::mutex g_cmod_mutex;
 std::map<std::string, JQuickCModuleLoaderFn> g_cmod_loaders;
 std::mutex g_lifecycle_mutex;
 std::vector<JQuick::AppLifecycleCallback> g_lifecycle_cbs;
+bool g_screen_flipped = false;
 } // namespace
 
 extern "C" void registerCModuleLoader(const char *module_name, JQuickCModuleLoaderFn loader) {
@@ -57,6 +58,15 @@ void notifyAppLifecycle(LifecycleState state, const std::string &appid) {
     for (auto fn : copy) {
         if (fn) fn(state, appid);
     }
+}
+
+void setScreenFlip(bool flip) {
+    g_screen_flipped = flip;
+    fprintf(stderr, "[OpenFalcon] JQuick::setScreenFlip(%s)\n", flip ? "true" : "false");
+}
+
+bool isScreenFlipped() {
+    return g_screen_flipped;
 }
 
 std::string getAppid(JSContext *ctx) {

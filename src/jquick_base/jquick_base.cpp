@@ -172,6 +172,36 @@ int64_t jquick_get_current_time(void) {
            static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
 }
 
+int64_t jquick_get_current_time_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL +
+           static_cast<int64_t>(ts.tv_nsec);
+}
+
+int64_t jquick_get_real_time(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL +
+           static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
+
+void jquick_sleep(int32_t ms) {
+    if (ms <= 0) return;
+    struct timespec req;
+    req.tv_sec = ms / 1000;
+    req.tv_nsec = static_cast<long>(ms % 1000) * 1000000L;
+    nanosleep(&req, nullptr);
+}
+
+void jquick_compiler_barrier(void) {
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+}
+
+void jquick_memory_barrier(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
 } // extern "C"
 
 namespace JQuick {
@@ -192,9 +222,26 @@ void Task::tryCleanup() {
 
 FunctionImplBase::~FunctionImplBase() = default;
 
-struct LooperQueueImpl {
-    std::deque<ScheduledTask> tasks;
+struct InternalTaskEntry {
+    int64_t due_ms;
+    int what;
+    Task *task;
+    uint64_t seq;
 };
+
+struct LooperQueueImpl {
+    std::deque<InternalTaskEntry> tasks;
+    uint64_t next_seq = 1;
+};
+
+static void insertTaskLocked(LooperQueueImpl *q, Task *task, int64_t due_ms, int what) {
+    uint64_t seq = q->next_seq++;
+    auto it = std::upper_bound(q->tasks.begin(), q->tasks.end(), due_ms,
+                               [](int64_t ms, const InternalTaskEntry &item) {
+                                   return ms < item.due_ms;
+                               });
+    q->tasks.insert(it, InternalTaskEntry{due_ms, what, task, seq});
+}
 
 static thread_local Looper *tls_looper = nullptr;
 
@@ -225,6 +272,10 @@ Looper::~Looper() {
     jquick_mutex_destroy(mQueueMutex);
 }
 
+sp<Looper> Looper::myLooper() {
+    return sp<Looper>(tls_looper);
+}
+
 uint64_t Looper::getThreadId() const {
     return mThreadId;
 }
@@ -233,11 +284,7 @@ void Looper::enqueueAt(Task *task, int64_t due_ms, int what) {
     if (!task) return;
     jquick_mutex_lock(mQueueMutex);
     auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
-    auto it = std::upper_bound(q->tasks.begin(), q->tasks.end(), due_ms,
-                               [](int64_t ms, const ScheduledTask &item) {
-                                   return ms < item.due_ms;
-                               });
-    q->tasks.insert(it, ScheduledTask{due_ms, what, task});
+    insertTaskLocked(q, task, due_ms, what);
     jquick_condition_signal(mQueueCond);
     jquick_mutex_unlock(mQueueMutex);
     if (mWakeEventFd >= 0) {
@@ -254,11 +301,7 @@ bool Looper::enqueueIfRunning(Task *task, int64_t due_ms, int what) {
         return false;
     }
     auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
-    auto it = std::upper_bound(q->tasks.begin(), q->tasks.end(), due_ms,
-                               [](int64_t ms, const ScheduledTask &item) {
-                                   return ms < item.due_ms;
-                               });
-    q->tasks.insert(it, ScheduledTask{due_ms, what, task});
+    insertTaskLocked(q, task, due_ms, what);
     jquick_condition_signal(mQueueCond);
     jquick_mutex_unlock(mQueueMutex);
     if (mWakeEventFd >= 0) {
@@ -273,19 +316,29 @@ int64_t Looper::drainDueTasks() {
         uint64_t val = 0;
         while (read(mWakeEventFd, &val, sizeof(val)) > 0) {}
     }
+    const int64_t batch_now = jquick_get_current_time();
+    jquick_mutex_lock(mQueueMutex);
+    auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
+    const uint64_t max_seq = q ? q->next_seq : 0;
+    jquick_mutex_unlock(mQueueMutex);
+
     for (;;) {
         Task *next_task = nullptr;
-        int64_t now = jquick_get_current_time();
         int64_t wait_ms = -1;
 
         jquick_mutex_lock(mQueueMutex);
-        auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
-        if (!q->tasks.empty()) {
-            if (q->tasks.front().due_ms <= now) {
-                next_task = q->tasks.front().task;
-                q->tasks.pop_front();
-            } else {
-                wait_ms = q->tasks.front().due_ms - now;
+        q = static_cast<LooperQueueImpl *>(mInternalQueue);
+        if (q && !q->tasks.empty()) {
+            for (auto it = q->tasks.begin(); it != q->tasks.end() && it->due_ms <= batch_now; ++it) {
+                if (it->seq < max_seq) {
+                    next_task = it->task;
+                    q->tasks.erase(it);
+                    break;
+                }
+            }
+            if (!next_task && !q->tasks.empty()) {
+                int64_t rem = q->tasks.front().due_ms - jquick_get_current_time();
+                wait_ms = rem > 0 ? rem : 0;
             }
         }
         jquick_mutex_unlock(mQueueMutex);
@@ -303,7 +356,7 @@ void Looper::clearPendingTasks() {
         uint64_t val = 0;
         while (read(mWakeEventFd, &val, sizeof(val)) > 0) {}
     }
-    std::deque<ScheduledTask> drained;
+    std::deque<InternalTaskEntry> drained;
     jquick_mutex_lock(mQueueMutex);
     auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
     if (q) {
@@ -350,11 +403,21 @@ sp<Looper> Handler::getLooper() const {
     return sp<Looper>(mLooper);
 }
 
+bool Handler::postAtTime(Task *task, long long uptimeMillis, int what) {
+    if (!mLooper || !task) return false;
+    mLooper->enqueueAt(task, uptimeMillis > 0 ? uptimeMillis : 0, what);
+    return true;
+}
+
 bool Handler::postDelayed(Task *task, long long delayMillis, int what) {
     if (!mLooper || !task) return false;
     int64_t due = jquick_get_current_time() + (delayMillis > 0 ? delayMillis : 0);
     mLooper->enqueueAt(task, due, what);
     return true;
+}
+
+bool Handler::postAndWait(Task *task) {
+    return run(task);
 }
 
 namespace {
@@ -456,6 +519,10 @@ ThreadPool::~ThreadPool() = default;
 ThreadPool *ThreadPool::instance() {
     static ThreadPool sPool;
     return &sPool;
+}
+
+void ThreadPool::execute(Function<void ()> fn) {
+    execute("", "jq_pool", fn);
 }
 
 void ThreadPool::execute(const std::string & /*group*/, const std::string &name, Function<void ()> fn) {

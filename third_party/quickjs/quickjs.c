@@ -4528,60 +4528,34 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
         }
     }
 
-    /* normal concatenation for short strings */
-    if (JS_VALUE_GET_TAG(op2) == JS_TAG_STRING) {
-        p2 = JS_VALUE_GET_STRING(op2);
-        if (p2->len == 0) {
+    /* C ABI compatibility with QuickJS 2020 native JSAPI .so plugins:
+       always keep concatenated strings flat (JS_TAG_STRING == -7) because
+       native plugins inline JS_IsString(v) as (tag == -7) and reject ropes (-6). */
+    if (unlikely(JS_VALUE_GET_TAG(op1) == JS_TAG_STRING_ROPE)) {
+        op1 = js_linearize_string_rope(ctx, op1);
+        if (JS_IsException(op1)) {
             JS_FreeValue(ctx, op2);
-            return op1;
-        }
-        if (p2->len <= JS_STRING_ROPE_SHORT_LEN) {
-            if (JS_VALUE_GET_TAG(op1) == JS_TAG_STRING) {
-                p1 = JS_VALUE_GET_STRING(op1);
-                if (p1->len <= JS_STRING_ROPE_SHORT2_LEN) {
-                    return JS_ConcatString2(ctx, op1, op2);
-                } else {
-                    return js_new_string_rope(ctx, op1, op2);
-                }
-            } else {
-                JSStringRope *r1;
-                r1 = JS_VALUE_GET_STRING_ROPE(op1);
-                if (JS_VALUE_GET_TAG(r1->right) == JS_TAG_STRING &&
-                    JS_VALUE_GET_STRING(r1->right)->len <= JS_STRING_ROPE_SHORT_LEN) {
-                    JSValue val, ret;
-                    val = JS_ConcatString2(ctx, JS_DupValue(ctx, r1->right), op2);
-                    if (JS_IsException(val)) {
-                        JS_FreeValue(ctx, op1);
-                        return JS_EXCEPTION;
-                    }
-                    ret = js_new_string_rope(ctx, JS_DupValue(ctx, r1->left), val);
-                    JS_FreeValue(ctx, op1);
-                    return ret;
-                }
-            }
-        }
-    } else if (JS_VALUE_GET_TAG(op1) == JS_TAG_STRING) {
-        JSStringRope *r2;
-        p1 = JS_VALUE_GET_STRING(op1);
-        if (p1->len == 0) {
-            JS_FreeValue(ctx, op1);
-            return op2;
-        }
-        r2 = JS_VALUE_GET_STRING_ROPE(op2);
-        if (JS_VALUE_GET_TAG(r2->left) == JS_TAG_STRING &&
-            JS_VALUE_GET_STRING(r2->left)->len <= JS_STRING_ROPE_SHORT_LEN) {
-            JSValue val, ret;
-            val = JS_ConcatString2(ctx, op1, JS_DupValue(ctx, r2->left));
-            if (JS_IsException(val)) {
-                JS_FreeValue(ctx, op2);
-                return JS_EXCEPTION;
-            }
-            ret = js_new_string_rope(ctx, val, JS_DupValue(ctx, r2->right));
-            JS_FreeValue(ctx, op2);
-            return ret;
+            return JS_EXCEPTION;
         }
     }
-    return js_new_string_rope(ctx, op1, op2);
+    if (unlikely(JS_VALUE_GET_TAG(op2) == JS_TAG_STRING_ROPE)) {
+        op2 = js_linearize_string_rope(ctx, op2);
+        if (JS_IsException(op2)) {
+            JS_FreeValue(ctx, op1);
+            return JS_EXCEPTION;
+        }
+    }
+    p2 = JS_VALUE_GET_STRING(op2);
+    if (p2->len == 0) {
+        JS_FreeValue(ctx, op2);
+        return op1;
+    }
+    p1 = JS_VALUE_GET_STRING(op1);
+    if (p1->len == 0) {
+        JS_FreeValue(ctx, op1);
+        return op2;
+    }
+    return JS_ConcatString2(ctx, op1, op2);
 }
 
 /* Shape support */
@@ -29583,11 +29557,15 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             }
         }
 
-        /* initialize the global variables */
-        ret_val = JS_Call(ctx, m->func_obj, JS_TRUE, 0, NULL);
-        if (JS_IsException(ret_val))
-            goto fail;
-        JS_FreeValue(ctx, ret_val);
+        /* initialize the global variables (QuickJS 2025 async module <eval> only;
+           BC_VERSION == 1 modules use JS_FUNC_NORMAL without a this===true prologue) */
+        if (!(js_class_has_bytecode(p->class_id) &&
+              p->u.func.function_bytecode->func_kind == JS_FUNC_NORMAL)) {
+            ret_val = JS_Call(ctx, m->func_obj, JS_TRUE, 0, NULL);
+            if (JS_IsException(ret_val))
+                goto fail;
+            JS_FreeValue(ctx, ret_val);
+        }
     }
 
     assert(m->dfs_ancestor_index <= m->dfs_index);

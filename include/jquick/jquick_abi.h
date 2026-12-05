@@ -36,6 +36,11 @@ void jquick_thread_set_name(void *thread, const char *name);
 void jquick_thread_set_priority(void *thread, int priority);
 
 int64_t jquick_get_current_time(void);
+int64_t jquick_get_current_time_ns(void);
+int64_t jquick_get_real_time(void);
+void jquick_sleep(int32_t ms);
+void jquick_compiler_barrier(void);
+void jquick_memory_barrier(void);
 
 typedef JSModuleDef *(*JQuickCModuleLoaderFn)(JSContext *ctx, const char *module_name);
 void registerCModuleLoader(const char *module_name, JQuickCModuleLoaderFn loader);
@@ -175,6 +180,7 @@ public:
     Looper();
     ~Looper() override;
 
+    static sp<Looper> myLooper();
     uint64_t getThreadId() const;
     int getWakeFd() const { return mWakeEventFd; }
     void enqueueAt(Task *task, int64_t due_ms, int what);
@@ -195,7 +201,9 @@ public:
     ~Handler() override;
 
     sp<Looper> getLooper() const;
+    bool postAtTime(Task *task, long long uptimeMillis, int what);
     bool postDelayed(Task *task, long long delayMillis, int what);
+    bool postAndWait(Task *task);
     bool run(Task *task);
 };
 
@@ -205,6 +213,7 @@ public:
     ThreadPool();
     ~ThreadPool();
     static ThreadPool *instance();
+    void execute(Function<void ()> fn);
     void execute(const std::string &group, const std::string &name, Function<void ()> fn);
 };
 
@@ -233,6 +242,8 @@ enum LifecycleState : int {
 using AppLifecycleCallback = void (*)(LifecycleState, const std::string &);
 void registerAppLifecycle(AppLifecycleCallback cb);
 void notifyAppLifecycle(LifecycleState state, const std::string &appid);
+void setScreenFlip(bool flip);
+bool isScreenFlipped();
 
 std::string getAppid(JSContext *ctx);
 std::string getDataDir(JSContext *ctx);

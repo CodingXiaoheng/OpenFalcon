@@ -132,11 +132,12 @@ JSValue js_of_schedule_timer(JSContext *ctx, JSValueConst, int argc, JSValueCons
     JS_ToInt32(ctx, &id, argv[0]);
     JS_ToInt32(ctx, &ms, argv[1]);
     bool repeat = argc > 2 && JS_ToBool(ctx, argv[2]);
+    int64_t delayMs = repeat ? std::max<int32_t>(4, ms) : std::max<int32_t>(0, ms);
     bridge->uncancelTimer(id);
     auto looper = JQuick::getJSLooper(JS_GetRuntime(ctx));
     if (looper.get()) {
-        looper->enqueueAt(new JsTimerTask(ctx, id, std::max(0, ms), repeat),
-                          jquick_get_current_time() + std::max(0, ms), id);
+        looper->enqueueAt(new JsTimerTask(ctx, id, delayMs, repeat),
+                          jquick_get_current_time() + delayMs, id);
     }
     return JS_UNDEFINED;
 }
@@ -264,7 +265,17 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
                 } else if (ks == "lines") {
                     n->style.maxLines = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
                     n->markLayoutDirty();
-                } else if (ks == "value" || ks == "placeholder" ||
+                } else if (ks == "show" || ks == "visible") {
+                    if (n->tag == "modal") {
+                        auto itShow = n->attrs.find("show");
+                        auto itVis = n->attrs.find("visible");
+                        bool hide = (itShow != n->attrs.end() && (itShow->second == "false" || itShow->second == "0")) ||
+                                    (itVis != n->attrs.end() && (itVis->second == "false" || itVis->second == "0"));
+                        n->style.displayNone = hide;
+                        n->markLayoutDirty();
+                    }
+                } else if (ks == "value" || ks == "min" || ks == "max" || ks == "step" ||
+                           ks == "placeholder" ||
                            ks == "scrollDirection" || ks == "scroll-direction" ||
                            ks == "width" || ks == "height") {
                     n->invalidateTextCache();
@@ -325,12 +336,13 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
     JSPropertyEnum *tab = nullptr;
     uint32_t len = 0;
     if (JS_GetOwnPropertyNames(ctx, &tab, &len, argv[1], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+        const float pxScale = bridge->pxScale();
         for (uint32_t i = 0; i < len; ++i) {
             const char *k = JS_AtomToCString(ctx, tab[i].atom);
             JSValue v = JS_GetProperty(ctx, argv[1], tab[i].atom);
             const char *vs = JS_ToCString(ctx, v);
             if (k && vs) {
-                applyStyleProp(fresh, k, vs, vw, vh);
+                applyStyleProp(fresh, k, vs, vw, vh, pxScale);
             }
             if (vs) JS_FreeCString(ctx, vs);
             if (k) JS_FreeCString(ctx, k);
@@ -354,6 +366,22 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
             fresh.maxLines = std::max(0, std::atoi(itLines->second.c_str()));
         }
     }
+    if (n->tag == "modal") {
+        auto itShow = n->attrs.find("show");
+        auto itVis = n->attrs.find("visible");
+        if ((itShow != n->attrs.end() && (itShow->second == "false" || itShow->second == "0")) ||
+            (itVis != n->attrs.end() && (itVis->second == "false" || itVis->second == "0"))) {
+            fresh.displayNone = true;
+        }
+        if (fresh.position == PositionType::Relative) {
+            fresh.position = PositionType::Fixed;
+            if (fresh.left.isAuto()) fresh.left = CssLength{UnitType::Px, 0.0f};
+            if (fresh.top.isAuto()) fresh.top = CssLength{UnitType::Px, 0.0f};
+            if (fresh.width.isAuto()) fresh.width = CssLength{UnitType::Px, vw};
+            if (fresh.height.isAuto()) fresh.height = CssLength{UnitType::Px, vh};
+        }
+        if (fresh.zIndex < 999) fresh.zIndex = 999;
+    }
     n->style = fresh;
     n->markLayoutDirty();
     bridge->markWindowDirty();
@@ -372,8 +400,13 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
     if (t) {
         if (strcmp(t, "click") == 0 || strcmp(t, "tap") == 0) n->hasEventClick = en;
         else if (strcmp(t, "scroll") == 0) n->hasEventScroll = en;
+        else if (strcmp(t, "scrollstart") == 0) n->hasEventScrollStart = en;
+        else if (strcmp(t, "scrollend") == 0) n->hasEventScrollEnd = en;
+        else if (strcmp(t, "scrolltolower") == 0) n->hasEventScrollToLower = en;
         else if (strncmp(t, "touch", 5) == 0) n->hasEventTouch = en;
         else if (strcmp(t, "input") == 0 || strcmp(t, "change") == 0) n->hasEventInput = en;
+        else if (strcmp(t, "changing") == 0) n->hasEventChanging = en;
+        else if (strcmp(t, "dismiss") == 0) n->hasEventDismiss = en;
         else if (strcmp(t, "appear") == 0) {
             n->hasEventAppear = en;
             bridge->registerAppearNode(id, n->hasEventAppear || n->hasEventDisappear);
@@ -416,6 +449,12 @@ JSValue js_of_get_rect(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
             if (cur->style.position == PositionType::Fixed) break;
         }
     }
+    float sc = bridge ? bridge->pxScale() : 1.0f;
+    if (sc <= 0.0f) sc = 1.0f;
+    x /= sc;
+    y /= sc;
+    w /= sc;
+    h /= sc;
     JS_SetPropertyStr(ctx, obj, "x", JS_NewFloat64(ctx, x));
     JS_SetPropertyStr(ctx, obj, "y", JS_NewFloat64(ctx, y));
     JS_SetPropertyStr(ctx, obj, "left", JS_NewFloat64(ctx, x));
@@ -602,6 +641,27 @@ JSValue js_of_storage_remove(JSContext *ctx, JSValueConst, int, JSValueConst *ar
 JSValue js_of_storage_clear(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     if (DomBridge *bridge = DomBridge::fromContext(ctx)) {
         bridge->storageClear();
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_of_storage_keys(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    JSValue arr = JS_NewArray(ctx);
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge) return arr;
+    auto keys = bridge->storageKeys();
+    for (uint32_t i = 0; i < keys.size(); ++i) {
+        JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, keys[i].c_str()));
+    }
+    return arr;
+}
+
+JSValue js_of_set_viewport(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *bridge = DomBridge::fromContext(ctx);
+    if (!bridge || argc < 1) return JS_UNDEFINED;
+    double w = 0.0;
+    if (JS_ToFloat64(ctx, &w, argv[0]) == 0 && w > 0.0) {
+        bridge->setDesignViewportWidth(static_cast<float>(w));
     }
     return JS_UNDEFINED;
 }
@@ -912,6 +972,32 @@ void DomBridge::storageClear() {
     }
 }
 
+std::vector<std::string> DomBridge::storageKeys() const {
+    std::vector<std::string> keys;
+    keys.reserve(mKvStore.size());
+    for (const auto &kv : mKvStore) {
+        keys.push_back(kv.first);
+    }
+    return keys;
+}
+
+float DomBridge::pxScale() const {
+    float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
+    float dw = mDesignViewportWidth > 0.0f ? mDesignViewportWidth : 800.0f;
+    return vw / dw;
+}
+
+void DomBridge::setDesignViewportWidth(float width) {
+    float clamped = std::clamp(width, 200.0f, 3840.0f);
+    if (std::fabs(clamped - mDesignViewportWidth) < 0.01f) return;
+    mDesignViewportWidth = clamped;
+    mStyleCache.clear();
+    if (mActiveRoot) {
+        mActiveRoot->markLayoutDirty();
+    }
+    markWindowDirty();
+}
+
 void DomBridge::cancelTimer(int id) {
     if (id > 0) mCancelledTimers.insert(id);
 }
@@ -936,6 +1022,9 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     mWorkspaceDir = workspaceDir;
     mDataDir = dataDir;
     mIsForeground = true;
+    mDesignViewportWidth = 800.0f;
+    mSeekbarNodeId = 0;
+    mScrollStartedEmitted = false;
     mCancelledTimers.clear();
     registerBridgeContext(ctx, this);
     if (mWindow) mWindow->setAppWorkspace(workspaceDir);
@@ -972,6 +1061,8 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_storage_set", js_of_storage_set, 2);
     regFn("__of_storage_remove", js_of_storage_remove, 1);
     regFn("__of_storage_clear", js_of_storage_clear, 0);
+    regFn("__of_storage_keys", js_of_storage_keys, 0);
+    regFn("__of_set_viewport", js_of_set_viewport, 1);
     regFn("__of_show_toast", js_of_show_toast, 2);
     regFn("__of_is_ime_active", js_of_is_ime_active, 0);
     regFn("__of_open_element_ime", js_of_open_element_ime, 4);
@@ -1266,13 +1357,21 @@ void DomBridge::emitDomEvent(int nodeId, const char *type, float x, float y, boo
         extraObj = JS_UNDEFINED;
         if (strcmp(type, "scroll") == 0) {
             if (DomNode *sc = getNode(nodeId)) {
+                float scScale = pxScale();
+                if (scScale <= 0.0f) scScale = 1.0f;
                 JSValue co = JS_NewObject(mCtx);
-                JS_SetPropertyStr(mCtx, co, "x", JS_NewFloat64(mCtx, -sc->scrollX));
-                JS_SetPropertyStr(mCtx, co, "y", JS_NewFloat64(mCtx, -sc->scrollY));
+                JS_SetPropertyStr(mCtx, co, "x", JS_NewFloat64(mCtx, -sc->scrollX / scScale));
+                JS_SetPropertyStr(mCtx, co, "y", JS_NewFloat64(mCtx, -sc->scrollY / scScale));
                 JS_SetPropertyStr(mCtx, extra, "contentOffset", co);
+                JSValue cs = JS_NewObject(mCtx);
+                JS_SetPropertyStr(mCtx, cs, "width", JS_NewFloat64(mCtx, sc->layout.contentW / scScale));
+                JS_SetPropertyStr(mCtx, cs, "height", JS_NewFloat64(mCtx, sc->layout.contentH / scScale));
+                JS_SetPropertyStr(mCtx, extra, "contentSize", cs);
                 JSValue det = JS_NewObject(mCtx);
-                JS_SetPropertyStr(mCtx, det, "scrollLeft", JS_NewFloat64(mCtx, sc->scrollX));
-                JS_SetPropertyStr(mCtx, det, "scrollTop", JS_NewFloat64(mCtx, sc->scrollY));
+                JS_SetPropertyStr(mCtx, det, "scrollLeft", JS_NewFloat64(mCtx, sc->scrollX / scScale));
+                JS_SetPropertyStr(mCtx, det, "scrollTop", JS_NewFloat64(mCtx, sc->scrollY / scScale));
+                JS_SetPropertyStr(mCtx, det, "scrollWidth", JS_NewFloat64(mCtx, sc->layout.contentW / scScale));
+                JS_SetPropertyStr(mCtx, det, "scrollHeight", JS_NewFloat64(mCtx, sc->layout.contentH / scScale));
                 JS_SetPropertyStr(mCtx, extra, "detail", det);
             }
         }
@@ -1328,9 +1427,11 @@ void DomBridge::flushPreRenderEvents(bool forceFinalScroll) {
         }
     }
 
-    if (sc && sc->hasEventLoadmore && (maxY > 0.0f || maxX > 0.0f)) {
+    if (sc && (sc->hasEventLoadmore || sc->hasEventScrollToLower) && (maxY > 0.0f || maxX > 0.0f)) {
         float offset = 80.0f;
         auto itOff = sc->attrs.find("loadmoreoffset");
+        if (itOff == sc->attrs.end()) itOff = sc->attrs.find("lower-threshold");
+        if (itOff == sc->attrs.end()) itOff = sc->attrs.find("lowerThreshold");
         if (itOff != sc->attrs.end()) {
             offset = std::max(20.0f, std::strtof(itOff->second.c_str(), nullptr));
         }
@@ -1338,13 +1439,15 @@ void DomBridge::flushPreRenderEvents(bool forceFinalScroll) {
             if (maxX > 0.0f && sc->scrollX >= maxX - offset &&
                 std::fabs(sc->layout.contentW - sc->lastLoadmoreContentH) > 1.0f) {
                 sc->lastLoadmoreContentH = sc->layout.contentW;
-                emitDomEvent(sc->id, "loadmore", lx, ly, false);
+                if (sc->hasEventLoadmore) emitDomEvent(sc->id, "loadmore", lx, ly, false);
+                if (getNode(scId) && sc->hasEventScrollToLower) emitDomEvent(sc->id, "scrolltolower", lx, ly, false);
             }
         } else {
             if (maxY > 0.0f && sc->scrollY >= maxY - offset &&
                 std::fabs(sc->layout.contentH - sc->lastLoadmoreContentH) > 1.0f) {
                 sc->lastLoadmoreContentH = sc->layout.contentH;
-                emitDomEvent(sc->id, "loadmore", lx, ly, false);
+                if (sc->hasEventLoadmore) emitDomEvent(sc->id, "loadmore", lx, ly, false);
+                if (getNode(scId) && sc->hasEventScrollToLower) emitDomEvent(sc->id, "scrolltolower", lx, ly, false);
             }
         }
     }
@@ -1397,18 +1500,91 @@ void DomBridge::flushPostRenderEvents() {
     }
 }
 
+static DomNode *findSeekbarTarget(DomNode *hit) {
+    for (DomNode *cur = hit; cur; cur = cur->parent) {
+        if (cur->tag == "seekbar") return cur;
+        if (cur->parent && cur->parent->tag == "seekbar") return cur->parent;
+        break;
+    }
+    return nullptr;
+}
+
+static double updateSeekbarFromTouch(DomNode *sb, float lx, float vw, float vh) {
+    if (!sb) return 0.0;
+    float nodeX = 0.0f;
+    for (DomNode *cur = sb; cur; cur = cur->parent) {
+        nodeX += cur->layout.x;
+        if (cur->parent && cur->parent->isScrollable()) {
+            nodeX -= cur->parent->scrollX;
+        }
+        if (cur->style.position == PositionType::Fixed) break;
+    }
+    float padL = sb->style.paddingLeft.resolve(sb->layout.w, vw, vh);
+    float padR = sb->style.paddingRight.resolve(sb->layout.w, vw, vh);
+    float trackX = nodeX + padL;
+    float trackW = std::max(1.0f, sb->layout.w - padL - padR);
+    double ratio = std::clamp(static_cast<double>((lx - trackX) / trackW), 0.0, 1.0);
+
+    double minV = 0.0, maxV = 100.0, stepV = 1.0;
+    auto itMin = sb->attrs.find("min");
+    if (itMin != sb->attrs.end() && !itMin->second.empty()) minV = std::strtod(itMin->second.c_str(), nullptr);
+    auto itMax = sb->attrs.find("max");
+    if (itMax != sb->attrs.end() && !itMax->second.empty()) maxV = std::strtod(itMax->second.c_str(), nullptr);
+    if (maxV <= minV) maxV = minV + 100.0;
+    auto itStep = sb->attrs.find("step");
+    if (itStep != sb->attrs.end() && !itStep->second.empty()) stepV = std::strtod(itStep->second.c_str(), nullptr);
+    double val = minV + ratio * (maxV - minV);
+    if (stepV > 0.0) {
+        val = minV + std::round((val - minV) / stepV) * stepV;
+    }
+    val = std::clamp(val, minV, maxV);
+    char buf[64];
+    if (std::fabs(val - std::round(val)) < 1e-4) {
+        snprintf(buf, sizeof(buf), "%.0f", std::round(val));
+    } else {
+        snprintf(buf, sizeof(buf), "%.4g", val);
+    }
+    sb->attrs["value"] = buf;
+    return val;
+}
+
+static JSValue makeValueExtra(JSContext *ctx, double val) {
+    JSValue extra = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, extra, "value", JS_NewFloat64(ctx, val));
+    JSValue det = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, det, "value", JS_NewFloat64(ctx, val));
+    JS_SetPropertyStr(ctx, extra, "detail", det);
+    return extra;
+}
+
 void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
     if (!mActiveRoot) return;
+    const float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
+    const float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : 254.0f;
 
     if (phase == TouchPhase::Down) {
         ensureLayout();
         mPointerDown = true;
         mDragging = false;
+        mScrollStartedEmitted = false;
+        mSeekbarNodeId = 0;
         mDownX = mLastX = lx;
         mDownY = mLastY = ly;
         DomNode *hit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
         mDownNodeId = hit ? hit->id : 0;
         mDownHasTouchListener = hasTouchListenerInChain(hit);
+        if (DomNode *sb = findSeekbarTarget(hit)) {
+            auto itDis = sb->attrs.find("disabled");
+            if (itDis == sb->attrs.end() || (itDis->second != "true" && itDis->second != "1")) {
+                mSeekbarNodeId = sb->id;
+                double val = updateSeekbarFromTouch(sb, lx, vw, vh);
+                markWindowDirty();
+                if (sb->hasEventChanging) {
+                    emitDomEvent(sb->id, "changing", lx, ly, false, makeValueExtra(mCtx, val));
+                }
+                return;
+            }
+        }
         DomNode *sc = findScrollableAncestor(hit);
         mScrollNodeId = sc ? sc->id : 0;
         if (mDownNodeId > 0 && mDownHasTouchListener) {
@@ -1416,6 +1592,16 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
         }
     } else if (phase == TouchPhase::Move) {
         if (!mPointerDown) return;
+        if (mSeekbarNodeId > 0) {
+            if (DomNode *sb = getNode(mSeekbarNodeId)) {
+                double val = updateSeekbarFromTouch(sb, lx, vw, vh);
+                markWindowDirty();
+                if (sb->hasEventChanging) {
+                    emitDomEvent(sb->id, "changing", lx, ly, false, makeValueExtra(mCtx, val));
+                }
+            }
+            return;
+        }
         float dx = lx - mLastX;
         float dy = ly - mLastY;
         mLastX = lx;
@@ -1449,10 +1635,19 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
                 float nextY = std::clamp(sc->scrollY - dy, 0.0f, maxY);
                 float nextX = std::clamp(sc->scrollX - dx, 0.0f, maxX);
                 if (std::fabs(nextY - sc->scrollY) > 0.01f || std::fabs(nextX - sc->scrollX) > 0.01f) {
+                    if (!mScrollStartedEmitted && sc->hasEventScrollStart) {
+                        mScrollStartedEmitted = true;
+                        int sid = sc->id;
+                        emitDomEvent(sid, "scrollstart", lx, ly, false);
+                        sc = getNode(sid);
+                        if (!sc) return;
+                    } else if (!mScrollStartedEmitted) {
+                        mScrollStartedEmitted = true;
+                    }
                     sc->scrollY = nextY;
                     sc->scrollX = nextX;
                     markWindowDirty();
-                    if (sc->hasEventScroll || sc->hasEventLoadmore) {
+                    if (sc->hasEventScroll || sc->hasEventLoadmore || sc->hasEventScrollToLower) {
                         mPendingScrollNodeId = sc->id;
                         mPendingScrollLx = lx;
                         mPendingScrollLy = ly;
@@ -1466,13 +1661,47 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
     } else if (phase == TouchPhase::Up) {
         if (!mPointerDown) return;
         mPointerDown = false;
+        if (mSeekbarNodeId > 0) {
+            int sbId = mSeekbarNodeId;
+            mSeekbarNodeId = 0;
+            if (DomNode *sb = getNode(sbId)) {
+                double val = updateSeekbarFromTouch(sb, lx, vw, vh);
+                markWindowDirty();
+                if (sb->hasEventInput) {
+                    emitDomEvent(sb->id, "change", lx, ly, false, makeValueExtra(mCtx, val));
+                }
+            }
+            mDownNodeId = 0;
+            mScrollNodeId = 0;
+            mDownHasTouchListener = false;
+            mDragging = false;
+            return;
+        }
         flushPreRenderEvents(true);
+        if (mScrollStartedEmitted && mScrollNodeId > 0) {
+            if (DomNode *sc = getNode(mScrollNodeId)) {
+                if (sc->hasEventScrollEnd) {
+                    emitDomEvent(sc->id, "scrollend", lx, ly, false);
+                }
+            }
+        }
+        mScrollStartedEmitted = false;
         if (mDownNodeId > 0 && mDownHasTouchListener) {
             emitDomEvent(mDownNodeId, "touchend", lx, ly, true);
         }
         if (!mDragging) {
             ensureLayout();
             DomNode *upHit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
+            if (upHit && upHit->tag == "modal") {
+                auto itCan = upHit->attrs.find("cancelable");
+                if (itCan == upHit->attrs.end() || (itCan->second != "false" && itCan->second != "0")) {
+                    if (upHit->hasEventDismiss) {
+                        int mid = upHit->id;
+                        emitDomEvent(mid, "dismiss", lx, ly, false);
+                    }
+                }
+            }
+            upHit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
             int clickTarget = upHit ? upHit->id : mDownNodeId;
             if (clickTarget > 0) {
                 emitDomEvent(clickTarget, "click", lx, ly, true);

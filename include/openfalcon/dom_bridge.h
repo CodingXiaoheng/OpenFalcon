@@ -62,8 +62,13 @@ public:
     bool applyCachedStyle(int nodeId, const std::string &cacheKey);
     void storeCachedStyle(const std::string &cacheKey, const ComputedStyle &st);
 
+    void setDesignViewportWidth(float width);
+    float designViewportWidth() const { return mDesignViewportWidth; }
+    float pxScale() const;
+
     // Per-app persistent KV storage & timer cancellation
     std::string storageGet(const std::string &key, bool &found) const;
+    std::vector<std::string> storageKeys() const;
     void storageSet(const std::string &key, std::string val);
     void storageRemove(const std::string &key);
     void storageClear();
@@ -131,6 +136,9 @@ private:
     bool mPointerDown = false;
     bool mDragging = false;
     bool mDownHasTouchListener = false;
+    float mDesignViewportWidth = 800.0f;
+    int mSeekbarNodeId = 0;
+    bool mScrollStartedEmitted = false;
     float mDownX = 0.0f;
     float mDownY = 0.0f;
     float mLastX = 0.0f;

@@ -1,23 +1,29 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/system_jsapis.h"
+#include "jquick/jquick_abi.h"
 #include "openfalcon/aid_client.h"
 #include "openfalcon/audio_player.h"
 #include "openfalcon/device_identity.h"
+#include "openfalcon/dom_bridge.h"
 #include "openfalcon/power_manager.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <thread>
 #include <unordered_map>
@@ -37,9 +43,96 @@ static uint64_t g_wifiScanSeq = 1;
 static uint64_t g_httpReqSeq = 1;
 
 std::string resolveAppLocalPath(JSContext *ctx, const std::string &p);
+std::string resolveFsPath(JSContext *ctx, const std::string &p, bool forWrite = false);
 std::string extractOptStrProp(JSContext *ctx, JSValueConst v, const char *prop, const std::string &def = "");
 void registerAidEventListener(JSContext *ctx, const char *mapProp, int argc, JSValueConst *argv);
 void unregisterAidEventListener(JSContext *ctx, const char *mapProp, int argc, JSValueConst *argv);
+
+size_t utf8CodepointCount(const std::string &s) {
+    size_t n = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
+JSValue makeResolvedPromise(JSContext *ctx, JSValue val) {
+    JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (JS_IsException(promise)) {
+        JS_FreeValue(ctx, val);
+        return promise;
+    }
+    JSValue ret = JS_Call(ctx, resolving[0], JS_UNDEFINED, 1, &val);
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, resolving[0]);
+    JS_FreeValue(ctx, resolving[1]);
+    JS_FreeValue(ctx, val);
+    return promise;
+}
+
+JSValue makeRejectedPromise(JSContext *ctx, const std::string &msg) {
+    JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (JS_IsException(promise)) {
+        return promise;
+    }
+    JSValue err = JS_NewError(ctx);
+    JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, msg.c_str()));
+    JSValue ret = JS_Call(ctx, resolving[1], JS_UNDEFINED, 1, &err);
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, err);
+    JS_FreeValue(ctx, resolving[0]);
+    JS_FreeValue(ctx, resolving[1]);
+    return promise;
+}
+
+bool mkdirRecursivePosix(const std::string &path) {
+    if (path.empty()) return false;
+    std::string cur;
+    if (path[0] == '/') cur = "/";
+    std::stringstream ss(path);
+    std::string seg;
+    while (std::getline(ss, seg, '/')) {
+        if (seg.empty()) continue;
+        if (!cur.empty() && cur.back() != '/') cur += '/';
+        cur += seg;
+        if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+            struct stat st{};
+            if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool ensureParentDirPosix(const std::string &filePath) {
+    size_t pos = filePath.find_last_of('/');
+    if (pos == std::string::npos || pos == 0) return true;
+    return mkdirRecursivePosix(filePath.substr(0, pos));
+}
+
+bool removeRecursivePosix(const std::string &path) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return errno == ENOENT;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return ::unlink(path.c_str()) == 0;
+    }
+    DIR *d = ::opendir(path.c_str());
+    if (!d) return false;
+    bool ok = true;
+    struct dirent *ent = nullptr;
+    while ((ent = ::readdir(d)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (!removeRecursivePosix(path + "/" + ent->d_name)) ok = false;
+    }
+    ::closedir(d);
+    if (::rmdir(path.c_str()) != 0) ok = false;
+    return ok;
+}
 
 std::string readSysLine(const char *path, const std::string &fallback = "") {
     std::ifstream ifs(path);
@@ -223,7 +316,8 @@ JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueC
             std::string jsonPayload =
                 std::string("{\"text\":\"") + escapeJson(finalText) +
                 "\",\"editConfirmed\":" + (confirmed ? "true" : "false") +
-                ",\"editCanceled\":" + (confirmed ? "false" : "true") + "}";
+                ",\"editCanceled\":" + (confirmed ? "false" : "true") +
+                ",\"cursorIndex\":" + std::to_string(utf8CodepointCount(finalText)) + "}";
 
             JSValue global = JS_GetGlobalObject(ctx);
             JSValue map = JS_GetPropertyStr(ctx, global, "__of_global_evmap");
@@ -296,6 +390,10 @@ JSValue js_global_setBrightness(JSContext *ctx, JSValueConst, int argc, JSValueC
     if (argc > 0) JS_ToInt32(ctx, &lvl, argv[0]);
     if (g_pwr) g_pwr->setBrightness(lvl);
     return JS_TRUE;
+}
+
+JSValue js_global_getTopPanelShowing(JSContext *, JSValueConst, int, JSValueConst *) {
+    return JS_FALSE;
 }
 
 JSValue js_global_openPowerMenu(JSContext *, JSValueConst, int, JSValueConst *) {
@@ -2059,10 +2157,1357 @@ JSValue js_pm_stopApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
     return JS_NewBool(ctx, ok);
 }
 
+JSValue js_am_getTopApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string topId;
+    if (g_hooks.listRunningApps) {
+        auto running = g_hooks.listRunningApps();
+        for (const auto &r : running) {
+            if (r.foreground && r.appId != "openpen-home") {
+                topId = r.appId;
+                break;
+            }
+        }
+        if (topId.empty() && !running.empty()) topId = running.front().appId;
+    }
+    JSValue val = JS_NewString(ctx, topId.c_str());
+    invokeSuccessIfPresent(ctx, argc, argv, val);
+    return val;
+}
+
+JSValue js_am_moveToBack(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fn = JS_GetPropertyStr(ctx, global, "__of_exit_app");
+    if (JS_IsFunction(ctx, fn)) {
+        JSValue r = JS_Call(ctx, fn, global, 0, nullptr);
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, global);
+    return JS_TRUE;
+}
+
+JSValue js_am_closeApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc >= 1) {
+        return js_pm_stopApp(ctx, JS_UNDEFINED, argc, argv);
+    }
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fn = JS_GetPropertyStr(ctx, global, "__of_close_app");
+    if (JS_IsFunction(ctx, fn)) {
+        JSValue r = JS_Call(ctx, fn, global, 0, nullptr);
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, global);
+    return JS_TRUE;
+}
+
+JSValue js_am_hasWindowFocus(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    return JS_NewBool(ctx, dom ? dom->isForeground() : true);
+}
+
+JSValue js_am_isAttachedToWindow(JSContext *, JSValueConst, int, JSValueConst *) {
+    return JS_TRUE;
+}
+
+JSValue js_pm_getPackageInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string appId;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) { appId = s; JS_FreeCString(ctx, s); }
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        appId = extractOptStrProp(ctx, argv[0], "appid", extractOptStrProp(ctx, argv[0], "appID", ""));
+    }
+    if (appId.empty()) {
+        appId = JQuick::getAppid(ctx);
+    }
+    MiniAppInfo info;
+    if (!g_pkg || appId.empty() || !g_pkg->findApp(ctx, appId, info)) {
+        return JS_NULL;
+    }
+    JSValue item = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, info.appid.c_str()));
+    JS_SetPropertyStr(ctx, item, "appName", JS_NewString(ctx, info.appName.c_str()));
+    JS_SetPropertyStr(ctx, item, "version", JS_NewString(ctx, info.version.c_str()));
+    JS_SetPropertyStr(ctx, item, "icon", JS_NewString(ctx, info.iconPath.empty() ? "" : ("file://" + info.iconPath).c_str()));
+    JS_SetPropertyStr(ctx, item, "path", JS_NewString(ctx, info.pkgDir.c_str()));
+    JS_SetPropertyStr(ctx, item, "supportUninstall", JS_NewBool(ctx, info.supportUninstall));
+    invokeSuccessIfPresent(ctx, argc, argv, item);
+    return item;
+}
+
+JSValue js_pm_installPackage(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (!g_pkg || argc < 1) return JS_NewInt32(ctx, -1);
+    std::string rawPath;
+    if (JS_IsString(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) { rawPath = s; JS_FreeCString(ctx, s); }
+    } else if (JS_IsObject(argv[0])) {
+        rawPath = extractOptStrProp(ctx, argv[0], "path", extractOptStrProp(ctx, argv[0], "filePath", ""));
+    }
+    std::string path = resolveFsPath(ctx, rawPath, false);
+    std::string outAppId, outErr;
+    bool ok = !path.empty() && g_pkg->installAmr(ctx, path, outAppId, outErr);
+    return JS_NewInt32(ctx, ok ? 0 : -1);
+}
+
+JSValue js_brightness_setAutoSleepTime(JSContext *, JSValueConst, int, JSValueConst *) {
+    return JS_TRUE;
+}
+
 JSValue js_noop_stub(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     JSValue empty = JS_NewObject(ctx);
     invokeSuccessIfPresent(ctx, argc, argv, empty);
     return empty;
+}
+
+JSValue js_stub_false(JSContext *, JSValueConst, int, JSValueConst *) { return JS_FALSE; }
+JSValue js_stub_true(JSContext *, JSValueConst, int, JSValueConst *) { return JS_TRUE; }
+JSValue js_stub_empty_array(JSContext *ctx, JSValueConst, int, JSValueConst *) { return JS_NewArray(ctx); }
+JSValue js_stub_update_info(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "hasUpdate", JS_FALSE);
+    JS_SetPropertyStr(ctx, obj, "version", JS_NewString(ctx, "1.0.0"));
+    invokeSuccessIfPresent(ctx, argc, argv, obj);
+    return obj;
+}
+
+// ======================= "fs" module =======================
+static std::string extractFsPathArg(JSContext *ctx, JSValueConst v) {
+    if (JS_IsString(v)) {
+        const char *s = JS_ToCString(ctx, v);
+        std::string out(s ? s : "");
+        if (s) JS_FreeCString(ctx, s);
+        return out;
+    }
+    if (JS_IsObject(v)) {
+        return extractOptStrProp(ctx, v, "path", extractOptStrProp(ctx, v, "filePath", ""));
+    }
+    return {};
+}
+
+static bool extractBinaryData(JSContext *ctx, JSValueConst v, const uint8_t **outPtr, size_t *outLen,
+                              std::string &tmpStr, const char *&cstrToFree) {
+    cstrToFree = nullptr;
+    if (JS_IsObject(v)) {
+        size_t sz = 0;
+        uint8_t *ab = JS_GetArrayBuffer(ctx, &sz, v);
+        if (ab) {
+            *outPtr = ab;
+            *outLen = sz;
+            return true;
+        }
+        JS_FreeValue(ctx, JS_GetException(ctx));
+
+        size_t byteOff = 0, byteLen = 0, bytesPerEl = 0;
+        JSValue backed = JS_GetTypedArrayBuffer(ctx, v, &byteOff, &byteLen, &bytesPerEl);
+        if (!JS_IsException(backed)) {
+            size_t fullSz = 0;
+            uint8_t *buf = JS_GetArrayBuffer(ctx, &fullSz, backed);
+            if (!buf) JS_FreeValue(ctx, JS_GetException(ctx));
+            JS_FreeValue(ctx, backed);
+            if (buf && byteOff + byteLen <= fullSz) {
+                *outPtr = buf + byteOff;
+                *outLen = byteLen;
+                return true;
+            }
+        } else {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+    }
+    size_t clen = 0;
+    const char *cs = JS_ToCStringLen(ctx, &clen, v);
+    if (cs) {
+        cstrToFree = cs;
+        *outPtr = reinterpret_cast<const uint8_t *>(cs);
+        *outLen = clen;
+        return true;
+    }
+    tmpStr.clear();
+    return false;
+}
+
+JSValue js_fs_existsSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    return JS_NewBool(ctx, !p.empty() && ::access(p.c_str(), F_OK) == 0);
+}
+
+JSValue js_fs_exists(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    return makeResolvedPromise(ctx, js_fs_existsSync(ctx, thisVal, argc, argv));
+}
+
+static JSValue buildStatObject(JSContext *ctx, const std::string &path, bool *outOk) {
+    struct stat st{};
+    if (path.empty() || ::stat(path.c_str(), &st) != 0) {
+        *outOk = false;
+        return JS_UNDEFINED;
+    }
+    *outOk = true;
+    JSValue obj = JS_NewObject(ctx);
+    double mtimeMs = static_cast<double>(st.st_mtime) * 1000.0;
+    double ctimeMs = static_cast<double>(st.st_ctime) * 1000.0;
+    JS_SetPropertyStr(ctx, obj, "size", JS_NewInt64(ctx, static_cast<int64_t>(st.st_size)));
+    JS_SetPropertyStr(ctx, obj, "mode", JS_NewInt32(ctx, static_cast<int32_t>(st.st_mode)));
+    JS_SetPropertyStr(ctx, obj, "mtime", JS_NewInt64(ctx, static_cast<int64_t>(st.st_mtime)));
+    JS_SetPropertyStr(ctx, obj, "mtimeMs", JS_NewFloat64(ctx, mtimeMs));
+    JS_SetPropertyStr(ctx, obj, "ctimeMs", JS_NewFloat64(ctx, ctimeMs));
+    JS_SetPropertyStr(ctx, obj, "isFile", JS_NewBool(ctx, S_ISREG(st.st_mode)));
+    JS_SetPropertyStr(ctx, obj, "isDirectory", JS_NewBool(ctx, S_ISDIR(st.st_mode)));
+    return obj;
+}
+
+JSValue js_fs_statSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_NULL;
+    std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    bool ok = false;
+    JSValue obj = buildStatObject(ctx, p, &ok);
+    return ok ? obj : JS_NULL;
+}
+
+JSValue js_fs_stat(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return makeRejectedPromise(ctx, "stat: missing path");
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string p = resolveFsPath(ctx, raw, false);
+    bool ok = false;
+    JSValue obj = buildStatObject(ctx, p, &ok);
+    if (!ok) return makeRejectedPromise(ctx, "ENOENT: no such file or directory: " + raw);
+    return makeResolvedPromise(ctx, obj);
+}
+
+JSValue js_fs_readdirSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue arr = JS_NewArray(ctx);
+    if (argc < 1) return arr;
+    std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    DIR *d = p.empty() ? nullptr : ::opendir(p.c_str());
+    if (!d) return arr;
+    uint32_t idx = 0;
+    struct dirent *ent = nullptr;
+    while ((ent = ::readdir(d)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, ent->d_name));
+    }
+    ::closedir(d);
+    return arr;
+}
+
+JSValue js_fs_readdir(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return makeRejectedPromise(ctx, "readdir: missing path");
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string p = resolveFsPath(ctx, raw, false);
+    DIR *d = p.empty() ? nullptr : ::opendir(p.c_str());
+    if (!d) return makeRejectedPromise(ctx, "ENOENT: cannot open directory: " + raw);
+    JSValue arr = JS_NewArray(ctx);
+    uint32_t idx = 0;
+    struct dirent *ent = nullptr;
+    while ((ent = ::readdir(d)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, ent->d_name));
+    }
+    ::closedir(d);
+    return makeResolvedPromise(ctx, arr);
+}
+
+static bool isBinaryReadOpts(JSContext *ctx, int argc, JSValueConst *argv) {
+    if (argc < 2) return false;
+    std::string enc;
+    if (JS_IsString(argv[1])) {
+        const char *s = JS_ToCString(ctx, argv[1]);
+        if (s) { enc = s; JS_FreeCString(ctx, s); }
+    } else if (JS_IsObject(argv[1])) {
+        enc = extractOptStrProp(ctx, argv[1], "encoding", "");
+    }
+    return enc == "binary" || enc == "arraybuffer" || enc == "buffer";
+}
+
+JSValue js_fs_readFileSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), false);
+    std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+    if (!ifs) return JS_UNDEFINED;
+    std::streamsize sz = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+    std::string buf(static_cast<size_t>(std::max<std::streamsize>(0, sz)), '\0');
+    if (sz > 0 && !ifs.read(&buf[0], sz)) return JS_UNDEFINED;
+    if (isBinaryReadOpts(ctx, argc, argv)) {
+        return JS_NewArrayBufferCopy(ctx, reinterpret_cast<const uint8_t *>(buf.data()), buf.size());
+    }
+    return JS_NewStringLen(ctx, buf.data(), buf.size());
+}
+
+JSValue js_fs_readFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return makeRejectedPromise(ctx, "readFile: missing path");
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string p = resolveFsPath(ctx, raw, false);
+    std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+    if (!ifs) return makeRejectedPromise(ctx, "ENOENT: cannot read file: " + raw);
+    std::streamsize sz = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+    std::string buf(static_cast<size_t>(std::max<std::streamsize>(0, sz)), '\0');
+    if (sz > 0 && !ifs.read(&buf[0], sz)) {
+        return makeRejectedPromise(ctx, "EIO: failed reading file: " + raw);
+    }
+    JSValue out = isBinaryReadOpts(ctx, argc, argv)
+        ? JS_NewArrayBufferCopy(ctx, reinterpret_cast<const uint8_t *>(buf.data()), buf.size())
+        : JS_NewStringLen(ctx, buf.data(), buf.size());
+    return makeResolvedPromise(ctx, out);
+}
+
+static bool writeFileImpl(JSContext *ctx, int argc, JSValueConst *argv, std::string &errOut) {
+    if (argc < 2) { errOut = "writeFile: missing arguments"; return false; }
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string p = resolveFsPath(ctx, raw, true);
+    if (p.empty() || !ensureParentDirPosix(p)) {
+        errOut = "EACCES: invalid write path: " + raw;
+        return false;
+    }
+    bool append = false;
+    if (argc >= 3) {
+        if (JS_IsString(argv[2])) {
+            const char *m = JS_ToCString(ctx, argv[2]);
+            if (m) { append = (strcmp(m, "a") == 0 || strcmp(m, "a+") == 0 || strcmp(m, "append") == 0); JS_FreeCString(ctx, m); }
+        } else if (JS_IsObject(argv[2])) {
+            JSValue av = JS_GetPropertyStr(ctx, argv[2], "append");
+            if (JS_ToBool(ctx, av) > 0) append = true;
+            JS_FreeValue(ctx, av);
+            std::string flag = extractOptStrProp(ctx, argv[2], "flag", "");
+            if (!flag.empty() && flag[0] == 'a') append = true;
+        }
+    }
+    const uint8_t *ptr = nullptr;
+    size_t len = 0;
+    std::string tmp;
+    const char *cstr = nullptr;
+    if (!extractBinaryData(ctx, argv[1], &ptr, &len, tmp, cstr)) {
+        errOut = "EINVAL: unsupported write data";
+        return false;
+    }
+    std::ios::openmode mode = std::ios::binary | (append ? std::ios::app : std::ios::trunc);
+    std::ofstream ofs(p, mode);
+    bool ok = false;
+    if (ofs) {
+        if (len > 0) ofs.write(reinterpret_cast<const char *>(ptr), static_cast<std::streamsize>(len));
+        ok = ofs.good();
+    }
+    if (cstr) JS_FreeCString(ctx, cstr);
+    if (!ok) errOut = "EIO: failed writing file: " + raw;
+    return ok;
+}
+
+JSValue js_fs_writeFileSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string err;
+    return JS_NewBool(ctx, writeFileImpl(ctx, argc, argv, err));
+}
+
+JSValue js_fs_writeFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    std::string err;
+    if (!writeFileImpl(ctx, argc, argv, err)) return makeRejectedPromise(ctx, err);
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+JSValue js_fs_mkdirSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), true);
+    return JS_NewBool(ctx, mkdirRecursivePosix(p));
+}
+
+JSValue js_fs_mkdir(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return makeRejectedPromise(ctx, "mkdir: missing path");
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string p = resolveFsPath(ctx, raw, true);
+    if (!mkdirRecursivePosix(p)) return makeRejectedPromise(ctx, "EIO: mkdir failed: " + raw);
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+JSValue js_fs_rmSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), true);
+    return JS_NewBool(ctx, !p.empty() && removeRecursivePosix(p));
+}
+
+JSValue js_fs_rm(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return makeRejectedPromise(ctx, "rm: missing path");
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string p = resolveFsPath(ctx, raw, true);
+    if (p.empty() || !removeRecursivePosix(p)) return makeRejectedPromise(ctx, "EIO: rm failed: " + raw);
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+JSValue js_fs_unlinkSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_FALSE;
+    std::string p = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), true);
+    return JS_NewBool(ctx, !p.empty() && (::unlink(p.c_str()) == 0 || errno == ENOENT));
+}
+
+JSValue js_fs_unlink(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    return makeResolvedPromise(ctx, js_fs_unlinkSync(ctx, thisVal, argc, argv));
+}
+
+JSValue js_fs_rmdir(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    return js_fs_rm(ctx, thisVal, argc, argv);
+}
+
+JSValue js_fs_rename(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return makeRejectedPromise(ctx, "rename: missing arguments");
+    std::string oldP = resolveFsPath(ctx, extractFsPathArg(ctx, argv[0]), true);
+    std::string newP = resolveFsPath(ctx, extractFsPathArg(ctx, argv[1]), true);
+    if (oldP.empty() || newP.empty() || !ensureParentDirPosix(newP) || ::rename(oldP.c_str(), newP.c_str()) != 0) {
+        return makeRejectedPromise(ctx, "EIO: rename failed");
+    }
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+// ======================= "storage" module =======================
+static std::string serializeJsStorageValue(JSContext *ctx, JSValueConst v) {
+    if (JS_IsUndefined(v) || JS_IsNull(v)) return "";
+    if (JS_IsString(v)) {
+        const char *s = JS_ToCString(ctx, v);
+        std::string out(s ? s : "");
+        if (s) JS_FreeCString(ctx, s);
+        return out;
+    }
+    if (JS_IsObject(v)) {
+        JSValue json = JS_JSONStringify(ctx, v, JS_UNDEFINED, JS_UNDEFINED);
+        if (!JS_IsException(json) && JS_IsString(json)) {
+            const char *s = JS_ToCString(ctx, json);
+            std::string out(s ? s : "");
+            if (s) JS_FreeCString(ctx, s);
+            JS_FreeValue(ctx, json);
+            return out;
+        }
+        if (JS_IsException(json)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, json);
+    }
+    const char *s = JS_ToCString(ctx, v);
+    std::string out(s ? s : "");
+    if (s) JS_FreeCString(ctx, s);
+    return out;
+}
+
+JSValue js_storage_get(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    if (argc > 0 && JS_IsObject(argv[0])) {
+        std::string key = extractOptStrProp(ctx, argv[0], "key", "");
+        bool found = false;
+        std::string val = (dom && !key.empty()) ? dom->storageGet(key, found) : "";
+        JSValue dataVal = JS_UNDEFINED;
+        if (found) {
+            dataVal = JS_NewString(ctx, val.c_str());
+        } else {
+            JSValue defProp = JS_GetPropertyStr(ctx, argv[0], "default");
+            dataVal = JS_IsUndefined(defProp) ? JS_NewString(ctx, "") : defProp;
+        }
+        JSValue res = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, res, "success", JS_TRUE);
+        JS_SetPropertyStr(ctx, res, "code", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, res, "data", dataVal);
+        invokeSuccessIfPresent(ctx, argc, argv, res);
+        return makeResolvedPromise(ctx, res);
+    }
+    std::string key;
+    if (argc > 0) {
+        const char *ks = JS_ToCString(ctx, argv[0]);
+        if (ks) { key = ks; JS_FreeCString(ctx, ks); }
+    }
+    bool found = false;
+    std::string val = (dom && !key.empty()) ? dom->storageGet(key, found) : "";
+    if (found) {
+        return makeResolvedPromise(ctx, JS_NewString(ctx, val.c_str()));
+    }
+    if (argc > 1 && !JS_IsUndefined(argv[1])) {
+        return makeResolvedPromise(ctx, JS_DupValue(ctx, argv[1]));
+    }
+    return makeResolvedPromise(ctx, JS_NewString(ctx, ""));
+}
+
+JSValue js_storage_set(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    if (argc > 0 && JS_IsObject(argv[0])) {
+        std::string key = extractOptStrProp(ctx, argv[0], "key", "");
+        JSValue raw = JS_GetPropertyStr(ctx, argv[0], "data");
+        if (JS_IsUndefined(raw)) {
+            JS_FreeValue(ctx, raw);
+            raw = JS_GetPropertyStr(ctx, argv[0], "value");
+        }
+        if (dom && !key.empty()) dom->storageSet(key, serializeJsStorageValue(ctx, raw));
+        JS_FreeValue(ctx, raw);
+        JSValue res = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, res, "success", JS_TRUE);
+        JS_SetPropertyStr(ctx, res, "code", JS_NewInt32(ctx, 0));
+        invokeSuccessIfPresent(ctx, argc, argv, res);
+        return makeResolvedPromise(ctx, res);
+    }
+    if (dom && argc >= 2) {
+        const char *ks = JS_ToCString(ctx, argv[0]);
+        if (ks) {
+            dom->storageSet(ks, serializeJsStorageValue(ctx, argv[1]));
+            JS_FreeCString(ctx, ks);
+        }
+    }
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+JSValue js_storage_keys(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    JSValue arr = JS_NewArray(ctx);
+    if (dom) {
+        auto keys = dom->storageKeys();
+        for (uint32_t i = 0; i < keys.size(); ++i) {
+            JS_SetPropertyUint32(ctx, arr, i, JS_NewString(ctx, keys[i].c_str()));
+        }
+    }
+    if (argc > 0 && (JS_IsObject(argv[0]) || JS_IsFunction(ctx, argv[0]))) {
+        JSValue res = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, res, "success", JS_TRUE);
+        JS_SetPropertyStr(ctx, res, "code", JS_NewInt32(ctx, 0));
+        JS_SetPropertyStr(ctx, res, "data", JS_DupValue(ctx, arr));
+        JS_SetPropertyStr(ctx, res, "keys", arr);
+        invokeSuccessIfPresent(ctx, argc, argv, res);
+        return makeResolvedPromise(ctx, res);
+    }
+    return makeResolvedPromise(ctx, arr);
+}
+
+JSValue js_storage_remove(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    if (argc > 0 && JS_IsObject(argv[0])) {
+        std::string key = extractOptStrProp(ctx, argv[0], "key", "");
+        if (dom && !key.empty()) dom->storageRemove(key);
+        JSValue res = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, res, "success", JS_TRUE);
+        JS_SetPropertyStr(ctx, res, "code", JS_NewInt32(ctx, 0));
+        invokeSuccessIfPresent(ctx, argc, argv, res);
+        return makeResolvedPromise(ctx, res);
+    }
+    if (dom && argc > 0) {
+        const char *ks = JS_ToCString(ctx, argv[0]);
+        if (ks) { dom->storageRemove(ks); JS_FreeCString(ctx, ks); }
+    }
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+JSValue js_storage_clear(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (DomBridge *dom = DomBridge::fromContext(ctx)) dom->storageClear();
+    if (argc > 0 && (JS_IsObject(argv[0]) || JS_IsFunction(ctx, argv[0]))) {
+        JSValue res = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, res, "success", JS_TRUE);
+        JS_SetPropertyStr(ctx, res, "code", JS_NewInt32(ctx, 0));
+        invokeSuccessIfPresent(ctx, argc, argv, res);
+        return makeResolvedPromise(ctx, res);
+    }
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+JSValue js_storage_getItemSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    if (!dom || argc < 1) return JS_NULL;
+    const char *ks = JS_ToCString(ctx, argv[0]);
+    if (!ks) return JS_NULL;
+    bool found = false;
+    std::string val = dom->storageGet(ks, found);
+    JS_FreeCString(ctx, ks);
+    return found ? JS_NewString(ctx, val.c_str()) : JS_NULL;
+}
+
+JSValue js_storage_setItemSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    if (dom && argc >= 2) {
+        const char *ks = JS_ToCString(ctx, argv[0]);
+        if (ks) { dom->storageSet(ks, serializeJsStorageValue(ctx, argv[1])); JS_FreeCString(ctx, ks); }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_storage_removeItemSync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    DomBridge *dom = DomBridge::fromContext(ctx);
+    if (dom && argc >= 1) {
+        const char *ks = JS_ToCString(ctx, argv[0]);
+        if (ks) { dom->storageRemove(ks); JS_FreeCString(ctx, ks); }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_storage_clearSync(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    if (DomBridge *dom = DomBridge::fromContext(ctx)) dom->storageClear();
+    return JS_UNDEFINED;
+}
+
+// ======================= "crypto" module (RFC 1321 MD5 + Hash class) =======================
+struct Md5Ctx {
+    uint32_t state[4];
+    uint64_t countBytes;
+    uint8_t buffer[64];
+
+    void init() {
+        state[0] = 0x67452301U;
+        state[1] = 0xefcdab89U;
+        state[2] = 0x98badcfeU;
+        state[3] = 0x10325476U;
+        countBytes = 0;
+        memset(buffer, 0, sizeof(buffer));
+    }
+
+    static uint32_t rotl(uint32_t x, uint32_t n) { return (x << n) | (x >> (32U - n)); }
+
+    void transform(const uint8_t block[64]) {
+        static const uint32_t kS[64] = {
+            7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+            5, 9,14,20,5, 9,14,20,5, 9,14,20,5, 9,14,20,
+            4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+            6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+        };
+        static const uint32_t kT[64] = {
+            0xd76aa478U,0xe8c7b756U,0x242070dbU,0xc1bdceeeU,0xf57c0fafU,0x4787c62aU,0xa8304613U,0xfd469501U,
+            0x698098d8U,0x8b44f7afU,0xffff5bb1U,0x895cd7beU,0x6b901122U,0xfd987193U,0xa679438eU,0x49b40821U,
+            0xf61e2562U,0xc040b340U,0x265e5a51U,0xe9b6c7aaU,0xd62f105dU,0x02441453U,0xd8a1e681U,0xe7d3fbc8U,
+            0x21e1cde6U,0xc33707d6U,0xf4d50d87U,0x455a14edU,0xa9e3e905U,0xfcefa3f8U,0x676f02d9U,0x8d2a4c8aU,
+            0xfffa3942U,0x8771f681U,0x6d9d6122U,0xfde5380cU,0xa4beea44U,0x4bdecfa9U,0xf6bb4b60U,0xbebfbc70U,
+            0x289b7ec6U,0xeaa127faU,0xd4ef3085U,0x04881d05U,0xd9d4d039U,0xe6db99e5U,0x1fa27cf8U,0xc4ac5665U,
+            0xf4292244U,0x432aff97U,0xab9423a7U,0xfc93a039U,0x655b59c3U,0x8f0ccc92U,0xffeff47dU,0x85845dd1U,
+            0x6fa87e4fU,0xfe2ce6e0U,0xa3014314U,0x4e0811a1U,0xf7537e82U,0xbd3af235U,0x2ad7d2bbU,0xeb86d391U
+        };
+        uint32_t m[16];
+        for (int i = 0; i < 16; ++i) {
+            m[i] = static_cast<uint32_t>(block[i * 4]) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 8) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 3]) << 24);
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t f = 0, g = 0;
+            if (i < 16) {
+                f = (b & c) | ((~b) & d);
+                g = i;
+            } else if (i < 32) {
+                f = (d & b) | ((~d) & c);
+                g = (5U * i + 1U) % 16U;
+            } else if (i < 48) {
+                f = b ^ c ^ d;
+                g = (3U * i + 5U) % 16U;
+            } else {
+                f = c ^ (b | (~d));
+                g = (7U * i) % 16U;
+            }
+            uint32_t nextD = d;
+            d = c;
+            c = b;
+            b = b + rotl(a + f + kT[i] + m[g], kS[i]);
+            a = nextD;
+        }
+        state[0] += a;
+        state[1] += b;
+        state[2] += c;
+        state[3] += d;
+    }
+
+    void update(const uint8_t *data, size_t len) {
+        size_t idx = static_cast<size_t>(countBytes & 63U);
+        countBytes += len;
+        size_t i = 0;
+        if (idx > 0 && idx + len >= 64U) {
+            size_t part = 64U - idx;
+            memcpy(buffer + idx, data, part);
+            transform(buffer);
+            i = part;
+            idx = 0;
+        }
+        while (i + 64U <= len) {
+            transform(data + i);
+            i += 64U;
+        }
+        if (i < len) {
+            memcpy(buffer + idx, data + i, len - i);
+        }
+    }
+
+    std::string finalHex() {
+        uint64_t totalBits = countBytes * 8ULL;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0x00;
+        while ((countBytes & 63U) != 56U) update(&zero, 1);
+        uint8_t lenBytes[8];
+        for (int i = 0; i < 8; ++i) lenBytes[i] = static_cast<uint8_t>((totalBits >> (8 * i)) & 0xffU);
+        update(lenBytes, 8);
+        static const char kHex[] = "0123456789abcdef";
+        std::string out(32, '0');
+        for (int i = 0; i < 4; ++i) {
+            uint32_t w = state[i];
+            for (int b = 0; b < 4; ++b) {
+                uint8_t byte = static_cast<uint8_t>((w >> (8 * b)) & 0xffU);
+                out[(i * 4 + b) * 2] = kHex[(byte >> 4) & 0xf];
+                out[(i * 4 + b) * 2 + 1] = kHex[byte & 0xf];
+            }
+        }
+        return out;
+    }
+};
+
+static JSClassID g_hashClassId = 0;
+struct HashWrap { Md5Ctx md5; };
+static void hashFinalizer(JSRuntime *, JSValue val) {
+    if (auto *hw = static_cast<HashWrap *>(JS_GetOpaque(val, g_hashClassId))) delete hw;
+}
+static JSClassDef g_hashClassDef = {"Hash", hashFinalizer, nullptr, nullptr, nullptr};
+
+static void ensureHashClassRegistered(JSContext *ctx) {
+    if (g_hashClassId == 0) JS_NewClassID(&g_hashClassId);
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    if (!JS_IsRegisteredClass(rt, g_hashClassId)) {
+        JS_NewClass(rt, g_hashClassId, &g_hashClassDef);
+    }
+}
+
+static bool computeFileMd5Hex(const std::string &path, std::string &outHex) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    Md5Ctx md5;
+    md5.init();
+    uint8_t buf[16384];
+    while (ifs) {
+        ifs.read(reinterpret_cast<char *>(buf), sizeof(buf));
+        std::streamsize n = ifs.gcount();
+        if (n > 0) md5.update(buf, static_cast<size_t>(n));
+    }
+    outHex = md5.finalHex();
+    return true;
+}
+
+JSValue js_crypto_md5(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    Md5Ctx md5;
+    md5.init();
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+        const uint8_t *ptr = nullptr;
+        size_t len = 0;
+        std::string tmp;
+        const char *cstr = nullptr;
+        if (extractBinaryData(ctx, argv[0], &ptr, &len, tmp, cstr)) {
+            if (len > 0) md5.update(ptr, len);
+            if (cstr) JS_FreeCString(ctx, cstr);
+        }
+    }
+    std::string hex = md5.finalHex();
+    return JS_NewString(ctx, hex.c_str());
+}
+
+JSValue js_crypto_hashFile(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 1) return makeRejectedPromise(ctx, "hashFile: missing path");
+    std::string raw = extractFsPathArg(ctx, argv[0]);
+    std::string p = resolveFsPath(ctx, raw, false);
+    std::string hex;
+    if (!computeFileMd5Hex(p, hex)) {
+        return makeRejectedPromise(ctx, "ENOENT: cannot hash file: " + raw);
+    }
+    return makeResolvedPromise(ctx, JS_NewString(ctx, hex.c_str()));
+}
+
+JSValue js_hash_update(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *hw = static_cast<HashWrap *>(JS_GetOpaque(thisVal, g_hashClassId));
+    if (hw && argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+        const uint8_t *ptr = nullptr;
+        size_t len = 0;
+        std::string tmp;
+        const char *cstr = nullptr;
+        if (extractBinaryData(ctx, argv[0], &ptr, &len, tmp, cstr)) {
+            if (len > 0) hw->md5.update(ptr, len);
+            if (cstr) JS_FreeCString(ctx, cstr);
+        }
+    }
+    return JS_DupValue(ctx, thisVal);
+}
+
+JSValue js_hash_digest(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    auto *hw = static_cast<HashWrap *>(JS_GetOpaque(thisVal, g_hashClassId));
+    if (!hw) return JS_NewString(ctx, "");
+    Md5Ctx copy = hw->md5;
+    std::string hex = copy.finalHex();
+    return JS_NewString(ctx, hex.c_str());
+}
+
+JSValue js_hash_ctor(JSContext *ctx, JSValueConst newTarget, int, JSValueConst *) {
+    ensureHashClassRegistered(ctx);
+    JSValue proto = JS_IsUndefined(newTarget) ? JS_UNDEFINED : JS_GetPropertyStr(ctx, newTarget, "prototype");
+    JSValue obj = JS_IsObject(proto)
+        ? JS_NewObjectProtoClass(ctx, proto, g_hashClassId)
+        : JS_NewObjectClass(ctx, g_hashClassId);
+    JS_FreeValue(ctx, proto);
+    if (JS_IsException(obj)) return obj;
+    auto *hw = new HashWrap();
+    hw->md5.init();
+    JS_SetOpaque(obj, hw);
+    JS_SetPropertyStr(ctx, obj, "update", JS_NewCFunction(ctx, js_hash_update, "update", 1));
+    JS_SetPropertyStr(ctx, obj, "digest", JS_NewCFunction(ctx, js_hash_digest, "digest", 1));
+    JS_SetPropertyStr(ctx, obj, "hashFile", JS_NewCFunction(ctx, js_crypto_hashFile, "hashFile", 1));
+    return obj;
+}
+
+JSValue js_crypto_createHash(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return js_hash_ctor(ctx, JS_UNDEFINED, argc, argv);
+}
+
+// ======================= "zip" module (ZipFile + unzip) =======================
+static JSClassID g_zipClassId = 0;
+struct ZipWrap { std::string path; };
+static void zipFinalizer(JSRuntime *, JSValue val) {
+    if (auto *zw = static_cast<ZipWrap *>(JS_GetOpaque(val, g_zipClassId))) delete zw;
+}
+static JSClassDef g_zipClassDef = {"ZipFile", zipFinalizer, nullptr, nullptr, nullptr};
+
+static void ensureZipClassRegistered(JSContext *ctx) {
+    if (g_zipClassId == 0) JS_NewClassID(&g_zipClassId);
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    if (!JS_IsRegisteredClass(rt, g_zipClassId)) {
+        JS_NewClass(rt, g_zipClassId, &g_zipClassDef);
+    }
+}
+
+static JSValue extractZipPromise(JSContext *ctx, const std::string &rawZip, const std::string &rawDest) {
+    std::string zipPath = resolveFsPath(ctx, rawZip, false);
+    std::string destDir = resolveFsPath(ctx, rawDest, true);
+    if (zipPath.empty() || destDir.empty()) return makeRejectedPromise(ctx, "zip: invalid path");
+    mkdirRecursivePosix(destDir);
+    std::string err;
+    if (!PackageManager::extractZipArchive(zipPath, destDir, err)) {
+        return makeRejectedPromise(ctx, err.empty() ? "zip: extract failed" : err);
+    }
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+JSValue js_zip_extractall(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *zw = static_cast<ZipWrap *>(JS_GetOpaque(thisVal, g_zipClassId));
+    if (!zw) return makeRejectedPromise(ctx, "ZipFile: invalid handle");
+    std::string dest = (argc >= 1) ? extractFsPathArg(ctx, argv[0]) : "";
+    return extractZipPromise(ctx, zw->path, dest);
+}
+
+JSValue js_zip_ctor(JSContext *ctx, JSValueConst newTarget, int argc, JSValueConst *argv) {
+    ensureZipClassRegistered(ctx);
+    JSValue proto = JS_IsUndefined(newTarget) ? JS_UNDEFINED : JS_GetPropertyStr(ctx, newTarget, "prototype");
+    JSValue obj = JS_IsObject(proto)
+        ? JS_NewObjectProtoClass(ctx, proto, g_zipClassId)
+        : JS_NewObjectClass(ctx, g_zipClassId);
+    JS_FreeValue(ctx, proto);
+    if (JS_IsException(obj)) return obj;
+    auto *zw = new ZipWrap();
+    if (argc >= 1) zw->path = extractFsPathArg(ctx, argv[0]);
+    JS_SetOpaque(obj, zw);
+    JS_SetPropertyStr(ctx, obj, "extractall", JS_NewCFunction(ctx, js_zip_extractall, "extractall", 1));
+    JS_SetPropertyStr(ctx, obj, "extractAll", JS_NewCFunction(ctx, js_zip_extractall, "extractAll", 1));
+    return obj;
+}
+
+JSValue js_zip_unzip(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc < 2) return makeRejectedPromise(ctx, "unzip: missing zipPath or destDir");
+    return extractZipPromise(ctx, extractFsPathArg(ctx, argv[0]), extractFsPathArg(ctx, argv[1]));
+}
+
+// ======================= "sqlite3" module (dlopen libsqlite3.so.0) =======================
+struct SqliteApi {
+    bool loaded = false;
+    void *handle = nullptr;
+    int (*open_v2)(const char *, void **, int, const char *) = nullptr;
+    int (*close_v2)(void *) = nullptr;
+    const char *(*errmsg)(void *) = nullptr;
+    int (*prepare_v2)(void *, const char *, int, void **, const char **) = nullptr;
+    int (*finalize)(void *) = nullptr;
+    int (*step)(void *) = nullptr;
+    int (*reset)(void *) = nullptr;
+    int (*clear_bindings)(void *) = nullptr;
+    int (*column_count)(void *) = nullptr;
+    const char *(*column_name)(void *, int) = nullptr;
+    int (*column_type)(void *, int) = nullptr;
+    int64_t (*column_int64)(void *, int) = nullptr;
+    double (*column_double)(void *, int) = nullptr;
+    const unsigned char *(*column_text)(void *, int) = nullptr;
+    const void *(*column_blob)(void *, int) = nullptr;
+    int (*column_bytes)(void *, int) = nullptr;
+    int (*bind_parameter_count)(void *) = nullptr;
+    const char *(*bind_parameter_name)(void *, int) = nullptr;
+    int (*bind_parameter_index)(void *, const char *) = nullptr;
+    int (*bind_null)(void *, int) = nullptr;
+    int (*bind_int64)(void *, int, int64_t) = nullptr;
+    int (*bind_double)(void *, int, double) = nullptr;
+    int (*bind_text)(void *, int, const char *, int, void (*)(void *)) = nullptr;
+    int (*bind_blob)(void *, int, const void *, int, void (*)(void *)) = nullptr;
+    int (*changes)(void *) = nullptr;
+    int64_t (*last_insert_rowid)(void *) = nullptr;
+};
+
+static SqliteApi &getSqliteApi() {
+    static SqliteApi api;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        void *h = dlopen("libsqlite3.so.0", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) h = dlopen("libsqlite3.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) {
+            fprintf(stderr, "[OpenFalcon] sqlite3 dlopen failed: %s\n", dlerror());
+            return;
+        }
+        api.handle = h;
+        auto sym = [h](const char *n) { return dlsym(h, n); };
+        api.open_v2 = reinterpret_cast<decltype(api.open_v2)>(sym("sqlite3_open_v2"));
+        api.close_v2 = reinterpret_cast<decltype(api.close_v2)>(sym("sqlite3_close_v2"));
+        api.errmsg = reinterpret_cast<decltype(api.errmsg)>(sym("sqlite3_errmsg"));
+        api.prepare_v2 = reinterpret_cast<decltype(api.prepare_v2)>(sym("sqlite3_prepare_v2"));
+        api.finalize = reinterpret_cast<decltype(api.finalize)>(sym("sqlite3_finalize"));
+        api.step = reinterpret_cast<decltype(api.step)>(sym("sqlite3_step"));
+        api.reset = reinterpret_cast<decltype(api.reset)>(sym("sqlite3_reset"));
+        api.clear_bindings = reinterpret_cast<decltype(api.clear_bindings)>(sym("sqlite3_clear_bindings"));
+        api.column_count = reinterpret_cast<decltype(api.column_count)>(sym("sqlite3_column_count"));
+        api.column_name = reinterpret_cast<decltype(api.column_name)>(sym("sqlite3_column_name"));
+        api.column_type = reinterpret_cast<decltype(api.column_type)>(sym("sqlite3_column_type"));
+        api.column_int64 = reinterpret_cast<decltype(api.column_int64)>(sym("sqlite3_column_int64"));
+        api.column_double = reinterpret_cast<decltype(api.column_double)>(sym("sqlite3_column_double"));
+        api.column_text = reinterpret_cast<decltype(api.column_text)>(sym("sqlite3_column_text"));
+        api.column_blob = reinterpret_cast<decltype(api.column_blob)>(sym("sqlite3_column_blob"));
+        api.column_bytes = reinterpret_cast<decltype(api.column_bytes)>(sym("sqlite3_column_bytes"));
+        api.bind_parameter_count = reinterpret_cast<decltype(api.bind_parameter_count)>(sym("sqlite3_bind_parameter_count"));
+        api.bind_parameter_name = reinterpret_cast<decltype(api.bind_parameter_name)>(sym("sqlite3_bind_parameter_name"));
+        api.bind_parameter_index = reinterpret_cast<decltype(api.bind_parameter_index)>(sym("sqlite3_bind_parameter_index"));
+        api.bind_null = reinterpret_cast<decltype(api.bind_null)>(sym("sqlite3_bind_null"));
+        api.bind_int64 = reinterpret_cast<decltype(api.bind_int64)>(sym("sqlite3_bind_int64"));
+        api.bind_double = reinterpret_cast<decltype(api.bind_double)>(sym("sqlite3_bind_double"));
+        api.bind_text = reinterpret_cast<decltype(api.bind_text)>(sym("sqlite3_bind_text"));
+        api.bind_blob = reinterpret_cast<decltype(api.bind_blob)>(sym("sqlite3_bind_blob"));
+        api.changes = reinterpret_cast<decltype(api.changes)>(sym("sqlite3_changes"));
+        api.last_insert_rowid = reinterpret_cast<decltype(api.last_insert_rowid)>(sym("sqlite3_last_insert_rowid"));
+        api.loaded = api.open_v2 && api.close_v2 && api.prepare_v2 && api.finalize && api.step && api.reset;
+    });
+    return api;
+}
+
+static JSClassID g_sqliteDbClassId = 0;
+static JSClassID g_sqliteStmtClassId = 0;
+struct SqliteStmtWrap;
+struct SqliteDbWrap {
+    void *db = nullptr;
+    std::vector<SqliteStmtWrap *> stmts;
+};
+struct SqliteStmtWrap {
+    SqliteDbWrap *owner = nullptr;
+    void *stmt = nullptr;
+    void *db = nullptr;
+};
+
+static void sqliteDbFinalizer(JSRuntime *, JSValue val) {
+    auto *dw = static_cast<SqliteDbWrap *>(JS_GetOpaque(val, g_sqliteDbClassId));
+    if (!dw) return;
+    auto &api = getSqliteApi();
+    for (auto *sw : dw->stmts) {
+        if (sw) {
+            if (sw->stmt && api.finalize) api.finalize(sw->stmt);
+            sw->stmt = nullptr;
+            sw->owner = nullptr;
+            sw->db = nullptr;
+        }
+    }
+    dw->stmts.clear();
+    if (dw->db && api.close_v2) api.close_v2(dw->db);
+    dw->db = nullptr;
+    delete dw;
+}
+
+static void sqliteStmtFinalizer(JSRuntime *, JSValue val) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(val, g_sqliteStmtClassId));
+    if (!sw) return;
+    auto &api = getSqliteApi();
+    if (sw->stmt && api.finalize) api.finalize(sw->stmt);
+    if (sw->owner) {
+        auto &v = sw->owner->stmts;
+        v.erase(std::remove(v.begin(), v.end(), sw), v.end());
+    }
+    delete sw;
+}
+
+static JSClassDef g_sqliteDbClassDef = {"Database", sqliteDbFinalizer, nullptr, nullptr, nullptr};
+static JSClassDef g_sqliteStmtClassDef = {"Statement", sqliteStmtFinalizer, nullptr, nullptr, nullptr};
+
+static void ensureSqliteClassesRegistered(JSContext *ctx) {
+    if (g_sqliteDbClassId == 0) JS_NewClassID(&g_sqliteDbClassId);
+    if (g_sqliteStmtClassId == 0) JS_NewClassID(&g_sqliteStmtClassId);
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    if (!JS_IsRegisteredClass(rt, g_sqliteDbClassId)) JS_NewClass(rt, g_sqliteDbClassId, &g_sqliteDbClassDef);
+    if (!JS_IsRegisteredClass(rt, g_sqliteStmtClassId)) JS_NewClass(rt, g_sqliteStmtClassId, &g_sqliteStmtClassDef);
+}
+
+static int bindOneSqliteParam(JSContext *ctx, const SqliteApi &api, void *stmt, int idx, JSValueConst v) {
+    if (idx <= 0) return 0;
+    auto transient = reinterpret_cast<void (*)(void *)>(-1);
+    if (JS_IsNull(v) || JS_IsUndefined(v)) {
+        return api.bind_null ? api.bind_null(stmt, idx) : 0;
+    }
+    if (JS_IsBool(v)) {
+        return api.bind_int64 ? api.bind_int64(stmt, idx, JS_ToBool(ctx, v) ? 1 : 0) : 0;
+    }
+    if (JS_IsNumber(v)) {
+        double d = 0.0;
+        JS_ToFloat64(ctx, &d, v);
+        double ip = 0.0;
+        if (std::modf(d, &ip) == 0.0 && d >= -9007199254740991.0 && d <= 9007199254740991.0 && api.bind_int64) {
+            return api.bind_int64(stmt, idx, static_cast<int64_t>(d));
+        }
+        return api.bind_double ? api.bind_double(stmt, idx, d) : 0;
+    }
+    if (JS_IsObject(v)) {
+        size_t sz = 0;
+        if (uint8_t *ab = JS_GetArrayBuffer(ctx, &sz, v)) {
+            return api.bind_blob ? api.bind_blob(stmt, idx, ab, static_cast<int>(sz), transient) : 0;
+        }
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    size_t slen = 0;
+    const char *cs = JS_ToCStringLen(ctx, &slen, v);
+    int rc = api.bind_text ? api.bind_text(stmt, idx, cs ? cs : "", static_cast<int>(slen), transient) : 0;
+    if (cs) JS_FreeCString(ctx, cs);
+    return rc;
+}
+
+static bool bindSqliteArgs(JSContext *ctx, const SqliteApi &api, void *stmt, int argc, JSValueConst *argv) {
+    if (argc <= 0) return true;
+    if (argc == 1 && JS_IsArray(ctx, argv[0])) {
+        uint32_t len = 0;
+        JSValue lv = JS_GetPropertyStr(ctx, argv[0], "length");
+        JS_ToUint32(ctx, &len, lv);
+        JS_FreeValue(ctx, lv);
+        for (uint32_t i = 0; i < len; ++i) {
+            JSValue item = JS_GetPropertyUint32(ctx, argv[0], i);
+            bindOneSqliteParam(ctx, api, stmt, static_cast<int>(i + 1), item);
+            JS_FreeValue(ctx, item);
+        }
+        return true;
+    }
+    if (argc == 1 && JS_IsObject(argv[0])) {
+        JSPropertyEnum *tab = nullptr;
+        uint32_t len = 0;
+        if (JS_GetOwnPropertyNames(ctx, &tab, &len, argv[0], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+            for (uint32_t i = 0; i < len; ++i) {
+                const char *k = JS_AtomToCString(ctx, tab[i].atom);
+                JSValue val = JS_GetProperty(ctx, argv[0], tab[i].atom);
+                if (k) {
+                    int idx = api.bind_parameter_index ? api.bind_parameter_index(stmt, k) : 0;
+                    if (idx == 0 && api.bind_parameter_index) {
+                        for (const char *pfx : {":", "@", "$"}) {
+                            std::string alt = std::string(pfx) + k;
+                            idx = api.bind_parameter_index(stmt, alt.c_str());
+                            if (idx > 0) break;
+                        }
+                    }
+                    if (idx == 0) {
+                        char *ep = nullptr;
+                        long n = strtol(k, &ep, 10);
+                        if (ep && *ep == '\0' && n > 0) idx = static_cast<int>(n);
+                    }
+                    if (idx > 0) bindOneSqliteParam(ctx, api, stmt, idx, val);
+                    JS_FreeCString(ctx, k);
+                }
+                JS_FreeValue(ctx, val);
+                JS_FreeAtom(ctx, tab[i].atom);
+            }
+            js_free(ctx, tab);
+        }
+        return true;
+    }
+    for (int i = 0; i < argc; ++i) {
+        bindOneSqliteParam(ctx, api, stmt, i + 1, argv[i]);
+    }
+    return true;
+}
+
+static JSValue buildSqliteRow(JSContext *ctx, const SqliteApi &api, void *stmt) {
+    JSValue row = JS_NewObject(ctx);
+    int ncols = api.column_count ? api.column_count(stmt) : 0;
+    for (int c = 0; c < ncols; ++c) {
+        const char *cname = api.column_name ? api.column_name(stmt, c) : nullptr;
+        if (!cname) continue;
+        int ctype = api.column_type ? api.column_type(stmt, c) : 5;
+        JSValue val = JS_NULL;
+        if (ctype == 1 && api.column_int64) { // SQLITE_INTEGER
+            val = JS_NewInt64(ctx, api.column_int64(stmt, c));
+        } else if (ctype == 2 && api.column_double) { // SQLITE_FLOAT
+            val = JS_NewFloat64(ctx, api.column_double(stmt, c));
+        } else if (ctype == 3 && api.column_text) { // SQLITE_TEXT
+            const unsigned char *t = api.column_text(stmt, c);
+            int n = api.column_bytes ? api.column_bytes(stmt, c) : 0;
+            val = t ? JS_NewStringLen(ctx, reinterpret_cast<const char *>(t), static_cast<size_t>(n)) : JS_NewString(ctx, "");
+        } else if (ctype == 4 && api.column_blob) { // SQLITE_BLOB
+            const void *b = api.column_blob(stmt, c);
+            int n = api.column_bytes ? api.column_bytes(stmt, c) : 0;
+            val = JS_NewArrayBufferCopy(ctx, static_cast<const uint8_t *>(b), static_cast<size_t>(std::max(0, n)));
+        }
+        JS_SetPropertyStr(ctx, row, cname, val);
+    }
+    return row;
+}
+
+JSValue js_stmt_bind(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    if (!sw || !sw->stmt || !api.loaded) return JS_ThrowInternalError(ctx, "Statement finalized");
+    api.reset(sw->stmt);
+    if (api.clear_bindings) api.clear_bindings(sw->stmt);
+    bindSqliteArgs(ctx, api, sw->stmt, argc, argv);
+    return JS_DupValue(ctx, thisVal);
+}
+
+JSValue js_stmt_step(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    if (!sw || !sw->stmt || !api.loaded) return JS_FALSE;
+    int rc = api.step(sw->stmt);
+    if (rc == 100) return JS_TRUE; // SQLITE_ROW
+    if (rc == 101) return JS_FALSE; // SQLITE_DONE
+    const char *msg = (sw->db && api.errmsg) ? api.errmsg(sw->db) : "sqlite step error";
+    return JS_ThrowInternalError(ctx, "%s", msg ? msg : "sqlite step error");
+}
+
+JSValue js_stmt_row(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    if (!sw || !sw->stmt || !api.loaded) return JS_UNDEFINED;
+    if (argc > 0) {
+        api.reset(sw->stmt);
+        if (api.clear_bindings) api.clear_bindings(sw->stmt);
+        bindSqliteArgs(ctx, api, sw->stmt, argc, argv);
+        int rc = api.step(sw->stmt);
+        if (rc != 100) return JS_UNDEFINED;
+    }
+    return buildSqliteRow(ctx, api, sw->stmt);
+}
+
+JSValue js_stmt_all(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    if (!sw || !sw->stmt || !api.loaded) return JS_NewArray(ctx);
+    api.reset(sw->stmt);
+    if (argc > 0) {
+        if (api.clear_bindings) api.clear_bindings(sw->stmt);
+        bindSqliteArgs(ctx, api, sw->stmt, argc, argv);
+    }
+    JSValue arr = JS_NewArray(ctx);
+    uint32_t idx = 0;
+    while (true) {
+        int rc = api.step(sw->stmt);
+        if (rc == 100) {
+            JS_SetPropertyUint32(ctx, arr, idx++, buildSqliteRow(ctx, api, sw->stmt));
+        } else if (rc == 101) {
+            break;
+        } else {
+            JS_FreeValue(ctx, arr);
+            const char *msg = (sw->db && api.errmsg) ? api.errmsg(sw->db) : "sqlite step error";
+            return JS_ThrowInternalError(ctx, "%s", msg ? msg : "sqlite step error");
+        }
+    }
+    api.reset(sw->stmt);
+    return arr;
+}
+
+JSValue js_stmt_run(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    if (!sw || !sw->stmt || !api.loaded) return JS_ThrowInternalError(ctx, "Statement finalized");
+    api.reset(sw->stmt);
+    if (argc > 0) {
+        if (api.clear_bindings) api.clear_bindings(sw->stmt);
+        bindSqliteArgs(ctx, api, sw->stmt, argc, argv);
+    }
+    int rc = 101;
+    do {
+        rc = api.step(sw->stmt);
+    } while (rc == 100);
+    api.reset(sw->stmt);
+    if (rc != 101) {
+        const char *msg = (sw->db && api.errmsg) ? api.errmsg(sw->db) : "sqlite run error";
+        return JS_ThrowInternalError(ctx, "%s", msg ? msg : "sqlite run error");
+    }
+    JSValue res = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, res, "changes", JS_NewInt32(ctx, (sw->db && api.changes) ? api.changes(sw->db) : 0));
+    JS_SetPropertyStr(ctx, res, "lastInsertRowid", JS_NewInt64(ctx, (sw->db && api.last_insert_rowid) ? api.last_insert_rowid(sw->db) : 0));
+    return res;
+}
+
+JSValue js_stmt_reset(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    if (sw && sw->stmt && api.loaded) api.reset(sw->stmt);
+    return JS_DupValue(ctx, thisVal);
+}
+
+JSValue js_stmt_clearBindings(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    if (sw && sw->stmt && api.clear_bindings) api.clear_bindings(sw->stmt);
+    return JS_DupValue(ctx, thisVal);
+}
+
+JSValue js_stmt_finalize(JSContext *, JSValueConst thisVal, int, JSValueConst *) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    if (sw && sw->stmt && api.finalize) {
+        api.finalize(sw->stmt);
+        sw->stmt = nullptr;
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue js_stmt_columnNameList(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    JSValue arr = JS_NewArray(ctx);
+    if (sw && sw->stmt && api.column_count && api.column_name) {
+        int n = api.column_count(sw->stmt);
+        for (int i = 0; i < n; ++i) {
+            const char *c = api.column_name(sw->stmt, i);
+            JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), JS_NewString(ctx, c ? c : ""));
+        }
+    }
+    return arr;
+}
+
+JSValue js_stmt_bindParameterList(JSContext *ctx, JSValueConst thisVal, int, JSValueConst *) {
+    auto *sw = static_cast<SqliteStmtWrap *>(JS_GetOpaque(thisVal, g_sqliteStmtClassId));
+    auto &api = getSqliteApi();
+    JSValue arr = JS_NewArray(ctx);
+    if (sw && sw->stmt && api.bind_parameter_count && api.bind_parameter_name) {
+        int n = api.bind_parameter_count(sw->stmt);
+        for (int i = 1; i <= n; ++i) {
+            const char *p = api.bind_parameter_name(sw->stmt, i);
+            JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i - 1), JS_NewString(ctx, p ? p : "?"));
+        }
+    }
+    return arr;
+}
+
+JSValue js_sqlite_db_open(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *dw = static_cast<SqliteDbWrap *>(JS_GetOpaque(thisVal, g_sqliteDbClassId));
+    auto &api = getSqliteApi();
+    if (!dw || !api.loaded) return JS_FALSE;
+    if (dw->db) { api.close_v2(dw->db); dw->db = nullptr; }
+    std::string raw = (argc >= 1) ? extractFsPathArg(ctx, argv[0]) : ":memory:";
+    std::string path = (raw == ":memory:" || raw.empty()) ? raw : resolveFsPath(ctx, raw, true);
+    if (!path.empty() && path != ":memory:") ensureParentDirPosix(path);
+    int flags = 6; // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+    if (argc >= 2 && JS_IsNumber(argv[1])) JS_ToInt32(ctx, &flags, argv[1]);
+    int rc = api.open_v2(path.empty() ? ":memory:" : path.c_str(), &dw->db, flags, nullptr);
+    if (rc != 0) {
+        const char *msg = (dw->db && api.errmsg) ? api.errmsg(dw->db) : "sqlite open failed";
+        if (dw->db) { api.close_v2(dw->db); dw->db = nullptr; }
+        return JS_ThrowInternalError(ctx, "%s", msg ? msg : "sqlite open failed");
+    }
+    return JS_TRUE;
+}
+
+JSValue js_sqlite_db_close(JSContext *, JSValueConst thisVal, int, JSValueConst *) {
+    auto *dw = static_cast<SqliteDbWrap *>(JS_GetOpaque(thisVal, g_sqliteDbClassId));
+    auto &api = getSqliteApi();
+    if (dw && api.loaded) {
+        for (auto *sw : dw->stmts) {
+            if (sw && sw->stmt && api.finalize) {
+                api.finalize(sw->stmt);
+                sw->stmt = nullptr;
+            }
+            if (sw) { sw->owner = nullptr; sw->db = nullptr; }
+        }
+        dw->stmts.clear();
+        if (dw->db) { api.close_v2(dw->db); dw->db = nullptr; }
+    }
+    return JS_TRUE;
+}
+
+JSValue js_sqlite_db_exec(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *dw = static_cast<SqliteDbWrap *>(JS_GetOpaque(thisVal, g_sqliteDbClassId));
+    auto &api = getSqliteApi();
+    if (!dw || !dw->db || !api.loaded || argc < 1) return JS_ThrowInternalError(ctx, "Database not open");
+    const char *sql = JS_ToCString(ctx, argv[0]);
+    if (!sql) return JS_FALSE;
+    const char *tail = sql;
+    while (tail && *tail) {
+        while (*tail && (*tail == ' ' || *tail == '\t' || *tail == '\n' || *tail == '\r' || *tail == ';')) ++tail;
+        if (!*tail) break;
+        void *stmt = nullptr;
+        const char *next = nullptr;
+        int rc = api.prepare_v2(dw->db, tail, -1, &stmt, &next);
+        if (rc != 0) {
+            const char *msg = api.errmsg ? api.errmsg(dw->db) : "sqlite prepare error";
+            JS_FreeCString(ctx, sql);
+            return JS_ThrowInternalError(ctx, "%s", msg ? msg : "sqlite prepare error");
+        }
+        if (stmt) {
+            int s = 101;
+            do { s = api.step(stmt); } while (s == 100);
+            api.finalize(stmt);
+            if (s != 101) {
+                const char *msg = api.errmsg ? api.errmsg(dw->db) : "sqlite exec error";
+                JS_FreeCString(ctx, sql);
+                return JS_ThrowInternalError(ctx, "%s", msg ? msg : "sqlite exec error");
+            }
+        }
+        tail = (next && next > tail) ? next : nullptr;
+    }
+    JS_FreeCString(ctx, sql);
+    return JS_TRUE;
+}
+
+JSValue js_sqlite_db_prepare(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv) {
+    auto *dw = static_cast<SqliteDbWrap *>(JS_GetOpaque(thisVal, g_sqliteDbClassId));
+    auto &api = getSqliteApi();
+    if (!dw || !dw->db || !api.loaded || argc < 1) return JS_ThrowInternalError(ctx, "Database not open");
+    const char *sql = JS_ToCString(ctx, argv[0]);
+    if (!sql) return JS_ThrowInternalError(ctx, "Invalid SQL");
+    void *stmt = nullptr;
+    int rc = api.prepare_v2(dw->db, sql, -1, &stmt, nullptr);
+    JS_FreeCString(ctx, sql);
+    if (rc != 0 || !stmt) {
+        const char *msg = api.errmsg ? api.errmsg(dw->db) : "sqlite prepare error";
+        return JS_ThrowInternalError(ctx, "%s", msg ? msg : "sqlite prepare error");
+    }
+    JSValue stObj = JS_NewObjectClass(ctx, g_sqliteStmtClassId);
+    auto *sw = new SqliteStmtWrap{dw, stmt, dw->db};
+    dw->stmts.push_back(sw);
+    JS_SetOpaque(stObj, sw);
+    JS_SetPropertyStr(ctx, stObj, "bind", JS_NewCFunction(ctx, js_stmt_bind, "bind", 1));
+    JS_SetPropertyStr(ctx, stObj, "step", JS_NewCFunction(ctx, js_stmt_step, "step", 0));
+    JS_SetPropertyStr(ctx, stObj, "row", JS_NewCFunction(ctx, js_stmt_row, "row", 0));
+    JS_SetPropertyStr(ctx, stObj, "get", JS_NewCFunction(ctx, js_stmt_row, "get", 0));
+    JS_SetPropertyStr(ctx, stObj, "all", JS_NewCFunction(ctx, js_stmt_all, "all", 0));
+    JS_SetPropertyStr(ctx, stObj, "run", JS_NewCFunction(ctx, js_stmt_run, "run", 0));
+    JS_SetPropertyStr(ctx, stObj, "reset", JS_NewCFunction(ctx, js_stmt_reset, "reset", 0));
+    JS_SetPropertyStr(ctx, stObj, "clearBindings", JS_NewCFunction(ctx, js_stmt_clearBindings, "clearBindings", 0));
+    JS_SetPropertyStr(ctx, stObj, "finalize", JS_NewCFunction(ctx, js_stmt_finalize, "finalize", 0));
+    JS_SetPropertyStr(ctx, stObj, "columnNameList", JS_NewCFunction(ctx, js_stmt_columnNameList, "columnNameList", 0));
+    JS_SetPropertyStr(ctx, stObj, "bindParameterList", JS_NewCFunction(ctx, js_stmt_bindParameterList, "bindParameterList", 0));
+    return stObj;
+}
+
+JSValue js_sqlite_db_ctor(JSContext *ctx, JSValueConst newTarget, int argc, JSValueConst *argv) {
+    ensureSqliteClassesRegistered(ctx);
+    auto &api = getSqliteApi();
+    if (!api.loaded) return JS_ThrowInternalError(ctx, "libsqlite3 unavailable");
+    JSValue proto = JS_IsUndefined(newTarget) ? JS_UNDEFINED : JS_GetPropertyStr(ctx, newTarget, "prototype");
+    JSValue obj = JS_IsObject(proto)
+        ? JS_NewObjectProtoClass(ctx, proto, g_sqliteDbClassId)
+        : JS_NewObjectClass(ctx, g_sqliteDbClassId);
+    JS_FreeValue(ctx, proto);
+    if (JS_IsException(obj)) return obj;
+    auto *dw = new SqliteDbWrap();
+    JS_SetOpaque(obj, dw);
+    JS_SetPropertyStr(ctx, obj, "open", JS_NewCFunction(ctx, js_sqlite_db_open, "open", 2));
+    JS_SetPropertyStr(ctx, obj, "close", JS_NewCFunction(ctx, js_sqlite_db_close, "close", 0));
+    JS_SetPropertyStr(ctx, obj, "exec", JS_NewCFunction(ctx, js_sqlite_db_exec, "exec", 1));
+    JS_SetPropertyStr(ctx, obj, "prepare", JS_NewCFunction(ctx, js_sqlite_db_prepare, "prepare", 1));
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+        JSValue openRet = js_sqlite_db_open(ctx, obj, argc, argv);
+        if (JS_IsException(openRet)) {
+            JS_FreeValue(ctx, obj);
+            return openRet;
+        }
+        JS_FreeValue(ctx, openRet);
+    }
+    return obj;
+}
+
+JSValue js_sqlite_open_fn(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    return js_sqlite_db_ctor(ctx, JS_UNDEFINED, argc, argv);
 }
 
 // Helper to build a QuickJS C module exporting both named functions and `default` (+ optional alias)
@@ -2076,8 +3521,36 @@ struct ModSpec {
     const ExportEntry *list = nullptr;
     size_t count = 0;
     const char *alias = nullptr;
+    JSCFunction *customCtor = nullptr;
+    int ctorNargs = 1;
 };
 static std::unordered_map<std::string, ModSpec> g_modSpecs;
+
+std::vector<const char *> moduleSignalNames(const std::string &modNameStr) {
+    if (modNameStr == "global") {
+        return {"textEditFinished", "gripHandChanged", "topPanelShowingStatusChanged"};
+    }
+    if (modNameStr == "soundPlayer" || modNameStr == "sound_player" ||
+        modNameStr == "audioPlayer" || modNameStr == "mediaPlayer") {
+        return {"playFinished", "playError", "playStarted", "playStopped"};
+    }
+    if (modNameStr == "brightness") {
+        return {"brightnessChanged"};
+    }
+    if (modNameStr == "bluetooth") {
+        return {"statusChanged", "connectStatusChanged"};
+    }
+    if (modNameStr == "headSetInfo") {
+        return {"connectStatusChanged"};
+    }
+    if (modNameStr == "buttonEvent") {
+        return {"buttonEvent"};
+    }
+    if (modNameStr == "updater" || modNameStr == "ota") {
+        return {"updateInfo"};
+    }
+    return {};
+}
 
 JSValue js_jqsignal_on(JSContext *ctx, JSValueConst thisVal, int argc, JSValueConst *argv,
                        int /*magic*/, JSValue *funcData) {
@@ -2131,32 +3604,47 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
         JS_SetPropertyStr(c, defObj, spec.list[i].name, JS_DupValue(c, fnVal));
         JS_SetModuleExport(c, m, spec.list[i].name, fnVal);
     }
-    if (modNameStr == "global") {
-        JSValue sig = createJqSignalObject(c, "textEditFinished");
-        JS_SetPropertyStr(c, defObj, "textEditFinished", JS_DupValue(c, sig));
-        JS_SetModuleExport(c, m, "textEditFinished", sig);
-        JSValue gripSig = createJqSignalObject(c, "gripHandChanged");
-        JS_SetPropertyStr(c, defObj, "gripHandChanged", JS_DupValue(c, gripSig));
-        JS_SetModuleExport(c, m, "gripHandChanged", gripSig);
-    } else if (modNameStr == "soundPlayer" || modNameStr == "audioPlayer" || modNameStr == "mediaPlayer") {
-        for (const char *sigName : {"playFinished", "playError", "playStarted", "playStopped"}) {
-            JSValue sig = createJqSignalObject(c, sigName);
-            JS_SetPropertyStr(c, defObj, sigName, JS_DupValue(c, sig));
-            JS_SetModuleExport(c, m, sigName, sig);
-        }
+
+    auto signals = moduleSignalNames(modNameStr);
+    for (const char *sigName : signals) {
+        JSValue sig = createJqSignalObject(c, sigName);
+        JS_SetPropertyStr(c, defObj, sigName, JS_DupValue(c, sig));
+        JS_SetModuleExport(c, m, sigName, sig);
     }
+
+    if (modNameStr == "pm") {
+        JS_SetPropertyStr(c, defObj, "SUCCESS", JS_NewInt32(c, 0));
+        JS_SetModuleExport(c, m, "SUCCESS", JS_NewInt32(c, 0));
+    } else if (modNameStr == "sqlite3") {
+        JS_SetPropertyStr(c, defObj, "OPEN_READONLY", JS_NewInt32(c, 1));
+        JS_SetPropertyStr(c, defObj, "OPEN_READWRITE", JS_NewInt32(c, 2));
+        JS_SetPropertyStr(c, defObj, "OPEN_CREATE", JS_NewInt32(c, 4));
+        JS_SetModuleExport(c, m, "OPEN_READONLY", JS_NewInt32(c, 1));
+        JS_SetModuleExport(c, m, "OPEN_READWRITE", JS_NewInt32(c, 2));
+        JS_SetModuleExport(c, m, "OPEN_CREATE", JS_NewInt32(c, 4));
+    }
+
     if (spec.alias) {
-        JSValue ctor = JS_NewCFunctionData(c, js_cmod_alias_ctor, 0, 0, 1, &defObj);
-        JS_SetConstructorBit(c, ctor, 1);
-        JS_SetConstructor(c, ctor, defObj);
-        for (size_t i = 0; i < spec.count; ++i) {
-            JSValue prop = JS_GetPropertyStr(c, defObj, spec.list[i].name);
-            JS_SetPropertyStr(c, ctor, spec.list[i].name, prop);
-        }
-        if (modNameStr == "soundPlayer" || modNameStr == "audioPlayer" || modNameStr == "mediaPlayer") {
-            for (const char *sigName : {"playFinished", "playError", "playStarted", "playStopped"}) {
+        JSValue ctor = JS_UNDEFINED;
+        if (spec.customCtor) {
+            ctor = JS_NewCFunction2(c, spec.customCtor, spec.alias, spec.ctorNargs, JS_CFUNC_constructor, 0);
+            JSValue proto = JS_NewObject(c);
+            JS_SetConstructor(c, ctor, proto);
+            JS_FreeValue(c, proto);
+        } else {
+            ctor = JS_NewCFunctionData(c, js_cmod_alias_ctor, 0, 0, 1, &defObj);
+            JS_SetConstructorBit(c, ctor, 1);
+            JS_SetConstructor(c, ctor, defObj);
+            for (size_t i = 0; i < spec.count; ++i) {
+                JSValue prop = JS_GetPropertyStr(c, defObj, spec.list[i].name);
+                JS_SetPropertyStr(c, ctor, spec.list[i].name, prop);
+            }
+            for (const char *sigName : signals) {
                 JSValue prop = JS_GetPropertyStr(c, defObj, sigName);
                 JS_SetPropertyStr(c, ctor, sigName, prop);
+            }
+            if (modNameStr == "pm") {
+                JS_SetPropertyStr(c, ctor, "SUCCESS", JS_NewInt32(c, 0));
             }
         }
         JS_SetPropertyStr(c, defObj, spec.alias, JS_DupValue(c, ctor));
@@ -2168,22 +3656,23 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
 
 template <size_t N>
 JSModuleDef *buildSimpleCModule(JSContext *ctx, const char *modName,
-                                const ExportEntry (&entries)[N], const char *extraAlias = nullptr) {
-    g_modSpecs[modName] = ModSpec{entries, N, extraAlias};
+                                const ExportEntry (&entries)[N], const char *extraAlias = nullptr,
+                                JSCFunction *customCtor = nullptr, int ctorNargs = 1) {
+    g_modSpecs[modName] = ModSpec{entries, N, extraAlias, customCtor, ctorNargs};
     JSModuleDef *m = JS_NewCModule(ctx, modName, genericCModuleInit);
     if (!m) return nullptr;
     for (size_t i = 0; i < N; ++i) {
         JS_AddModuleExport(ctx, m, entries[i].name);
     }
-    if (strcmp(modName, "global") == 0) {
-        JS_AddModuleExport(ctx, m, "textEditFinished");
-        JS_AddModuleExport(ctx, m, "gripHandChanged");
-    } else if (strcmp(modName, "soundPlayer") == 0 ||
-               strcmp(modName, "audioPlayer") == 0 ||
-               strcmp(modName, "mediaPlayer") == 0) {
-        for (const char *sigName : {"playFinished", "playError", "playStarted", "playStopped"}) {
-            JS_AddModuleExport(ctx, m, sigName);
-        }
+    for (const char *sigName : moduleSignalNames(modName)) {
+        JS_AddModuleExport(ctx, m, sigName);
+    }
+    if (strcmp(modName, "pm") == 0) {
+        JS_AddModuleExport(ctx, m, "SUCCESS");
+    } else if (strcmp(modName, "sqlite3") == 0) {
+        JS_AddModuleExport(ctx, m, "OPEN_READONLY");
+        JS_AddModuleExport(ctx, m, "OPEN_READWRITE");
+        JS_AddModuleExport(ctx, m, "OPEN_CREATE");
     }
     if (extraAlias) JS_AddModuleExport(ctx, m, extraAlias);
     JS_AddModuleExport(ctx, m, "default");
@@ -2202,6 +3691,7 @@ JSModuleDef *loadGlobalModule(JSContext *ctx, const char *name) {
         {"off", js_global_off, 2},
         {"getBrightness", js_global_getBrightness, 0},
         {"setBrightness", js_global_setBrightness, 1},
+        {"getTopPanelShowing", js_global_getTopPanelShowing, 0},
         {"openPowerMenu", js_global_openPowerMenu, 0},
         {"getGripHand", js_global_getGripHand, 1},
         {"setGripHand", js_global_setGripHand, 1},
@@ -2306,6 +3796,9 @@ JSModuleDef *loadPmModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"getInstalledPackages", js_pm_list, 1},
         {"listPackages", js_pm_list, 1},
+        {"getPackageInfo", js_pm_getPackageInfo, 1},
+        {"installPackage", js_pm_installPackage, 1},
+        {"removePackage", js_pm_uninstall, 1},
         {"getRunningApps", js_pm_getRunningApps, 1},
         {"listRunningApps", js_pm_getRunningApps, 1},
         {"getAudioStatus", js_pm_getAudioStatus, 1},
@@ -2318,6 +3811,99 @@ JSModuleDef *loadPmModule(JSContext *ctx, const char *name) {
         {"off", js_noop_stub, 2},
     };
     return buildSimpleCModule(ctx, name, kEntries, "PM");
+}
+
+JSModuleDef *loadAmModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"startApp", js_am_startApp, 2},
+        {"launch", js_am_startApp, 2},
+        {"stopApp", js_pm_stopApp, 1},
+        {"killApp", js_pm_stopApp, 1},
+        {"getRunningApps", js_pm_getRunningApps, 1},
+        {"getTopApp", js_am_getTopApp, 1},
+        {"moveToBack", js_am_moveToBack, 0},
+        {"hide", js_am_moveToBack, 0},
+        {"closeApp", js_am_closeApp, 1},
+        {"hasWindowFocus", js_am_hasWindowFocus, 0},
+        {"isAttachedToWindow", js_am_isAttachedToWindow, 0},
+        {"on", js_noop_stub, 2},
+        {"off", js_noop_stub, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "AM");
+}
+
+JSModuleDef *loadFsModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"exists", js_fs_exists, 1},
+        {"existsSync", js_fs_existsSync, 1},
+        {"stat", js_fs_stat, 1},
+        {"statSync", js_fs_statSync, 1},
+        {"readdir", js_fs_readdir, 1},
+        {"readdirSync", js_fs_readdirSync, 1},
+        {"readFile", js_fs_readFile, 2},
+        {"readFileSync", js_fs_readFileSync, 2},
+        {"writeFile", js_fs_writeFile, 3},
+        {"writeFileSync", js_fs_writeFileSync, 3},
+        {"mkdir", js_fs_mkdir, 2},
+        {"mkdirSync", js_fs_mkdirSync, 2},
+        {"rm", js_fs_rm, 2},
+        {"rmSync", js_fs_rmSync, 2},
+        {"unlink", js_fs_unlink, 1},
+        {"unlinkSync", js_fs_unlinkSync, 1},
+        {"rmdir", js_fs_rmdir, 2},
+        {"rename", js_fs_rename, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "FS");
+}
+
+JSModuleDef *loadStorageModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"getStorage", js_storage_get, 2},
+        {"setStorage", js_storage_set, 2},
+        {"getStorageKeys", js_storage_keys, 1},
+        {"removeStorage", js_storage_remove, 1},
+        {"clearStorage", js_storage_clear, 1},
+        {"getItem", js_storage_getItemSync, 1},
+        {"setItem", js_storage_setItemSync, 2},
+        {"removeItem", js_storage_removeItemSync, 1},
+        {"clear", js_storage_clearSync, 0},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Storage");
+}
+
+JSModuleDef *loadCryptoModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"md5", js_crypto_md5, 1},
+        {"hashFile", js_crypto_hashFile, 2},
+        {"createHash", js_crypto_createHash, 1},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Hash", js_hash_ctor, 1);
+}
+
+JSModuleDef *loadZipModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"unzip", js_zip_unzip, 2},
+        {"extract", js_zip_unzip, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "ZipFile", js_zip_ctor, 1);
+}
+
+JSModuleDef *loadSqlite3Module(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"open", js_sqlite_open_fn, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Database", js_sqlite_db_ctor, 2);
+}
+
+JSModuleDef *loadBrightnessModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"getBrightness", js_global_getBrightness, 0},
+        {"setBrightness", js_global_setBrightness, 1},
+        {"setAutoSleepTime", js_brightness_setAutoSleepTime, 1},
+        {"on", js_global_on, 2},
+        {"off", js_global_off, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Brightness");
 }
 
 JSModuleDef *loadHttpModule(JSContext *ctx, const char *name) {
@@ -2587,6 +4173,23 @@ std::string resolveAppLocalPath(JSContext *ctx, const std::string &p) {
     return base + "/" + p;
 }
 
+std::string resolveFsPath(JSContext *ctx, const std::string &p, bool forWrite) {
+    auto *op = static_cast<JQuick::AppContextOpaque *>(JS_GetContextOpaque(ctx));
+    std::string base = op ? op->workspace : ".";
+    std::string dataBase = (op && !op->dataDir.empty()) ? op->dataDir : base;
+    if (p.empty()) return dataBase;
+    if (p[0] == '/' || p.rfind("file://", 0) == 0 ||
+        p.rfind("internal://", 0) == 0 || p.rfind("falcon://", 0) == 0) {
+        return resolveAppLocalPath(ctx, p);
+    }
+    std::string dataPath = dataBase + "/" + p;
+    if (!forWrite && ::access(dataPath.c_str(), F_OK) != 0) {
+        std::string appPath = base + "/" + p;
+        if (::access(appPath.c_str(), F_OK) == 0) return appPath;
+    }
+    return dataPath;
+}
+
 std::string extractOptStrProp(JSContext *ctx, JSValueConst v, const char *prop, const std::string &def) {
     if (!JS_IsObject(v)) return def;
     JSValue pv = JS_GetPropertyStr(ctx, v, prop);
@@ -2750,6 +4353,10 @@ JSModuleDef *loadStubModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"getInfo", js_noop_stub, 1},
         {"getStatus", js_noop_stub, 1},
+        {"isConnected", js_stub_false, 0},
+        {"isReady", js_stub_true, 0},
+        {"getConnectedDevices", js_stub_empty_array, 0},
+        {"getUpdateInfo", js_stub_update_info, 1},
         {"start", js_noop_stub, 1},
         {"stop", js_noop_stub, 1},
         {"report", js_noop_stub, 1},
@@ -2757,7 +4364,14 @@ JSModuleDef *loadStubModule(JSContext *ctx, const char *name) {
         {"on", js_noop_stub, 2},
         {"off", js_noop_stub, 2},
     };
-    return buildSimpleCModule(ctx, name, kEntries);
+    const char *alias = nullptr;
+    if (strcmp(name, "bluetooth") == 0) alias = "Bluetooth";
+    else if (strcmp(name, "headSetInfo") == 0) alias = "HeadSetInfo";
+    else if (strcmp(name, "buttonEvent") == 0) alias = "ButtonEvent";
+    else if (strcmp(name, "gsensor") == 0) alias = "GSensor";
+    else if (strcmp(name, "updater") == 0) alias = "Updater";
+    else if (strcmp(name, "ota") == 0) alias = "Ota";
+    return buildSimpleCModule(ctx, name, kEntries, alias);
 }
 
 } // namespace
@@ -2777,11 +4391,19 @@ void registerAllSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("batteryInfo", loadBatteryModule);
     registerCModuleLoader("volume", loadVolumeModule);
     registerCModuleLoader("soundPlayer", loadSoundModule);
+    registerCModuleLoader("sound_player", loadSoundModule);
     registerCModuleLoader("audioPlayer", loadSoundModule);
     registerCModuleLoader("mediaPlayer", loadSoundModule);
     registerCModuleLoader("wifi", loadWifiModule);
     registerCModuleLoader("pm", loadPmModule);
-    registerCModuleLoader("$am", loadPmModule);
+    registerCModuleLoader("$am", loadAmModule);
+    registerCModuleLoader("am", loadAmModule);
+    registerCModuleLoader("fs", loadFsModule);
+    registerCModuleLoader("storage", loadStorageModule);
+    registerCModuleLoader("crypto", loadCryptoModule);
+    registerCModuleLoader("zip", loadZipModule);
+    registerCModuleLoader("sqlite3", loadSqlite3Module);
+    registerCModuleLoader("brightness", loadBrightnessModule);
     registerCModuleLoader("http", loadHttpModule);
     registerCModuleLoader("$http", loadHttpModule);
     registerCModuleLoader("fetch", loadHttpModule);
