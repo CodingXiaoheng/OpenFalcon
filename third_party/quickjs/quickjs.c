@@ -1088,8 +1088,8 @@ static JSValue JS_InvokeFree(JSContext *ctx, JSValue this_val, JSAtom atom,
                              int argc, JSValueConst *argv);
 static __exception int JS_ToArrayLengthFree(JSContext *ctx, uint32_t *plen,
                                             JSValue val, BOOL is_array_ctor);
-static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
-                             JSValueConst val, int flags, int scope_idx);
+JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
+                      JSValueConst val, int flags, int scope_idx);
 JSValue __attribute__((format(printf, 2, 3))) JS_ThrowInternalError(JSContext *ctx, const char *fmt, ...);
 static __maybe_unused void JS_DumpAtoms(JSRuntime *rt);
 static __maybe_unused void JS_DumpString(JSRuntime *rt, const JSString *p);
@@ -6727,7 +6727,7 @@ JSValue JS_Throw(JSContext *ctx, JSValue obj)
     JSRuntime *rt = ctx->rt;
     JS_FreeValue(ctx, rt->current_exception);
     rt->current_exception = obj;
-    rt->current_exception_is_uncatchable = FALSE;
+    rt->current_exception_is_uncatchable = JS_IsUncatchableError(ctx, obj);
     return JS_EXCEPTION;
 }
 
@@ -10320,6 +10320,31 @@ BOOL JS_IsError(JSContext *ctx, JSValueConst val)
     return (p->class_id == JS_CLASS_ERROR);
 }
 
+JS_BOOL JS_IsUncatchableError(JSContext *ctx, JSValueConst val)
+{
+    JSObject *p;
+    (void)ctx;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
+        return FALSE;
+    p = JS_VALUE_GET_OBJ(val);
+    return (p->class_id == JS_CLASS_ERROR && p->u.opaque != NULL);
+}
+
+void JS_SetUncatchableError(JSContext *ctx, JSValueConst val, JS_BOOL flag)
+{
+    JSObject *p;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
+        return;
+    p = JS_VALUE_GET_OBJ(val);
+    if (p->class_id == JS_CLASS_ERROR) {
+        p->u.opaque = flag ? (void *)(intptr_t)1 : NULL;
+        if (ctx && JS_VALUE_GET_TAG(ctx->rt->current_exception) == JS_TAG_OBJECT &&
+            JS_VALUE_GET_OBJ(ctx->rt->current_exception) == p) {
+            ctx->rt->current_exception_is_uncatchable = (flag != 0);
+        }
+    }
+}
+
 /* must be called after JS_Throw() */
 void JS_SetUncatchableException(JSContext *ctx, BOOL flag)
 {
@@ -10328,6 +10353,8 @@ void JS_SetUncatchableException(JSContext *ctx, BOOL flag)
 
 void JS_ResetUncatchableError(JSContext *ctx)
 {
+    if (!ctx) return;
+    JS_SetUncatchableError(ctx, ctx->rt->current_exception, FALSE);
     JS_SetUncatchableException(ctx, FALSE);
 }
 
@@ -12908,7 +12935,7 @@ static JSValue js_dtoa2(JSContext *ctx,
     return res;
 }
 
-static JSValue JS_ToStringInternal(JSContext *ctx, JSValueConst val, BOOL is_ToPropertyKey)
+JSValue JS_ToStringInternal(JSContext *ctx, JSValueConst val, BOOL is_ToPropertyKey)
 {
     uint32_t tag;
     char buf[32];
@@ -21127,7 +21154,7 @@ static __attribute__((format(printf, 3, 4))) int js_parse_error_pos(JSParseState
     return ret;
 }
 
-static __attribute__((format(printf, 2, 3))) int js_parse_error(JSParseState *s, const char *fmt, ...)
+__attribute__((format(printf, 2, 3))) int js_parse_error(JSParseState *s, const char *fmt, ...)
 {
     va_list ap;
     int ret;
@@ -36032,8 +36059,8 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     return ret;
 }
 
-static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
-                             JSValueConst val, int flags, int scope_idx)
+JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
+                      JSValueConst val, int flags, int scope_idx)
 {
     JSValue ret;
     const char *str;
@@ -56160,3 +56187,249 @@ void JS_AddIntrinsicWeakRef(JSContext *ctx)
                                countof(js_finrec_proto_funcs));
     JS_NewGlobalCConstructor(ctx, "FinalizationRegistry", js_finrec_constructor, 1, ctx->class_proto[JS_CLASS_FINALIZATION_REGISTRY]);
 }
+
+/* Additional QuickJS / QJS compatibility exports */
+int JSStringToCStr(JSRuntime *rt, JSString *p, DynBuf *dbuf)
+{
+    uint32_t i;
+    (void)rt;
+    if (!dbuf) return -1;
+    if (!p) {
+        dbuf_putstr(dbuf, "<null>");
+        dbuf_putc(dbuf, '\0');
+        return dbuf_error(dbuf) ? -1 : 0;
+    }
+    for (i = 0; i < p->len; i++) {
+        uint32_t c = string_get(p, i);
+        if (c == '"' || c == '\\') {
+            dbuf_putc(dbuf, '\\');
+            dbuf_putc(dbuf, (uint8_t)c);
+        } else if (c >= 32 && c <= 126) {
+            dbuf_putc(dbuf, (uint8_t)c);
+        } else if (c == '\n') {
+            dbuf_putstr(dbuf, "\\n");
+        } else if (c == '\r') {
+            dbuf_putstr(dbuf, "\\r");
+        } else if (c == '\t') {
+            dbuf_putstr(dbuf, "\\t");
+        } else {
+            dbuf_printf(dbuf, "\\u%04x", (unsigned int)c);
+        }
+    }
+    dbuf_putc(dbuf, '\0');
+    return dbuf_error(dbuf) ? -1 : 0;
+}
+
+int JSStringToCStrUtf8(JSRuntime *rt, JSString *p, DynBuf *dbuf)
+{
+    uint32_t i;
+    uint8_t ubuf[UTF8_CHAR_LEN_MAX];
+    (void)rt;
+    if (!dbuf) return -1;
+    if (!p) {
+        dbuf_putstr(dbuf, "<null>");
+        dbuf_putc(dbuf, '\0');
+        return dbuf_error(dbuf) ? -1 : 0;
+    }
+    for (i = 0; i < p->len; i++) {
+        uint32_t c = string_get(p, i);
+        if (p->is_wide_char && is_hi_surrogate(c) && i + 1 < p->len) {
+            uint32_t c2 = string_get(p, i + 1);
+            if (is_lo_surrogate(c2)) {
+                c = from_surrogate(c, c2);
+                i++;
+            }
+        }
+        int n = unicode_to_utf8(ubuf, c);
+        if (n > 0) dbuf_put(dbuf, ubuf, (size_t)n);
+    }
+    dbuf_putc(dbuf, '\0');
+    return dbuf_error(dbuf) ? -1 : 0;
+}
+
+JSAtom QJS_SetModuleName(JSContext *ctx, JSModuleDef *m, JSAtom module_name)
+{
+    if (!ctx || !m) return JS_ATOM_NULL;
+    if (m->module_name)
+        JS_FreeAtom(ctx, m->module_name);
+    m->module_name = JS_DupAtom(ctx, module_name);
+    return m->module_name;
+}
+
+JSClassID QJS_GetJSClassId(JSContext *ctx, JSValueConst obj)
+{
+    (void)ctx;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return 0;
+    return JS_VALUE_GET_OBJ(obj)->class_id;
+}
+
+JSValue QJS_GetJSClassIdName(JSContext *ctx, JSValueConst obj)
+{
+    JSObject *p;
+    if (!ctx || JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return JS_NULL;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (!ctx->rt || p->class_id >= ctx->rt->class_count)
+        return JS_NULL;
+    return JS_AtomToString(ctx, ctx->rt->class_array[p->class_id].class_name);
+}
+
+JS_BOOL QJS_IsSameValue(JSContext *ctx, JSValueConst v1, JSValueConst v2)
+{
+    return js_strict_eq2(ctx, JS_DupValue(ctx, v1), JS_DupValue(ctx, v2), JS_EQ_SAME_VALUE);
+}
+
+JSValue QJS_CompileScript(JSContext *ctx, int argc, const char **argv,
+                          const char *body, const char *filename)
+{
+    DynBuf db;
+    int i;
+    JSValue fn;
+    if (!ctx || !body) return JS_EXCEPTION;
+    dbuf_init(&db);
+    dbuf_putstr(&db, "(function CompiledFunc(");
+    for (i = 0; i < argc; i++) {
+        if (i > 0) dbuf_putc(&db, ',');
+        dbuf_putstr(&db, argv && argv[i] ? argv[i] : "_");
+    }
+    dbuf_putstr(&db, ") {");
+    dbuf_putstr(&db, body);
+    dbuf_putstr(&db, "})");
+    dbuf_putc(&db, '\0');
+    if (dbuf_error(&db)) {
+        dbuf_free(&db);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    fn = JS_Eval(ctx, (const char *)db.buf, db.size - 1,
+                 filename ? filename : "<input>", JS_EVAL_TYPE_GLOBAL);
+    dbuf_free(&db);
+    return fn;
+}
+
+void JS_DumpMemoryUsageForDbuf(DynBuf *s, const JSMemoryUsage *usage, JSRuntime *rt)
+{
+    (void)rt;
+    if (!s || !usage) return;
+    dbuf_printf(s,
+                "QuickJS memory usage: alloc=%" PRId64 " used=%" PRId64
+                " objs=%" PRId64 " strings=%" PRId64 " atoms=%" PRId64 "\n",
+                usage->malloc_size, usage->memory_used_size,
+                usage->obj_count, usage->str_count, usage->atom_count);
+}
+
+void QJS_DumpMemoryUsageOfCtx(JSContext *ctx, DynBuf *s)
+{
+    JSMemoryUsage mu;
+    if (!ctx || !ctx->rt || !s) return;
+    JS_ComputeMemoryUsage(ctx->rt, &mu);
+    JS_DumpMemoryUsageForDbuf(s, &mu, ctx->rt);
+}
+
+void QJS_prof_DumpMemoryUsageOfCtx(JSContext *ctx, DynBuf *s)
+{
+    QJS_DumpMemoryUsageOfCtx(ctx, s);
+}
+
+void QJS_DumpGCObjectOfCtx(JSContext *ctx, DynBuf *s)
+{
+    (void)ctx;
+    if (s) dbuf_putstr(s, "");
+}
+
+void QJS_DumpAtomsOfCtx(JSContext *ctx, DynBuf *s)
+{
+    (void)ctx;
+    if (s) dbuf_putstr(s, "");
+}
+
+void QJS_DumpClassArray(JSContext *ctx, DynBuf *s)
+{
+    (void)ctx;
+    if (s) dbuf_putstr(s, "");
+}
+
+double QJS_GetId(JSContext *ctx)
+{
+    return (double)(uintptr_t)(ctx ? ctx->rt : NULL);
+}
+
+void QJS_MarkContext(JSRuntime *rt, JSContext *ctx, JS_MarkFunc *mark_func)
+{
+    (void)rt;
+    (void)ctx;
+    (void)mark_func;
+}
+
+static int js_prof_dummy_init(JSContext *ctx, JSModuleDef *m)
+{
+    (void)ctx;
+    (void)m;
+    return 0;
+}
+
+JSModuleDef *js_init_module_prof(JSContext *ctx, const char *module_name)
+{
+    return JS_NewCModule(ctx, module_name ? module_name : "prof", js_prof_dummy_init);
+}
+
+typedef struct {
+    JSContext *ctx;
+    void *hook;
+    void *opaque;
+} QJSMvvmSlot;
+static QJSMvvmSlot g_mvvm_hooks[16];
+
+void QJS_SetMVVMHook(JSContext *ctx, void *hook, void *opaque)
+{
+    int i;
+    for (i = 0; i < (int)countof(g_mvvm_hooks); i++) {
+        if (g_mvvm_hooks[i].ctx == ctx || g_mvvm_hooks[i].ctx == NULL) {
+            g_mvvm_hooks[i].ctx = ctx;
+            g_mvvm_hooks[i].hook = hook;
+            g_mvvm_hooks[i].opaque = opaque;
+            return;
+        }
+    }
+}
+
+void *QJS_GetMVVMHook(JSContext *ctx, void **popaque)
+{
+    int i;
+    for (i = 0; i < (int)countof(g_mvvm_hooks); i++) {
+        if (g_mvvm_hooks[i].ctx == ctx) {
+            if (popaque) *popaque = g_mvvm_hooks[i].opaque;
+            return g_mvvm_hooks[i].hook;
+        }
+    }
+    if (popaque) *popaque = NULL;
+    return NULL;
+}
+
+int QJS_SetObjectMVVMFlag(JSContext *ctx, JSValueConst obj)
+{
+    (void)ctx;
+    (void)obj;
+    return 0;
+}
+
+int QJS_GetObjectMVVMFlag(JSContext *ctx, JSValueConst obj)
+{
+    (void)ctx;
+    (void)obj;
+    return 0;
+}
+
+int QJS_CleanObjectMVVMFlag(JSContext *ctx, JSValueConst obj)
+{
+    (void)ctx;
+    (void)obj;
+    return 0;
+}
+
+void QJS_PauseMVVMGetHook(JSContext *ctx) { (void)ctx; }
+void QJS_ResetMVVMGetHook(JSContext *ctx) { (void)ctx; }
+void QJS_PauseAllMVVMHooks(JSContext *ctx) { (void)ctx; }
+void QJS_ResetAllMVVMHooks(JSContext *ctx) { (void)ctx; }
+const char *QJSMVVMActionToStr(int action) { (void)action; return "mvvm_action"; }
+const char *QJSMVVMTypeToStr(int type) { (void)type; return "mvvm_type"; }

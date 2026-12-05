@@ -2,7 +2,10 @@
 #include "jquick/jquick_abi.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <map>
 #include <mutex>
@@ -14,12 +17,58 @@ std::map<std::string, JQuickCModuleLoaderFn> g_cmod_loaders;
 std::mutex g_lifecycle_mutex;
 std::vector<JQuick::AppLifecycleCallback> g_lifecycle_cbs;
 bool g_screen_flipped = false;
+void (*g_screen_flipped_cb)(bool) = nullptr;
+
+std::mutex g_app_ctrl_mutex;
+JQuick::StartAppFunc g_start_app_func = nullptr;
+JQuick::StartAppFunc g_start_app_service_func = nullptr;
+JQuick::CloseAppFunc g_close_app_func = nullptr;
+bool (*g_inject_key_func)(JQuick::KeyAction, KeyCode, int) = nullptr;
+std::string (*g_get_app_data_dir_func)(const std::string &) = nullptr;
+std::string (*g_exchange_appid_func)(const std::string &) = nullptr;
+std::string g_top_app;
+
+std::mutex g_env_mutex;
+std::map<std::string, std::string> g_custom_env_str = {
+    {"platform", "x3s_platform"},
+    {"deviceModel", "Youdao Dictionary Pen X3S"},
+};
+std::map<std::string, int> g_custom_env_int = {
+    {"screenWidth", 800},
+    {"screenHeight", 254},
+};
+std::map<std::string, bool> g_custom_env_bool;
+std::map<std::string, double> g_custom_env_double;
+std::vector<void (*)(const std::string &)> g_env_listeners;
 } // namespace
 
 extern "C" void registerCModuleLoader(const char *module_name, JQuickCModuleLoaderFn loader) {
     if (!module_name || !loader) return;
     std::lock_guard<std::mutex> lk(g_cmod_mutex);
     g_cmod_loaders[module_name] = loader;
+}
+
+extern "C" void dumpQJSValue(JSContext *ctx, JSValueConst val) {
+    if (!ctx) return;
+    const char *s = JS_ToCString(ctx, val);
+    fprintf(stderr, "[QJS] %s\n", s ? s : "(null)");
+    if (s) JS_FreeCString(ctx, s);
+    if (JS_IsError(ctx, val)) {
+        JSValue st = JS_GetPropertyStr(ctx, val, "stack");
+        if (!JS_IsUndefined(st)) {
+            const char *ss = JS_ToCString(ctx, st);
+            if (ss && ss[0]) fprintf(stderr, "[QJS stack] %s\n", ss);
+            if (ss) JS_FreeCString(ctx, ss);
+        }
+        JS_FreeValue(ctx, st);
+    }
+}
+
+extern "C" void dumpQJSException(JSContext *ctx) {
+    if (!ctx) return;
+    JSValue exc = JS_GetException(ctx);
+    dumpQJSValue(ctx, exc);
+    JS_FreeValue(ctx, exc);
 }
 
 namespace JQuick {
@@ -49,6 +98,13 @@ void registerAppLifecycle(AppLifecycleCallback cb) {
     }
 }
 
+void unregisterAppLifecycle(AppLifecycleCallback cb) {
+    if (!cb) return;
+    std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+    g_lifecycle_cbs.erase(std::remove(g_lifecycle_cbs.begin(), g_lifecycle_cbs.end(), cb),
+                          g_lifecycle_cbs.end());
+}
+
 void notifyAppLifecycle(LifecycleState state, const std::string &appid) {
     std::vector<AppLifecycleCallback> copy;
     {
@@ -62,11 +118,106 @@ void notifyAppLifecycle(LifecycleState state, const std::string &appid) {
 
 void setScreenFlip(bool flip) {
     g_screen_flipped = flip;
+    void (*cb)(bool) = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+        cb = g_screen_flipped_cb;
+    }
     fprintf(stderr, "[OpenFalcon] JQuick::setScreenFlip(%s)\n", flip ? "true" : "false");
+    if (cb) cb(flip);
 }
 
 bool isScreenFlipped() {
     return g_screen_flipped;
+}
+
+void registerScreenFlippedCallback(void (*cb)(bool)) {
+    std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+    g_screen_flipped_cb = cb;
+}
+
+void registerStartAppFunc(StartAppFunc fn) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_start_app_func = fn;
+}
+
+void registerStartAppServiceFunc(StartAppFunc fn) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_start_app_service_func = fn;
+}
+
+void startApp(const std::string &appid, const std::string &page,
+              const std::map<std::string, std::string> &params) {
+    StartAppFunc fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+        fn = g_start_app_func;
+    }
+    if (fn) {
+        fn(appid, page, params);
+    } else {
+        fprintf(stderr, "[OpenFalcon] JQuick::startApp(%s, %s) skipped (not initialized)\n",
+                appid.c_str(), page.c_str());
+    }
+}
+
+void startAppService(const std::string &appid, const std::string &page,
+                     const std::map<std::string, std::string> &params) {
+    StartAppFunc fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+        fn = g_start_app_service_func ? g_start_app_service_func : g_start_app_func;
+    }
+    if (fn) {
+        fn(appid, page, params);
+    }
+}
+
+void registerCloseAppFunc(CloseAppFunc fn) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_close_app_func = fn;
+}
+
+void closeAppForce(const std::string &appid, bool force) {
+    CloseAppFunc fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+        fn = g_close_app_func;
+    }
+    if (fn) {
+        fn(appid, force);
+    } else {
+        fprintf(stderr, "[OpenFalcon] JQuick::closeAppForce(%s, %d) skipped (not initialized)\n",
+                appid.c_str(), force ? 1 : 0);
+    }
+}
+
+void closeApp(const std::string &appid) {
+    closeAppForce(appid, true);
+}
+
+std::string getTopApp() {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    return g_top_app;
+}
+
+void setTopApp(const std::string &appid) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_top_app = appid;
+}
+
+bool injectKeyEvent(KeyAction action, KeyCode code, int flags) {
+    bool (*fn)(KeyAction, KeyCode, int) = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+        fn = g_inject_key_func;
+    }
+    return fn ? fn(action, code, flags) : false;
+}
+
+void registerInjectKeyEventFunc(bool (*fn)(KeyAction, KeyCode, int)) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_inject_key_func = fn;
 }
 
 std::string getAppid(JSContext *ctx) {
@@ -83,6 +234,36 @@ std::string getDataDir(JSContext *ctx) {
     if (!s.empty()) return s;
     auto *opaque = static_cast<AppContextOpaque *>(ctx ? JS_GetContextOpaque(ctx) : nullptr);
     return opaque ? opaque->dataDir : std::string();
+}
+
+std::string getDataDir(const std::string &appid) {
+    std::string (*fn)(const std::string &) = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+        fn = g_get_app_data_dir_func;
+    }
+    if (fn) return fn(appid);
+    if (appid.empty()) return {};
+    return "/userdisk/miniapp/data/mini_app/data/" + appid;
+}
+
+void registerGetAppDataDirFunc(std::string (*fn)(const std::string &)) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_get_app_data_dir_func = fn;
+}
+
+std::string exchangeAppidIfNeeded(const std::string &appid) {
+    std::string (*fn)(const std::string &) = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+        fn = g_exchange_appid_func;
+    }
+    return fn ? fn(appid) : appid;
+}
+
+void registerExchangeAppidFunc(std::string (*fn)(const std::string &)) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_exchange_appid_func = fn;
 }
 
 std::string getWorkspace(JSContext *ctx) {
@@ -102,6 +283,137 @@ sp<Looper> getJSLooper(JSRuntime *rt) {
         return rop->mainLooper;
     }
     return sp<Looper>();
+}
+
+sp<Looper> getJSLooper(JSContext *ctx) {
+    return ctx ? getJSLooper(JS_GetRuntime(ctx)) : sp<Looper>();
+}
+
+bool is_main_jsthread(JSRuntime *rt) {
+    sp<Looper> lp = getJSLooper(rt);
+    if (!lp.get()) return true;
+    return jquick_thread_get_current() == lp->getThreadId();
+}
+
+bool is_main_jsthread(JSContext *ctx) {
+    return ctx ? is_main_jsthread(JS_GetRuntime(ctx)) : true;
+}
+
+bool is_main_process() {
+    return true;
+}
+
+void *getJQuickJSRuntime(JSRuntime *rt) {
+    return rt ? JS_GetRuntimeOpaque(rt) : nullptr;
+}
+
+void *getJQuickJSContext(JSContext *ctx) {
+    return ctx ? JS_GetContextOpaque(ctx) : nullptr;
+}
+
+static void notifyEnvListenersLocked(const std::string &key) {
+    auto cbs = g_env_listeners;
+    for (auto cb : cbs) {
+        if (cb) cb(key);
+    }
+}
+
+int getEnv(std::string &out) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    auto it = g_custom_env_str.find("platform");
+    out = (it != g_custom_env_str.end()) ? it->second : "x3s_platform";
+    return 0;
+}
+
+int getEnvInt(const std::string &key, int &out) { return getCustomEnvInt(key, out); }
+int getEnvBool(const std::string &key, bool &out) { return getCustomEnvBool(key, out); }
+int getEnvDouble(const std::string &key, double &out) { return getCustomEnvDouble(key, out); }
+int getEnvString(const std::string &key, std::string &out) { return getCustomEnvString(key, out); }
+int getEnvJson(const std::string &key, std::string &out) { return getCustomEnvJson(key, out); }
+
+int getCustomEnvInt(const std::string &key, int &out) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    auto it = g_custom_env_int.find(key);
+    if (it != g_custom_env_int.end()) { out = it->second; return 0; }
+    auto sit = g_custom_env_str.find(key);
+    if (sit != g_custom_env_str.end()) { out = std::atoi(sit->second.c_str()); return 0; }
+    return -1;
+}
+
+int getCustomEnvBool(const std::string &key, bool &out) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    auto it = g_custom_env_bool.find(key);
+    if (it != g_custom_env_bool.end()) { out = it->second; return 0; }
+    return -1;
+}
+
+int getCustomEnvDouble(const std::string &key, double &out) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    auto it = g_custom_env_double.find(key);
+    if (it != g_custom_env_double.end()) { out = it->second; return 0; }
+    auto iit = g_custom_env_int.find(key);
+    if (iit != g_custom_env_int.end()) { out = static_cast<double>(iit->second); return 0; }
+    return -1;
+}
+
+int getCustomEnvString(const std::string &key, std::string &out) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    auto it = g_custom_env_str.find(key);
+    if (it != g_custom_env_str.end()) { out = it->second; return 0; }
+    return -1;
+}
+
+int getCustomEnvJson(const std::string &key, std::string &out) {
+    return getCustomEnvString(key, out);
+}
+
+int setCustomEnvInt(const std::string &key, int val) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    g_custom_env_int[key] = val;
+    notifyEnvListenersLocked(key);
+    return 0;
+}
+
+int setCustomEnvBool(const std::string &key, bool val) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    g_custom_env_bool[key] = val;
+    notifyEnvListenersLocked(key);
+    return 0;
+}
+
+int setCustomEnvDouble(const std::string &key, double val) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    g_custom_env_double[key] = val;
+    notifyEnvListenersLocked(key);
+    return 0;
+}
+
+int setCustomEnvString(const std::string &key, const std::string &val) {
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    g_custom_env_str[key] = val;
+    notifyEnvListenersLocked(key);
+    return 0;
+}
+
+int setCustomEnvJson(const std::string &key, const std::string &val) {
+    return setCustomEnvString(key, val);
+}
+
+int addCustomEnvChangeListener(void (*cb)(const std::string &)) {
+    if (!cb) return -1;
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    if (std::find(g_env_listeners.begin(), g_env_listeners.end(), cb) == g_env_listeners.end()) {
+        g_env_listeners.push_back(cb);
+    }
+    return 0;
+}
+
+int removeCustomEnvChangeListener(void (*cb)(const std::string &)) {
+    if (!cb) return -1;
+    std::lock_guard<std::mutex> lk(g_env_mutex);
+    g_env_listeners.erase(std::remove(g_env_listeners.begin(), g_env_listeners.end(), cb),
+                          g_env_listeners.end());
+    return 0;
 }
 
 JQuickCModuleLoaderFn findCModuleLoader(const char *module_name) {
@@ -146,3 +458,218 @@ bool loadNativeJsapiPlugin(const char *so_path) {
 }
 
 } // namespace JQuick
+
+namespace {
+std::mutex g_falcon_mod_mutex;
+std::string g_falcon_js_ctx;
+std::map<std::string, falcon::QJSModuleLoaderStrFn> g_falcon_str_loaders;
+std::map<std::string, std::map<std::string, falcon::QJSModuleLoaderStrFn>> g_falcon_app_str_loaders;
+std::map<std::string, std::vector<void *>> g_falcon_lib_handles;
+bool (*g_post_msg_fn)(void (*)(void *, int, char **), void *, int, char **) = nullptr;
+
+struct StrLoaderSlot {
+    std::string modName;
+    falcon::QJSModuleLoaderStrFn fn = nullptr;
+};
+constexpr size_t kMaxStrLoaders = 64;
+std::array<StrLoaderSlot, kMaxStrLoaders> g_str_slots;
+
+template <size_t Idx>
+JSModuleDef *strLoaderTrampoline(JSContext *ctx, const char *name) {
+    falcon::QJSModuleLoaderStrFn fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+        fn = g_str_slots[Idx].fn;
+    }
+    return fn ? fn(ctx, std::string(name ? name : "")) : nullptr;
+}
+
+template <size_t... Is>
+JQuickCModuleLoaderFn getTrampolineByIdx(size_t idx, std::index_sequence<Is...>) {
+    static constexpr JQuickCModuleLoaderFn table[sizeof...(Is)] = { &strLoaderTrampoline<Is>... };
+    return idx < sizeof...(Is) ? table[idx] : nullptr;
+}
+
+void registerStrLoaderBridge(const std::string &modName, falcon::QJSModuleLoaderStrFn fn) {
+    if (modName.empty() || !fn) return;
+    size_t chosen = kMaxStrLoaders;
+    {
+        std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+        for (size_t i = 0; i < kMaxStrLoaders; ++i) {
+            if (g_str_slots[i].fn == nullptr || g_str_slots[i].modName == modName) {
+                g_str_slots[i].modName = modName;
+                g_str_slots[i].fn = fn;
+                chosen = i;
+                break;
+            }
+        }
+    }
+    if (chosen < kMaxStrLoaders) {
+        if (auto cfn = getTrampolineByIdx(chosen, std::make_index_sequence<kMaxStrLoaders>{})) {
+            ::registerCModuleLoader(modName.c_str(), cfn);
+        }
+    }
+}
+} // namespace
+
+namespace falcon {
+void setJSModuleContext(const std::string &appid) {
+    std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+    g_falcon_js_ctx = appid;
+}
+
+bool hasJSModules(const std::string &appid) {
+    std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+    auto it = g_falcon_app_str_loaders.find(appid);
+    return it != g_falcon_app_str_loaders.end() && !it->second.empty();
+}
+
+void clearJSModules(const std::string &appid) {
+    std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+    g_falcon_app_str_loaders.erase(appid);
+    g_falcon_lib_handles.erase(appid);
+}
+
+JSModuleDef *loadQJSModule(JSContext *ctx, const std::string &moduleName) {
+    if (!ctx) return nullptr;
+    if (auto cfn = JQuick::findCModuleLoader(moduleName.c_str())) {
+        return cfn(ctx, moduleName.c_str());
+    }
+    QJSModuleLoaderStrFn fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+        auto it = g_falcon_str_loaders.find(moduleName);
+        if (it != g_falcon_str_loaders.end()) fn = it->second;
+    }
+    return fn ? fn(ctx, moduleName) : nullptr;
+}
+
+JSModuleDef *loadQJSModule(const std::string &appid, JSContext *ctx, const std::string &moduleName) {
+    if (!ctx) return nullptr;
+    QJSModuleLoaderStrFn fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+        auto ait = g_falcon_app_str_loaders.find(appid);
+        if (ait != g_falcon_app_str_loaders.end()) {
+            auto mit = ait->second.find(moduleName);
+            if (mit != ait->second.end()) fn = mit->second;
+        }
+    }
+    if (fn) return fn(ctx, moduleName);
+    return loadQJSModule(ctx, moduleName);
+}
+
+void recordLibHandle(const std::string &appid, void *handle) {
+    if (!handle) return;
+    std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+    g_falcon_lib_handles[appid].push_back(handle);
+}
+
+void setPostMessageFunction(bool (*fn)(void (*)(void *, int, char **), void *, int, char **)) {
+    g_post_msg_fn = fn;
+}
+
+QJSModuleExtension::QJSModuleExtension() = default;
+
+QJSModuleExtension *QJSModuleExtension::singleton() {
+    static QJSModuleExtension sExt;
+    return &sExt;
+}
+
+void QJSModuleExtension::registerModuleLoader(const std::string &moduleName, JQuickCModuleLoaderFn loader) {
+    ::registerCModuleLoader(moduleName.c_str(), loader);
+}
+
+void QJSModuleExtension::registerModuleLoader(const std::string &moduleName, QJSModuleLoaderStrFn loader) {
+    {
+        std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+        g_falcon_str_loaders[moduleName] = loader;
+        if (!g_falcon_js_ctx.empty()) {
+            g_falcon_app_str_loaders[g_falcon_js_ctx][moduleName] = loader;
+        }
+    }
+    registerStrLoaderBridge(moduleName, loader);
+}
+
+void QJSModuleExtension::registerModuleLoader(const std::string &appid,
+                                              const std::string &moduleName,
+                                              QJSModuleLoaderStrFn loader) {
+    if (appid.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_falcon_mod_mutex);
+        g_falcon_app_str_loaders[appid][moduleName] = loader;
+    }
+    registerStrLoaderBridge(moduleName, loader);
+}
+
+bool QJSModuleExtension::postMessage(void (*cb)(void *, int, char **), void *opaque, int argc, char **argv) {
+    return g_post_msg_fn ? g_post_msg_fn(cb, opaque, argc, argv) : false;
+}
+} // namespace falcon
+
+extern "C" void postJSMessage(void (*cb)(void *, int, char **), void *opaque, int argc, char **argv) {
+    falcon::QJSModuleExtension::singleton()->postMessage(cb, opaque, argc, argv);
+}
+
+void jq_dump_error(JSContext *ctx) {
+    dumpQJSException(ctx);
+}
+
+bool jq_eval_binary_with_exc(JSContext *ctx, const uint8_t *buf, unsigned long len) {
+    if (!ctx || !buf || len == 0) return false;
+    JSValue obj = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_BYTECODE);
+    if (JS_IsException(obj)) {
+        jq_dump_error(ctx);
+        return false;
+    }
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE) {
+        if (JS_ResolveModule(ctx, obj) < 0) {
+            JS_FreeValue(ctx, obj);
+            jq_dump_error(ctx);
+            return false;
+        }
+    }
+    JSValue res = JS_EvalFunction(ctx, obj);
+    if (JS_IsException(res)) {
+        JS_FreeValue(ctx, res);
+        jq_dump_error(ctx);
+        return false;
+    }
+    JS_FreeValue(ctx, res);
+    return true;
+}
+
+JSValue jq_call_return(JSContext *ctx, JSValue fn, const std::vector<JSValue> &args, JSValue thisObj) {
+    if (!ctx) return JS_UNDEFINED;
+    JSValue *argv = args.empty() ? nullptr : const_cast<JSValue *>(args.data());
+    JSValue ret = JS_Call(ctx, fn, thisObj, static_cast<int>(args.size()), argv);
+    if (JS_IsException(ret)) {
+        jq_dump_error(ctx);
+    }
+    return ret;
+}
+
+void jq_call_void(JSContext *ctx, JSValue fn, const std::vector<JSValue> &args, JSValue thisObj) {
+    JSValue ret = jq_call_return(ctx, fn, args, thisObj);
+    if (ctx) JS_FreeValue(ctx, ret);
+}
+
+JSValue jq_bind_obj_func(JSContext *ctx, JSValue obj, const std::string &name) {
+    if (!ctx) return JS_UNDEFINED;
+    JSValue fn = JS_GetPropertyStr(ctx, obj, name.c_str());
+    if (!JS_IsFunction(ctx, fn)) {
+        return fn;
+    }
+    JSValue bindFn = JS_GetPropertyStr(ctx, fn, "bind");
+    JSValue bound = JS_UNDEFINED;
+    if (JS_IsFunction(ctx, bindFn)) {
+        bound = JS_Call(ctx, bindFn, fn, 1, &obj);
+    }
+    JS_FreeValue(ctx, bindFn);
+    if (JS_IsUndefined(bound) || JS_IsException(bound)) {
+        if (JS_IsException(bound)) JS_FreeValue(ctx, JS_GetException(ctx));
+        return fn;
+    }
+    JS_FreeValue(ctx, fn);
+    return bound;
+}

@@ -667,6 +667,8 @@ static inline JS_BOOL JS_IsObject(JSValueConst v)
 JSValue JS_Throw(JSContext *ctx, JSValue obj);
 void JS_SetUncatchableException(JSContext *ctx, JS_BOOL flag);
 void JS_ResetUncatchableError(JSContext *ctx);
+void JS_SetUncatchableError(JSContext *ctx, JSValueConst val, JS_BOOL flag);
+JS_BOOL JS_IsUncatchableError(JSContext *ctx, JSValueConst val);
 JSValue JS_GetException(JSContext *ctx);
 JS_BOOL JS_HasException(JSContext *ctx);
 JS_BOOL JS_IsError(JSContext *ctx, JSValueConst val);
@@ -739,6 +741,7 @@ JSValue JS_NewStringLen(JSContext *ctx, const char *str1, size_t len1);
 JSValue JS_NewString(JSContext *ctx, const char *str);
 JSValue JS_NewAtomString(JSContext *ctx, const char *str);
 JSValue JS_ToString(JSContext *ctx, JSValueConst val);
+JSValue JS_ToStringInternal(JSContext *ctx, JSValueConst val, JS_BOOL is_ToPropertyKey);
 JSValue JS_ToPropertyKey(JSContext *ctx, JSValueConst val);
 const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1, JS_BOOL cesu8);
 static inline const char *JS_ToCStringLen(JSContext *ctx, size_t *plen, JSValueConst val1)
@@ -833,6 +836,8 @@ JSValue JS_Eval(JSContext *ctx, const char *input, size_t input_len,
 JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
                     const char *input, size_t input_len,
                     const char *filename, int eval_flags);
+JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
+                      JSValueConst val, int flags, int scope_idx);
 JSValue JS_GetGlobalObject(JSContext *ctx);
 int JS_IsInstanceOf(JSContext *ctx, JSValueConst val, JSValueConst obj);
 int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
@@ -1159,6 +1164,38 @@ void JS_PrintValueRT(JSRuntime *rt, JSPrintValueWrite *write_func, void *write_o
                      JSValueConst val, const JSPrintValueOptions *options);
 void JS_PrintValue(JSContext *ctx, JSPrintValueWrite *write_func, void *write_opaque,
                    JSValueConst val, const JSPrintValueOptions *options);
+
+/* Additional QuickJS / QJS compatibility exports */
+struct DynBuf;
+struct JSString;
+int JSStringToCStr(JSRuntime *rt, struct JSString *p, struct DynBuf *dbuf);
+int JSStringToCStrUtf8(JSRuntime *rt, struct JSString *p, struct DynBuf *dbuf);
+JSAtom QJS_SetModuleName(JSContext *ctx, JSModuleDef *m, JSAtom module_name);
+JSClassID QJS_GetJSClassId(JSContext *ctx, JSValueConst obj);
+JSValue QJS_GetJSClassIdName(JSContext *ctx, JSValueConst obj);
+JS_BOOL QJS_IsSameValue(JSContext *ctx, JSValueConst v1, JSValueConst v2);
+JSValue QJS_CompileScript(JSContext *ctx, int argc, const char **argv,
+                          const char *body, const char *filename);
+void JS_DumpMemoryUsageForDbuf(struct DynBuf *s, const JSMemoryUsage *usage, JSRuntime *rt);
+void QJS_DumpMemoryUsageOfCtx(JSContext *ctx, struct DynBuf *s);
+void QJS_prof_DumpMemoryUsageOfCtx(JSContext *ctx, struct DynBuf *s);
+void QJS_DumpGCObjectOfCtx(JSContext *ctx, struct DynBuf *s);
+void QJS_DumpAtomsOfCtx(JSContext *ctx, struct DynBuf *s);
+void QJS_DumpClassArray(JSContext *ctx, struct DynBuf *s);
+double QJS_GetId(JSContext *ctx);
+void QJS_MarkContext(JSRuntime *rt, JSContext *ctx, JS_MarkFunc *mark_func);
+JSModuleDef *js_init_module_prof(JSContext *ctx, const char *module_name);
+void QJS_SetMVVMHook(JSContext *ctx, void *hook, void *opaque);
+void *QJS_GetMVVMHook(JSContext *ctx, void **popaque);
+int QJS_SetObjectMVVMFlag(JSContext *ctx, JSValueConst obj);
+int QJS_GetObjectMVVMFlag(JSContext *ctx, JSValueConst obj);
+int QJS_CleanObjectMVVMFlag(JSContext *ctx, JSValueConst obj);
+void QJS_PauseMVVMGetHook(JSContext *ctx);
+void QJS_ResetMVVMGetHook(JSContext *ctx);
+void QJS_PauseAllMVVMHooks(JSContext *ctx);
+void QJS_ResetAllMVVMHooks(JSContext *ctx);
+const char *QJSMVVMActionToStr(int action);
+const char *QJSMVVMTypeToStr(int type);
 
 #undef js_unlikely
 #undef js_force_inline

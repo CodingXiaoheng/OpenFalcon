@@ -33,6 +33,46 @@ bool jquick_atomic_cas(int32_t oldval, int32_t newval, volatile int32_t *ptr) {
     return !ok;
 }
 
+int32_t jquick_atomic_acquire_load(volatile const int32_t *ptr) {
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+}
+
+int32_t jquick_atomic_release_load(volatile const int32_t *ptr) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return *ptr;
+}
+
+void jquick_atomic_acquire_store(int32_t val, volatile int32_t *ptr) {
+    *ptr = val;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+void jquick_atomic_release_store(int32_t val, volatile int32_t *ptr) {
+    __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+}
+
+bool jquick_atomic_acquire_cas(int32_t oldval, int32_t newval, volatile int32_t *ptr) {
+    int32_t expected = oldval;
+    bool ok = __atomic_compare_exchange_n(ptr, &expected, newval, false,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE);
+    return !ok;
+}
+
+bool jquick_atomic_release_cas(int32_t oldval, int32_t newval, volatile int32_t *ptr) {
+    int32_t expected = oldval;
+    bool ok = __atomic_compare_exchange_n(ptr, &expected, newval, false,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return !ok;
+}
+
+int32_t jquick_atomic_and(int32_t val, volatile int32_t *ptr) {
+    return __atomic_fetch_and(ptr, val, __ATOMIC_SEQ_CST);
+}
+
+int32_t jquick_atomic_or(int32_t val, volatile int32_t *ptr) {
+    return __atomic_fetch_or(ptr, val, __ATOMIC_SEQ_CST);
+}
+
 void *jquick_mutex_create(void) {
     auto *m = static_cast<pthread_mutex_t *>(malloc(sizeof(pthread_mutex_t)));
     if (!m) return nullptr;
@@ -139,8 +179,10 @@ void *jquick_thread_create(const char *name, void *(*fn)(void *), void *arg) {
     return jquick_thread_create_with_stack_size(name, fn, arg, 0);
 }
 
-void jquick_thread_destroy(void *thread) {
-    if (thread) free(thread);
+int jquick_thread_destroy(void *thread) {
+    if (!thread) return -1;
+    free(thread);
+    return 0;
 }
 
 uint64_t jquick_thread_get_current(void) {
@@ -208,9 +250,19 @@ namespace JQuick {
 
 weakref_impl::~weakref_impl() = default;
 
+void weakref_impl::deref_weak() {
+    if (jquick_atomic_dec(&mWeak) == 1) {
+        delete this;
+    }
+}
+
 REF_BASE::REF_BASE() : mRefs(new weakref_impl(this)) {}
 
 REF_BASE::~REF_BASE() = default;
+
+void REF_BASE::UNREF() {
+    decStrong();
+}
 
 Task::~Task() = default;
 
@@ -222,11 +274,63 @@ void Task::tryCleanup() {
 
 FunctionImplBase::~FunctionImplBase() = default;
 
+uint32_t JenkinsHashMix(uint32_t hash, uint32_t data) {
+    hash += data;
+    hash += (hash << 10);
+    hash ^= (hash >> 6);
+    return hash;
+}
+
+uint32_t JenkinsHashWhiten(uint32_t hash) {
+    hash += (hash << 3);
+    hash ^= (hash >> 11);
+    hash += (hash << 15);
+    return hash;
+}
+
+uint32_t JenkinsHashMixBytes(uint32_t hash, const uint8_t *bytes, uint32_t size) {
+    hash = JenkinsHashMix(hash, size);
+    uint32_t i = 0;
+    while (i + 4 <= size) {
+        uint32_t v = static_cast<uint32_t>(bytes[i]) |
+                     (static_cast<uint32_t>(bytes[i + 1]) << 8) |
+                     (static_cast<uint32_t>(bytes[i + 2]) << 16) |
+                     (static_cast<uint32_t>(bytes[i + 3]) << 24);
+        hash = JenkinsHashMix(hash, v);
+        i += 4;
+    }
+    uint32_t rem = size & 3;
+    if (rem != 0) {
+        uint32_t v = bytes[i];
+        if (rem >= 2) v |= static_cast<uint32_t>(bytes[i + 1]) << 8;
+        if (rem == 3) v |= static_cast<uint32_t>(bytes[i + 2]) << 16;
+        hash = JenkinsHashMix(hash, v);
+    }
+    return hash;
+}
+
+uint32_t JenkinsHashMixShorts(uint32_t hash, const uint16_t *shorts, uint32_t size) {
+    hash = JenkinsHashMix(hash, size);
+    uint32_t i = 0;
+    while (i + 2 <= size) {
+        uint32_t v = static_cast<uint32_t>(shorts[i]) |
+                     (static_cast<uint32_t>(shorts[i + 1]) << 16);
+        hash = JenkinsHashMix(hash, v);
+        i += 2;
+    }
+    if ((size & 1) != 0) {
+        hash = JenkinsHashMix(hash, shorts[i]);
+    }
+    return hash;
+}
+
 struct InternalTaskEntry {
     int64_t due_ms;
     int what;
     Task *task;
     uint64_t seq;
+    Handler *owner;
+    void *obj;
 };
 
 struct LooperQueueImpl {
@@ -234,28 +338,40 @@ struct LooperQueueImpl {
     uint64_t next_seq = 1;
 };
 
-static void insertTaskLocked(LooperQueueImpl *q, Task *task, int64_t due_ms, int what) {
+static void insertTaskLocked(LooperQueueImpl *q, Task *task, int64_t due_ms, int what,
+                             Handler *owner, void *obj) {
     uint64_t seq = q->next_seq++;
     auto it = std::upper_bound(q->tasks.begin(), q->tasks.end(), due_ms,
                                [](int64_t ms, const InternalTaskEntry &item) {
                                    return ms < item.due_ms;
                                });
-    q->tasks.insert(it, InternalTaskEntry{due_ms, what, task, seq});
+    q->tasks.insert(it, InternalTaskEntry{due_ms, what, task, seq, owner, obj});
 }
 
 static thread_local Looper *tls_looper = nullptr;
+static std::mutex g_main_looper_mutex;
+static std::map<uint64_t, sp<Looper>> g_thread_loopers;
+static sp<Looper> g_main_looper;
 
-Looper::Looper()
+Looper::Looper() : Looper(true) {}
+
+Looper::Looper(bool allowNonCallbacks)
     : mQueueMutex(jquick_mutex_create()),
       mQueueCond(jquick_condition_create()),
       mWakeEventFd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
       mRunning(1),
       mInternalQueue(new LooperQueueImpl()),
-      mReserved1(0),
+      mReserved1(allowNonCallbacks ? 1ULL : 0ULL),
       mReserved2(0),
-      mThreadId(jquick_thread_get_current()) {
+      mThreadId(jquick_thread_get_current()),
+      mCallback(nullptr),
+      mContext(nullptr),
+      mTimeoutThreshold(0),
+      mFlags(allowNonCallbacks ? 1 : 0) {
     static_assert(offsetof(Looper, mThreadId) == 64, "Looper::mThreadId ABI offset must be 64");
-    tls_looper = this;
+    static_assert(offsetof(Looper, mContext) == 80, "Looper::mContext ABI offset must be 80");
+    static_assert(offsetof(Looper, mTimeoutThreshold) == 88, "Looper::mTimeoutThreshold ABI offset must be 88");
+    if (!tls_looper) tls_looper = this;
 }
 
 Looper::~Looper() {
@@ -273,18 +389,115 @@ Looper::~Looper() {
 }
 
 sp<Looper> Looper::myLooper() {
+    if (tls_looper) return sp<Looper>(tls_looper);
+    uint64_t tid = jquick_thread_get_current();
+    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+    auto it = g_thread_loopers.find(tid);
+    return (it != g_thread_loopers.end()) ? it->second : sp<Looper>();
+}
+
+sp<Looper> Looper::getMainLooper() {
+    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+    if (g_main_looper.get()) return g_main_looper;
     return sp<Looper>(tls_looper);
+}
+
+void Looper::setMainLooper(sp<Looper> looper) {
+    uint64_t tid = jquick_thread_get_current();
+    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+    g_main_looper = looper;
+    tls_looper = looper.get();
+    if (looper.get()) {
+        g_thread_loopers[tid] = looper;
+    }
+}
+
+void Looper::prepare() {
+    prepare(true);
+}
+
+void Looper::prepare(bool allowNonCallbacks) {
+    uint64_t tid = jquick_thread_get_current();
+    if (!tls_looper) {
+        sp<Looper> l(new Looper(allowNonCallbacks));
+        std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+        g_thread_loopers[tid] = l;
+    }
+}
+
+void Looper::prepare(void *threadId, sp<Looper> looper) {
+    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+    g_thread_loopers[reinterpret_cast<uint64_t>(threadId)] = looper;
+}
+
+void Looper::prepareMainLooper() {
+    prepare(false);
+    sp<Looper> cur = myLooper();
+    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+    g_main_looper = cur;
+}
+
+void Looper::prepareMainLooper(sp<Looper> looper) {
+    uint64_t tid = looper.get() ? looper->getThreadId() : jquick_thread_get_current();
+    std::lock_guard<std::mutex> lk(g_main_looper_mutex);
+    g_thread_loopers[tid] = looper;
+    g_main_looper = looper;
 }
 
 uint64_t Looper::getThreadId() const {
     return mThreadId;
 }
 
-void Looper::enqueueAt(Task *task, int64_t due_ms, int what) {
+void Looper::setContext(void *ctx) {
+    mContext = ctx;
+}
+
+void *Looper::getContext() {
+    return mContext;
+}
+
+void Looper::setTimeoutThreshold(int ms) {
+    mTimeoutThreshold = ms;
+}
+
+void Looper::setCallback(void (*cb)(sp<Looper>, Message *)) {
+    mCallback = cb;
+}
+
+void Looper::loopOnce() {
+    int64_t waitMs = drainDueTasks();
+    if (__atomic_load_n(&mRunning, __ATOMIC_ACQUIRE) == 0) return;
+    if (waitMs == 0) return;
+    jquick_mutex_lock(mQueueMutex);
+    auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
+    bool shouldWait = (__atomic_load_n(&mRunning, __ATOMIC_ACQUIRE) != 0) &&
+                      (!q || q->tasks.empty() || q->tasks.front().due_ms > jquick_get_current_time());
+    if (shouldWait) {
+        if (waitMs > 0) {
+            jquick_condition_wait_with_timeout(mQueueCond, mQueueMutex,
+                                               static_cast<int32_t>(std::min<int64_t>(waitMs, 5000)));
+        } else {
+            jquick_condition_wait(mQueueCond, mQueueMutex);
+        }
+    }
+    jquick_mutex_unlock(mQueueMutex);
+}
+
+void Looper::loop() {
+    while (__atomic_load_n(&mRunning, __ATOMIC_ACQUIRE) != 0) {
+        loopOnce();
+    }
+}
+
+void Looper::quit(bool /*safe*/) {
+    stop();
+}
+
+void Looper::enqueueAt(Task *task, int64_t due_ms, int what, Handler *owner, void *obj) {
     if (!task) return;
     jquick_mutex_lock(mQueueMutex);
     auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
-    insertTaskLocked(q, task, due_ms, what);
+    insertTaskLocked(q, task, due_ms, what, owner, obj);
     jquick_condition_signal(mQueueCond);
     jquick_mutex_unlock(mQueueMutex);
     if (mWakeEventFd >= 0) {
@@ -293,7 +506,7 @@ void Looper::enqueueAt(Task *task, int64_t due_ms, int what) {
     }
 }
 
-bool Looper::enqueueIfRunning(Task *task, int64_t due_ms, int what) {
+bool Looper::enqueueIfRunning(Task *task, int64_t due_ms, int what, Handler *owner, void *obj) {
     if (!task) return false;
     jquick_mutex_lock(mQueueMutex);
     if (__atomic_load_n(&mRunning, __ATOMIC_RELAXED) == 0) {
@@ -301,7 +514,7 @@ bool Looper::enqueueIfRunning(Task *task, int64_t due_ms, int what) {
         return false;
     }
     auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
-    insertTaskLocked(q, task, due_ms, what);
+    insertTaskLocked(q, task, due_ms, what, owner, obj);
     jquick_condition_signal(mQueueCond);
     jquick_mutex_unlock(mQueueMutex);
     if (mWakeEventFd >= 0) {
@@ -309,6 +522,48 @@ bool Looper::enqueueIfRunning(Task *task, int64_t due_ms, int what) {
         (void)write(mWakeEventFd, &one, sizeof(one));
     }
     return true;
+}
+
+void Looper::removeTasks(Handler *owner, Task *task, int what, bool matchTask, bool matchWhat) {
+    std::deque<InternalTaskEntry> removed;
+    jquick_mutex_lock(mQueueMutex);
+    auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
+    if (q) {
+        for (auto it = q->tasks.begin(); it != q->tasks.end(); ) {
+            bool ok = (!owner || it->owner == owner);
+            if (ok && matchTask && it->task != task) ok = false;
+            if (ok && matchWhat && it->what != what) ok = false;
+            if (ok) {
+                removed.push_back(*it);
+                it = q->tasks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    jquick_mutex_unlock(mQueueMutex);
+    for (auto &st : removed) {
+        if (st.task) st.task->tryCleanup();
+    }
+}
+
+bool Looper::hasTasksOrMessages(Handler *owner, Task *task, int what, void *obj,
+                                bool matchTask, bool matchWhat) {
+    jquick_mutex_lock(mQueueMutex);
+    auto *q = static_cast<LooperQueueImpl *>(mInternalQueue);
+    bool found = false;
+    if (q) {
+        for (const auto &it : q->tasks) {
+            if (owner && it.owner != owner) continue;
+            if (matchTask && it.task != task) continue;
+            if (matchWhat && it.what != what) continue;
+            if (obj && it.obj != obj) continue;
+            found = true;
+            break;
+        }
+    }
+    jquick_mutex_unlock(mQueueMutex);
+    return found;
 }
 
 int64_t Looper::drainDueTasks() {
@@ -403,21 +658,87 @@ sp<Looper> Handler::getLooper() const {
     return sp<Looper>(mLooper);
 }
 
+void Handler::removeTasksAndMessages() {
+    if (mLooper) mLooper->removeTasks(this, nullptr, 0, false, false);
+}
+
+void Handler::dispatchMessage(Message *msg) {
+    if (!msg) return;
+    if (msg->callback) {
+        msg->callback->run();
+    } else {
+        handleMessage(msg);
+    }
+}
+
+void Handler::handleMessage(Message * /*msg*/) {}
+
+void Handler::handleRecycleMessage(Message * /*msg*/) {}
+
 bool Handler::postAtTime(Task *task, long long uptimeMillis, int what) {
     if (!mLooper || !task) return false;
-    mLooper->enqueueAt(task, uptimeMillis > 0 ? uptimeMillis : 0, what);
+    mLooper->enqueueAt(task, uptimeMillis > 0 ? uptimeMillis : 0, what, this, nullptr);
     return true;
 }
 
 bool Handler::postDelayed(Task *task, long long delayMillis, int what) {
     if (!mLooper || !task) return false;
     int64_t due = jquick_get_current_time() + (delayMillis > 0 ? delayMillis : 0);
-    mLooper->enqueueAt(task, due, what);
+    mLooper->enqueueAt(task, due, what, this, nullptr);
     return true;
 }
 
 bool Handler::postAndWait(Task *task) {
     return run(task);
+}
+
+void Handler::removeTask(Task *task) {
+    if (mLooper) mLooper->removeTasks(this, task, 0, true, false);
+}
+
+void Handler::removeMessages(int what) {
+    if (mLooper) mLooper->removeTasks(this, nullptr, what, false, true);
+}
+
+bool Handler::hasMessages(int what, void *obj) {
+    return mLooper && mLooper->hasTasksOrMessages(this, nullptr, what, obj, false, true);
+}
+
+bool Handler::hasTasks(Task *task, void *obj) {
+    return mLooper && mLooper->hasTasksOrMessages(this, task, 0, obj, true, false);
+}
+
+bool Handler::sendMessageAtTime(int what, int arg1, int arg2, void *obj, long long uptimeMillis, int flags) {
+    if (!mLooper) return false;
+    class MsgTask : public Task {
+    public:
+        sp<Handler> owner;
+        Message msg;
+        MsgTask(Handler *h, int w, int a1, int a2, void *o, long long when, int fl)
+            : owner(h) {
+            msg.what = w;
+            msg.arg1 = a1;
+            msg.arg2 = a2;
+            msg.obj = o;
+            msg.when = when;
+            msg.flags = fl;
+        }
+        void run() override {
+            if (owner.get()) owner->dispatchMessage(&msg);
+        }
+        void tryCleanup() override {
+            if (owner.get()) owner->handleRecycleMessage(&msg);
+            Task::tryCleanup();
+        }
+    };
+    auto *t = new MsgTask(this, what, arg1, arg2, obj, uptimeMillis, flags);
+    mLooper->enqueueAt(t, uptimeMillis > 0 ? uptimeMillis : 0, what, this, obj);
+    return true;
+}
+
+bool Handler::sendMessageDelayed(int what, int arg1, int arg2, void *obj, long long delayMillis, int flags) {
+    return sendMessageAtTime(what, arg1, arg2, obj,
+                             jquick_get_current_time() + (delayMillis > 0 ? delayMillis : 0), flags);
 }
 
 namespace {
@@ -514,6 +835,8 @@ void *detached_pool_worker(void *arg) {
 } // namespace
 
 ThreadPool::ThreadPool() : mImpl(nullptr) {}
+ThreadPool::ThreadPool(const std::string & /*name*/, int /*coreSize*/, int /*maxSize*/, unsigned long /*idleTimeoutMs*/)
+    : mImpl(nullptr) {}
 ThreadPool::~ThreadPool() = default;
 
 ThreadPool *ThreadPool::instance() {
@@ -529,6 +852,239 @@ void ThreadPool::execute(const std::string & /*group*/, const std::string &name,
     auto *runner = new DetachedFnRunner{fn};
     void *th = jquick_thread_create(name.empty() ? "jq_pool" : name.c_str(), detached_pool_worker, runner);
     jquick_thread_destroy(th);
+}
+
+static void *detached_task_worker(void *arg) {
+    auto *t = static_cast<ThreadPoolTask *>(arg);
+    if (t) {
+        t->run();
+        t->tryCleanup();
+    }
+    return nullptr;
+}
+
+void ThreadPool::execute(ThreadPoolTask *task) {
+    if (!task) return;
+    const char *nm = task->mName.empty() ? "jq_task" : task->mName.c_str();
+    void *th = jquick_thread_create(nm, detached_task_worker, task);
+    jquick_thread_destroy(th);
+}
+
+bool ThreadPool::removeTask(ThreadPoolTask * /*task*/) { return false; }
+void ThreadPool::removeTaskGroup(const std::string & /*group*/) {}
+void ThreadPool::shutdown() {}
+void ThreadPool::tryCleanup() {}
+void ThreadPool::addCoreWorker() {}
+void ThreadPool::addDynamicWorker() {}
+void ThreadPool::removeWorker(Worker * /*worker*/) {}
+
+ThreadPoolTask::ThreadPoolTask() { mAutoCleanup = true; }
+ThreadPoolTask::ThreadPoolTask(Task *task) : mInnerTask(task) { mAutoCleanup = true; }
+ThreadPoolTask::ThreadPoolTask(const std::string &group, const std::string &name, Function<void ()> fn)
+    : mGroup(group), mName(name) {
+    mAutoCleanup = true;
+    class FnTask : public Task {
+    public:
+        Function<void ()> f;
+        explicit FnTask(Function<void ()> func) : f(std::move(func)) {}
+        void run() override { f(); }
+    };
+    mInnerTask = new FnTask(std::move(fn));
+}
+ThreadPoolTask::ThreadPoolTask(const std::string &group, const std::string &name, Task *task)
+    : mGroup(group), mName(name), mInnerTask(task) {
+    mAutoCleanup = true;
+}
+ThreadPoolTask::~ThreadPoolTask() {
+    if (mInnerTask) {
+        mInnerTask->tryCleanup();
+        mInnerTask = nullptr;
+    }
+}
+void ThreadPoolTask::runTask() {}
+void ThreadPoolTask::run() {
+    if (mInnerTask) {
+        mInnerTask->run();
+        mInnerTask->tryCleanup();
+        mInnerTask = nullptr;
+    }
+    runTask();
+}
+
+static void *jquick_thread_entry(void *arg) {
+    auto *th = static_cast<Thread *>(arg);
+    if (!th) return nullptr;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);
+    // Synchronize with Thread::start() so mThread/mRunning are published before run().
+    jquick_mutex_lock(th->mMutex);
+    void *handle = th->mThread;
+    jquick_mutex_unlock(th->mMutex);
+    if (!th->mName.empty()) {
+        jquick_thread_set_current_name(th->mName.c_str());
+        if (handle) jquick_thread_set_name(handle, th->mName.c_str());
+    }
+    th->run();
+    jquick_mutex_lock(th->mMutex);
+    th->mRunning = false;
+    void *toDestroy = th->mThread;
+    th->mThread = nullptr;
+    jquick_mutex_unlock(th->mMutex);
+    if (toDestroy) {
+        jquick_thread_destroy(toDestroy);
+    }
+    if (th->mReleaseFunc) {
+        th->mReleaseFunc(th);
+    } else {
+        delete th;
+    }
+    return nullptr;
+}
+
+Thread::Thread()
+    : mName("jq_thread"),
+      mMutex(jquick_mutex_create()),
+      mCond(jquick_condition_create()) {
+    static_assert(offsetof(Thread, mRunning) == 8, "Thread::mRunning ABI offset must be 8");
+    static_assert(offsetof(Thread, mThread) == 16, "Thread::mThread ABI offset must be 16");
+    static_assert(offsetof(Thread, mPriority) == 24, "Thread::mPriority ABI offset must be 24");
+    static_assert(offsetof(Thread, mReleaseFunc) == 32, "Thread::mReleaseFunc ABI offset must be 32");
+    static_assert(offsetof(Thread, mName) == 40, "Thread::mName ABI offset must be 40");
+    static_assert(offsetof(Thread, mMutex) == 72, "Thread::mMutex ABI offset must be 72");
+    static_assert(offsetof(Thread, mCond) == 80, "Thread::mCond ABI offset must be 80");
+}
+
+Thread::Thread(const std::string &name, int priority, void (*releaseFunc)(Thread *))
+    : mPriority(priority),
+      mReleaseFunc(releaseFunc),
+      mName(name),
+      mMutex(jquick_mutex_create()),
+      mCond(jquick_condition_create()) {}
+
+Thread::~Thread() {
+    if (mThread) {
+        jquick_thread_destroy(mThread);
+        mThread = nullptr;
+    }
+    jquick_condition_destroy(mCond);
+    jquick_mutex_destroy(mMutex);
+}
+
+int Thread::getStackSize() const { return 0; }
+int Thread::getPriority() const { return mPriority; }
+void Thread::run() {}
+void Thread::start() {
+    jquick_mutex_lock(mMutex);
+    if (!mRunning) {
+        const char *name = mName.empty() ? "jq_thread" : mName.c_str();
+        int stackSize = getStackSize();
+        mThread = (stackSize > 0)
+                      ? jquick_thread_create_with_stack_size(name, jquick_thread_entry, this, stackSize)
+                      : jquick_thread_create(name, jquick_thread_entry, this);
+        if (mThread) {
+            int prio = getPriority();
+            if (prio >= 1 && prio <= 199) {
+                jquick_thread_set_priority(mThread, prio);
+            }
+            mRunning = true;
+        }
+    }
+    jquick_mutex_unlock(mMutex);
+}
+
+void ReleaseThread(Thread *thread) {
+    delete thread;
+}
+
+std::string newThreadName(const std::string &prefix, int idx) {
+    return prefix + "-" + std::to_string(idx);
+}
+
+static void *handler_thread_entry(void *arg) {
+    auto *ht = static_cast<HandlerThread *>(arg);
+    if (!ht) return nullptr;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);
+    jquick_mutex_lock(ht->mMutex);
+    void *handle = ht->mThread;
+    jquick_mutex_unlock(ht->mMutex);
+    if (!ht->mName.empty()) {
+        jquick_thread_set_current_name(ht->mName.c_str());
+        if (handle) jquick_thread_set_name(handle, ht->mName.c_str());
+    }
+    Looper::prepare();
+    jquick_mutex_lock(ht->mMutex);
+    ht->mLooper = Looper::myLooper();
+    jquick_condition_broadcast(ht->mCond);
+    jquick_mutex_unlock(ht->mMutex);
+    ht->run();
+    jquick_mutex_lock(ht->mMutex);
+    ht->mRunning = false;
+    void *toDestroy = ht->mThread;
+    ht->mThread = nullptr;
+    jquick_condition_broadcast(ht->mCond);
+    jquick_mutex_unlock(ht->mMutex);
+    if (toDestroy) {
+        jquick_thread_destroy(toDestroy);
+    }
+    if (ht->mReleaseFunc) {
+        ht->mReleaseFunc(ht);
+    } else {
+        delete ht;
+    }
+    return nullptr;
+}
+
+HandlerThread::HandlerThread(const std::string &name, void (*releaseFunc)(Thread *))
+    : Thread(name, 0, releaseFunc) {
+    static_assert(offsetof(HandlerThread, mLooper) == 88, "HandlerThread::mLooper ABI offset must be 88");
+}
+
+HandlerThread::HandlerThread(const std::string &name, int priority, void (*releaseFunc)(Thread *))
+    : Thread(name, priority, releaseFunc) {}
+
+HandlerThread::~HandlerThread() {
+    stop();
+}
+
+void HandlerThread::start() {
+    jquick_mutex_lock(mMutex);
+    if (!mRunning) {
+        const char *name = mName.empty() ? "jq_ht" : mName.c_str();
+        int stackSize = getStackSize();
+        mThread = (stackSize > 0)
+                      ? jquick_thread_create_with_stack_size(name, handler_thread_entry, this, stackSize)
+                      : jquick_thread_create(name, handler_thread_entry, this);
+        if (mThread) {
+            int prio = getPriority();
+            if (prio >= 1 && prio <= 199) {
+                jquick_thread_set_priority(mThread, prio);
+            }
+            mRunning = true;
+            while (mRunning && !mLooper.get()) {
+                jquick_condition_wait(mCond, mMutex);
+            }
+        }
+    }
+    jquick_mutex_unlock(mMutex);
+}
+
+void HandlerThread::run() {
+    sp<Looper> lp = getLooper();
+    if (lp.get()) lp->loop();
+}
+
+void HandlerThread::stop() {
+    sp<Looper> lp = mLooper;
+    if (lp.get()) lp->quit(false);
+}
+
+sp<Looper> HandlerThread::getLooper() {
+    jquick_mutex_lock(mMutex);
+    while (mRunning && !mLooper.get()) {
+        jquick_condition_wait(mCond, mMutex);
+    }
+    sp<Looper> lp = mLooper;
+    jquick_mutex_unlock(mMutex);
+    return lp;
 }
 
 } // namespace JQuick

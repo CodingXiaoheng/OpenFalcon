@@ -228,7 +228,7 @@ cairo_surface_t *loadWebpFromMemory(const uint8_t *buf, size_t len) {
     return surf;
 }
 
-cairo_surface_t *downscaleSurfaceIfOversized(cairo_surface_t *surf, int maxW = 800, int maxH = 320) {
+cairo_surface_t *downscaleSurfaceIfOversized(cairo_surface_t *surf, int maxW = 1600, int maxH = 1200) {
     if (!surf) return nullptr;
     int w = cairo_image_surface_get_width(surf);
     int h = cairo_image_surface_get_height(surf);
@@ -256,7 +256,8 @@ cairo_surface_t *downscaleSurfaceIfOversized(cairo_surface_t *surf, int maxW = 8
     return scaled;
 }
 
-cairo_surface_t *decodeImageMemorySized(const uint8_t *buf, size_t len, int *outOrigW = nullptr, int *outOrigH = nullptr) {
+cairo_surface_t *decodeImageMemorySized(const uint8_t *buf, size_t len, int *outOrigW = nullptr, int *outOrigH = nullptr,
+                                          int maxW = 1600, int maxH = 1200) {
     if (!buf || len < 4) return nullptr;
     cairo_surface_t *raw = nullptr;
     // PNG magic
@@ -279,10 +280,11 @@ cairo_surface_t *decodeImageMemorySized(const uint8_t *buf, size_t len, int *out
     if (!raw) return nullptr;
     if (outOrigW) *outOrigW = cairo_image_surface_get_width(raw);
     if (outOrigH) *outOrigH = cairo_image_surface_get_height(raw);
-    return downscaleSurfaceIfOversized(raw);
+    return downscaleSurfaceIfOversized(raw, maxW, maxH);
 }
 
-cairo_surface_t *loadImageFileAuto(const std::string &path, int *outOrigW = nullptr, int *outOrigH = nullptr) {
+cairo_surface_t *loadImageFileAuto(const std::string &path, int *outOrigW = nullptr, int *outOrigH = nullptr,
+                                   int maxW = 1600, int maxH = 1200) {
     FILE *fp = fopen(path.c_str(), "rb");
     if (!fp) return nullptr;
     fseek(fp, 0, SEEK_END);
@@ -296,7 +298,7 @@ cairo_surface_t *loadImageFileAuto(const std::string &path, int *outOrigW = null
     size_t rd = fread(buf.data(), 1, buf.size(), fp);
     fclose(fp);
     if (rd != buf.size()) return nullptr;
-    return decodeImageMemorySized(buf.data(), buf.size(), outOrigW, outOrigH);
+    return decodeImageMemorySized(buf.data(), buf.size(), outOrigW, outOrigH, maxW, maxH);
 }
 
 uint64_t fnv1a64(const std::string &s) {
@@ -461,14 +463,14 @@ private:
             int origW = 0, origH = 0;
             struct stat st{};
             if (stat(job.cachePath.c_str(), &st) == 0 && st.st_size > 8) {
-                decoded = loadImageFileAuto(job.cachePath, &origW, &origH);
+                decoded = loadImageFileAuto(job.cachePath, &origW, &origH, 800, 360);
                 if (!decoded) {
                     unlink(job.cachePath.c_str());
                 }
             }
             if (!decoded) {
                 if (downloadUrlToCache(curlHandle, job.url, job.cachePath)) {
-                    decoded = loadImageFileAuto(job.cachePath, &origW, &origH);
+                    decoded = loadImageFileAuto(job.cachePath, &origW, &origH, 800, 360);
                     if (!decoded) {
                         unlink(job.cachePath.c_str());
                     }

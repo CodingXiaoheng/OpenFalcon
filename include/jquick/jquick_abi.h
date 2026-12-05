@@ -7,6 +7,10 @@
 #include <string>
 #include <vector>
 
+enum KeyCode : int {
+    KEYCODE_UNKNOWN = 0,
+};
+
 extern "C" {
 #include "quickjs.h"
 
@@ -14,6 +18,14 @@ int32_t jquick_atomic_inc(volatile int32_t *ptr);
 int32_t jquick_atomic_dec(volatile int32_t *ptr);
 int32_t jquick_atomic_add(int32_t delta, volatile int32_t *ptr);
 bool jquick_atomic_cas(int32_t oldval, int32_t newval, volatile int32_t *ptr);
+int32_t jquick_atomic_acquire_load(volatile const int32_t *ptr);
+int32_t jquick_atomic_release_load(volatile const int32_t *ptr);
+void jquick_atomic_acquire_store(int32_t val, volatile int32_t *ptr);
+void jquick_atomic_release_store(int32_t val, volatile int32_t *ptr);
+bool jquick_atomic_acquire_cas(int32_t oldval, int32_t newval, volatile int32_t *ptr);
+bool jquick_atomic_release_cas(int32_t oldval, int32_t newval, volatile int32_t *ptr);
+int32_t jquick_atomic_and(int32_t val, volatile int32_t *ptr);
+int32_t jquick_atomic_or(int32_t val, volatile int32_t *ptr);
 
 void *jquick_mutex_create(void);
 void jquick_mutex_destroy(void *mutex);
@@ -29,7 +41,7 @@ int jquick_condition_wait_with_timeout(void *cond, void *mutex, int32_t timeout_
 
 void *jquick_thread_create(const char *name, void *(*fn)(void *), void *arg);
 void *jquick_thread_create_with_stack_size(const char *name, void *(*fn)(void *), void *arg, int stack_size);
-void jquick_thread_destroy(void *thread);
+int jquick_thread_destroy(void *thread);
 uint64_t jquick_thread_get_current(void);
 void jquick_thread_set_current_name(const char *name);
 void jquick_thread_set_name(void *thread, const char *name);
@@ -44,6 +56,9 @@ void jquick_memory_barrier(void);
 
 typedef JSModuleDef *(*JQuickCModuleLoaderFn)(JSContext *ctx, const char *module_name);
 void registerCModuleLoader(const char *module_name, JQuickCModuleLoaderFn loader);
+void postJSMessage(void (*cb)(void *, int, char **), void *opaque, int argc, char **argv);
+void dumpQJSValue(JSContext *ctx, JSValueConst val);
+void dumpQJSException(JSContext *ctx);
 }
 
 namespace JQuick {
@@ -59,6 +74,7 @@ public:
 
     explicit weakref_impl(REF_BASE *base)
         : mStrong(0), mWeak(0), mBase(base) {}
+    void deref_weak();
 };
 
 class REF_BASE {
@@ -69,6 +85,8 @@ public:
     REF_BASE();
     REF_BASE(const REF_BASE &) = delete;
     REF_BASE &operator=(const REF_BASE &) = delete;
+
+    void UNREF();
 
     void incStrong() const {
         if (mRefs) {
@@ -165,26 +183,67 @@ struct ScheduledTask {
     Task *task;
 };
 
-// Offset +64 (qword[8]) MUST hold uint64_t mThreadId for ABI compatibility!
+struct Message {
+    int what = 0;
+    int arg1 = 0;
+    int arg2 = 0;
+    void *obj = nullptr;
+    int64_t when = 0;
+    int flags = 0;
+    Task *callback = nullptr;
+};
+
+class Handler;
+class Worker;
+
+uint32_t JenkinsHashMix(uint32_t hash, uint32_t data);
+uint32_t JenkinsHashWhiten(uint32_t hash);
+uint32_t JenkinsHashMixBytes(uint32_t hash, const uint8_t *bytes, uint32_t size);
+uint32_t JenkinsHashMixShorts(uint32_t hash, const uint16_t *shorts, uint32_t size);
+
+// Offset +64 (qword[8]) MUST hold uint64_t mThreadId and +80 MUST hold mContext for ABI compatibility!
 class Looper : public REF_BASE {
 public:
-    void *mQueueMutex;            // +16
-    void *mQueueCond;             // +24
-    int mWakeEventFd;             // +32
-    int mRunning;                 // +36
-    void *mInternalQueue;         // +40
-    uint64_t mReserved1;          // +48
-    uint64_t mReserved2;          // +56
-    uint64_t mThreadId;           // +64 (exact offset 8 * sizeof(uint64_t))
+    void *mQueueMutex;                      // +16
+    void *mQueueCond;                       // +24
+    int mWakeEventFd;                       // +32
+    int mRunning;                           // +36
+    void *mInternalQueue;                   // +40
+    uint64_t mReserved1;                    // +48
+    uint64_t mReserved2;                    // +56
+    uint64_t mThreadId;                     // +64 (exact offset 8 * sizeof(uint64_t))
+    void (*mCallback)(sp<Looper>, Message *);// +72
+    void *mContext;                         // +80
+    int mTimeoutThreshold;                  // +88
+    int mFlags;                             // +92
 
     Looper();
+    explicit Looper(bool allowNonCallbacks);
     ~Looper() override;
 
     static sp<Looper> myLooper();
+    static sp<Looper> getMainLooper();
+    static void setMainLooper(sp<Looper> looper);
+    static void prepare();
+    static void prepare(bool allowNonCallbacks);
+    static void prepare(void *threadId, sp<Looper> looper);
+    static void prepareMainLooper();
+    static void prepareMainLooper(sp<Looper> looper);
+
     uint64_t getThreadId() const;
     int getWakeFd() const { return mWakeEventFd; }
-    void enqueueAt(Task *task, int64_t due_ms, int what);
-    bool enqueueIfRunning(Task *task, int64_t due_ms, int what);
+    void loop();
+    void loopOnce();
+    void quit(bool safe = false);
+    void setContext(void *ctx);
+    void *getContext();
+    void setTimeoutThreshold(int ms);
+    void setCallback(void (*cb)(sp<Looper>, Message *));
+
+    void enqueueAt(Task *task, int64_t due_ms, int what, Handler *owner = nullptr, void *obj = nullptr);
+    bool enqueueIfRunning(Task *task, int64_t due_ms, int what, Handler *owner = nullptr, void *obj = nullptr);
+    void removeTasks(Handler *owner, Task *task, int what, bool matchTask, bool matchWhat);
+    bool hasTasksOrMessages(Handler *owner, Task *task, int what, void *obj, bool matchTask, bool matchWhat);
     int64_t drainDueTasks(); // executes due tasks and returns ms until next timer (-1 if empty)
     void clearPendingTasks();
     void stop();
@@ -200,21 +259,95 @@ public:
     explicit Handler(sp<Looper> looper);
     ~Handler() override;
 
+    virtual void removeTasksAndMessages();
+    virtual void dispatchMessage(Message *msg);
+    virtual void handleMessage(Message *msg);
+    virtual void handleRecycleMessage(Message *msg);
+
     sp<Looper> getLooper() const;
     bool postAtTime(Task *task, long long uptimeMillis, int what);
     bool postDelayed(Task *task, long long delayMillis, int what);
     bool postAndWait(Task *task);
     bool run(Task *task);
+    void removeTask(Task *task);
+    void removeMessages(int what);
+    bool hasMessages(int what, void *obj);
+    bool hasTasks(Task *task, void *obj);
+    bool sendMessageAtTime(int what, int arg1, int arg2, void *obj, long long uptimeMillis, int flags);
+    bool sendMessageDelayed(int what, int arg1, int arg2, void *obj, long long delayMillis, int flags);
+};
+
+class Thread {
+public:
+    bool mRunning = false;                    // +8
+    void *mThread = nullptr;                  // +16
+    int mPriority = 0;                        // +24
+    void (*mReleaseFunc)(Thread *) = nullptr; // +32
+    std::string mName;                        // +40
+    void *mMutex = nullptr;                   // +72
+    void *mCond = nullptr;                    // +80
+
+    Thread();
+    Thread(const std::string &name, int priority, void (*releaseFunc)(Thread *));
+    virtual ~Thread();
+    virtual int getStackSize() const;
+    virtual int getPriority() const;
+    virtual void start();
+    virtual void run();
+};
+
+void ReleaseThread(Thread *thread);
+std::string newThreadName(const std::string &prefix, int idx);
+
+class HandlerThread : public Thread {
+public:
+    sp<Looper> mLooper; // +88
+
+    HandlerThread(const std::string &name, void (*releaseFunc)(Thread *));
+    HandlerThread(const std::string &name, int priority, void (*releaseFunc)(Thread *));
+    ~HandlerThread() override;
+
+    void start() override;
+    void run() override;
+    void stop();
+    sp<Looper> getLooper();
+};
+
+class ThreadPoolTask : public Task {
+public:
+    std::string mGroup;        // +16
+    std::string mName;         // +48
+    Task *mInnerTask = nullptr;// +80
+
+    ThreadPoolTask();
+    explicit ThreadPoolTask(Task *task);
+    ThreadPoolTask(const std::string &group, const std::string &name, Function<void ()> fn);
+    ThreadPoolTask(const std::string &group, const std::string &name, Task *task);
+    ~ThreadPoolTask() override;
+
+    void run() override;
+    virtual void runTask();
 };
 
 class ThreadPool {
 public:
     void *mImpl;
+    uint64_t mReserved[24] = {};
+
     ThreadPool();
+    ThreadPool(const std::string &name, int coreSize, int maxSize, unsigned long idleTimeoutMs);
     ~ThreadPool();
     static ThreadPool *instance();
     void execute(Function<void ()> fn);
     void execute(const std::string &group, const std::string &name, Function<void ()> fn);
+    void execute(ThreadPoolTask *task);
+    bool removeTask(ThreadPoolTask *task);
+    void removeTaskGroup(const std::string &group);
+    void shutdown();
+    void tryCleanup();
+    void addCoreWorker();
+    void addDynamicWorker();
+    void removeWorker(Worker *worker);
 };
 
 struct AppContextOpaque {
@@ -241,14 +374,65 @@ enum LifecycleState : int {
 
 using AppLifecycleCallback = void (*)(LifecycleState, const std::string &);
 void registerAppLifecycle(AppLifecycleCallback cb);
+void unregisterAppLifecycle(AppLifecycleCallback cb);
 void notifyAppLifecycle(LifecycleState state, const std::string &appid);
+
 void setScreenFlip(bool flip);
 bool isScreenFlipped();
+void registerScreenFlippedCallback(void (*cb)(bool));
+
+using StartAppFunc = void (*)(const std::string &, const std::string &, const std::map<std::string, std::string> &);
+using CloseAppFunc = void (*)(const std::string &, bool);
+void registerStartAppFunc(StartAppFunc fn);
+void registerStartAppServiceFunc(StartAppFunc fn);
+void startApp(const std::string &appid, const std::string &page, const std::map<std::string, std::string> &params);
+void startAppService(const std::string &appid, const std::string &page, const std::map<std::string, std::string> &params);
+void registerCloseAppFunc(CloseAppFunc fn);
+void closeAppForce(const std::string &appid, bool force);
+void closeApp(const std::string &appid);
+std::string getTopApp();
+void setTopApp(const std::string &appid);
+
+enum KeyAction : int {
+    KeyDown = 0,
+    KeyUp = 1,
+};
+bool injectKeyEvent(KeyAction action, KeyCode code, int flags);
+void registerInjectKeyEventFunc(bool (*fn)(KeyAction, KeyCode, int));
 
 std::string getAppid(JSContext *ctx);
 std::string getDataDir(JSContext *ctx);
+std::string getDataDir(const std::string &appid);
+void registerGetAppDataDirFunc(std::string (*fn)(const std::string &));
+std::string exchangeAppidIfNeeded(const std::string &appid);
+void registerExchangeAppidFunc(std::string (*fn)(const std::string &));
 std::string getWorkspace(JSContext *ctx);
 sp<Looper> getJSLooper(JSRuntime *rt);
+sp<Looper> getJSLooper(JSContext *ctx);
+bool is_main_jsthread(JSRuntime *rt);
+bool is_main_jsthread(JSContext *ctx);
+bool is_main_process();
+void *getJQuickJSRuntime(JSRuntime *rt);
+void *getJQuickJSContext(JSContext *ctx);
+
+int getEnv(std::string &out);
+int getEnvInt(const std::string &key, int &out);
+int getEnvBool(const std::string &key, bool &out);
+int getEnvDouble(const std::string &key, double &out);
+int getEnvString(const std::string &key, std::string &out);
+int getEnvJson(const std::string &key, std::string &out);
+int getCustomEnvInt(const std::string &key, int &out);
+int getCustomEnvBool(const std::string &key, bool &out);
+int getCustomEnvDouble(const std::string &key, double &out);
+int getCustomEnvString(const std::string &key, std::string &out);
+int getCustomEnvJson(const std::string &key, std::string &out);
+int setCustomEnvInt(const std::string &key, int val);
+int setCustomEnvBool(const std::string &key, bool val);
+int setCustomEnvDouble(const std::string &key, double val);
+int setCustomEnvString(const std::string &key, const std::string &val);
+int setCustomEnvJson(const std::string &key, const std::string &val);
+int addCustomEnvChangeListener(void (*cb)(const std::string &));
+int removeCustomEnvChangeListener(void (*cb)(const std::string &));
 
 JQuickCModuleLoaderFn findCModuleLoader(const char *module_name);
 std::map<std::string, JQuickCModuleLoaderFn> snapshotCModuleLoaders();
@@ -256,3 +440,30 @@ bool loadNativeJsapiPlugin(const char *so_path);
 void clearCModuleLoaders();
 
 } // namespace JQuick
+
+namespace falcon {
+using QJSModuleLoaderStrFn = JSModuleDef *(*)(JSContext *, const std::string &);
+void setJSModuleContext(const std::string &appid);
+bool hasJSModules(const std::string &appid);
+void clearJSModules(const std::string &appid);
+JSModuleDef *loadQJSModule(JSContext *ctx, const std::string &moduleName);
+JSModuleDef *loadQJSModule(const std::string &appid, JSContext *ctx, const std::string &moduleName);
+void recordLibHandle(const std::string &appid, void *handle);
+void setPostMessageFunction(bool (*fn)(void (*)(void *, int, char **), void *, int, char **));
+
+class QJSModuleExtension {
+public:
+    QJSModuleExtension();
+    static QJSModuleExtension *singleton();
+    void registerModuleLoader(const std::string &moduleName, JQuickCModuleLoaderFn loader);
+    void registerModuleLoader(const std::string &moduleName, QJSModuleLoaderStrFn loader);
+    void registerModuleLoader(const std::string &appid, const std::string &moduleName, QJSModuleLoaderStrFn loader);
+    bool postMessage(void (*cb)(void *, int, char **), void *opaque, int argc, char **argv);
+};
+} // namespace falcon
+
+void jq_dump_error(JSContext *ctx);
+bool jq_eval_binary_with_exc(JSContext *ctx, const uint8_t *buf, unsigned long len);
+JSValue jq_call_return(JSContext *ctx, JSValue fn, const std::vector<JSValue> &args, JSValue thisObj);
+void jq_call_void(JSContext *ctx, JSValue fn, const std::vector<JSValue> &args, JSValue thisObj);
+JSValue jq_bind_obj_func(JSContext *ctx, JSValue obj, const std::string &name);

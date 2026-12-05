@@ -36,6 +36,8 @@ namespace {
 
 volatile sig_atomic_t g_quitSignal = 0;
 int g_quitWakeFd = -1;
+class RuntimeHost;
+RuntimeHost *g_activeHost = nullptr;
 
 void onSignal(int) {
     g_quitSignal = 1;
@@ -203,6 +205,23 @@ bool jsonExtractFieldBool(const std::string &json, const std::string &key, bool 
     return defVal;
 }
 
+std::string urlEncodeComponent(const std::string &s) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
 class RuntimeHost {
 public:
     bool init(bool stripMode, const std::string &sockPath) {
@@ -314,10 +333,60 @@ public:
         JS_FreeContext(tmpCtx);
         JS_FreeRuntime(tmpRt);
 
+        g_activeHost = this;
+        JQuick::registerGetAppDataDirFunc([](const std::string &appid) -> std::string {
+            return appid.empty() ? std::string() : ("/userdisk/miniapp/data/mini_app/data/" + appid);
+        });
+        auto onJQuickStartApp = [](const std::string &appid, const std::string &page,
+                                   const std::map<std::string, std::string> &params) {
+            if (!g_activeHost || appid.empty()) return;
+            std::string targetPage = page.empty() ? "index" : page;
+            if (!params.empty()) {
+                bool first = (targetPage.find('?') == std::string::npos);
+                for (const auto &kv : params) {
+                    targetPage.push_back(first ? '?' : '&');
+                    first = false;
+                    targetPage += urlEncodeComponent(kv.first) + "=" + urlEncodeComponent(kv.second);
+                }
+            }
+            g_activeHost->requestLaunchFromPlugin(appid, targetPage);
+        };
+        JQuick::registerStartAppFunc(onJQuickStartApp);
+        JQuick::registerStartAppServiceFunc(onJQuickStartApp);
+        JQuick::registerCloseAppFunc([](const std::string &appid, bool force) {
+            if (!g_activeHost || appid.empty()) return;
+            g_activeHost->requestCloseFromPlugin(appid, force);
+        });
+
         return launchApp("openpen-home", "index");
     }
 
+    void requestLaunchFromPlugin(const std::string &appid, const std::string &page) {
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mPendingLaunchApp = appid;
+            mPendingLaunchPage = page.empty() ? "index" : page;
+            mWakeScreenOnLaunch = true;
+            mPendingForceCloseCurrent = false;
+        }
+        wakeMainLooper();
+    }
+
+    void requestCloseFromPlugin(const std::string &appid, bool force) {
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mPendingCloseApps.emplace_back(appid, force);
+        }
+        wakeMainLooper();
+    }
+
     void shutdown() {
+        g_activeHost = nullptr;
+        JQuick::registerStartAppFunc(nullptr);
+        JQuick::registerStartAppServiceFunc(nullptr);
+        JQuick::registerCloseAppFunc(nullptr);
+        JQuick::setTopApp("");
+        JQuick::Looper::setMainLooper(JQuick::sp<JQuick::Looper>());
         openfalcon::AudioPlayerEngine::instance().shutdown();
         mAidClient.stop();
         mControlServer.stop();
@@ -387,6 +456,8 @@ public:
                     mCurrentAppIdCopy = mCurrentAppId;
                     mActiveLooper = mSession->rtOpaque.mainLooper;
                 }
+                JQuick::setTopApp(mCurrentAppId);
+                JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
                 if (mPowerMgr) mPowerMgr->setDomBridge(mSession->domBridge.get());
                 mSession->domBridge->setForeground(true);
                 if (mSession->hasNativeJsapi) {
@@ -489,10 +560,13 @@ public:
             mCurrentAppIdCopy = appId;
             mActiveLooper = mSession->rtOpaque.mainLooper;
         }
+        JQuick::setTopApp(appId);
+        JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
         if (mPowerMgr) mPowerMgr->setDomBridge(mSession->domBridge.get());
 
         // Register built-in OpenPenOS system JSAPIs + app's native libs/libjsapi_*.so plugins
         JQuick::clearCModuleLoaders();
+        falcon::setJSModuleContext(appId);
         openfalcon::registerAllSystemJsapis(&mWindow, &mPkgMgr, mPowerMgr.get(), makeSessionHooks());
         mSession->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
         if (mSession->hasNativeJsapi) {
@@ -1014,12 +1088,15 @@ private:
     }
 
     void checkPendingNavigation() {
-        if (!mCtx) return;
         std::string pendingApp, pendingPage;
         bool wakeScreen = false;
         bool forceClose = false;
+        std::vector<std::pair<std::string, bool>> pendingCloses;
         {
             std::lock_guard<std::mutex> lk(mControlMutex);
+            if (!mPendingCloseApps.empty()) {
+                pendingCloses.swap(mPendingCloseApps);
+            }
             if (!mPendingLaunchApp.empty()) {
                 pendingApp = std::move(mPendingLaunchApp);
                 pendingPage = std::move(mPendingLaunchPage);
@@ -1031,6 +1108,29 @@ private:
                 mPendingForceCloseCurrent = false;
             }
         }
+        for (const auto &clItem : pendingCloses) {
+            const std::string &cid = clItem.first;
+            bool cforce = clItem.second;
+            if (!pendingApp.empty() && mSession && mSession->appId == cid) {
+                if (cforce) {
+                    destroySession(std::move(mSession));
+                } else {
+                    suspendCurrentSession();
+                }
+                mRt = nullptr;
+                mCtx = nullptr;
+                mCurrentAppId.clear();
+                JQuick::setTopApp("");
+            } else if (cforce || !mSession || mSession->appId != cid) {
+                stopAppById(cid);
+            } else {
+                if (pendingApp.empty()) {
+                    pendingApp = "openpen-home";
+                    pendingPage = "index";
+                    forceClose = false;
+                }
+            }
+        }
         if (!pendingApp.empty()) {
             if (wakeScreen && mPowerMgr) {
                 mPowerMgr->setScreenOff(false);
@@ -1038,6 +1138,7 @@ private:
             launchApp(pendingApp, pendingPage, forceClose);
             return;
         }
+        if (!mCtx) return;
 
         JSValue global = JS_GetGlobalObject(mCtx);
         JSValue req = JS_GetPropertyStr(mCtx, global, "__of_pending_launch");
@@ -1832,6 +1933,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::string mPendingLaunchPage;
     bool mWakeScreenOnLaunch = false;
     bool mPendingForceCloseCurrent = false;
+    std::vector<std::pair<std::string, bool>> mPendingCloseApps;
     std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
 };
 

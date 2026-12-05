@@ -1375,11 +1375,15 @@ void DomBridge::emitDomEvent(int nodeId, const char *type, float x, float y, boo
                 JS_SetPropertyStr(mCtx, extra, "detail", det);
             }
         }
+        float evScale = pxScale();
+        if (evScale <= 0.0f) evScale = 1.0f;
+        float cssX = x / evScale;
+        float cssY = y / evScale;
         JSValue args[6] = {
             JS_NewInt32(mCtx, nodeId),
             JS_NewString(mCtx, type),
-            JS_NewFloat64(mCtx, x),
-            JS_NewFloat64(mCtx, y),
+            JS_NewFloat64(mCtx, cssX),
+            JS_NewFloat64(mCtx, cssY),
             JS_NewBool(mCtx, bubble),
             extra
         };

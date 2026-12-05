@@ -555,6 +555,8 @@ static const char *const kPreVueBootstrapJs = R"JS(
     var target = nodeRegistry[nid];
     if (!target) return;
     var stopped = false;
+    var touchPt = { clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y, identifier: 0 };
+    var activeTouches = (type === "touchend" || type === "touchcancel") ? [] : [touchPt];
     var evt = Object.assign({
       type: type,
       target: target,
@@ -563,8 +565,9 @@ static const char *const kPreVueBootstrapJs = R"JS(
       clientY: y,
       pageX: x,
       pageY: y,
-      touches: [{ clientX: x, clientY: y, pageX: x, pageY: y, identifier: 0 }],
-      changedTouches: [{ clientX: x, clientY: y, pageX: x, pageY: y, identifier: 0 }],
+      touches: activeTouches,
+      targetTouches: activeTouches,
+      changedTouches: [touchPt],
       stopPropagation: function() { stopped = true; },
       preventDefault: function() {}
     }, extra || {});
