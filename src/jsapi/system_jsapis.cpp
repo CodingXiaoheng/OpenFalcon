@@ -196,8 +196,19 @@ void invokeSuccessIfPresent(JSContext *ctx, int argc, JSValueConst *argv, JSValu
 
 // ======================= "global" module (Text Input / System Controls) =======================
 JSValue js_global_on(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    if (argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_UNDEFINED;
-    const char *ev = JS_ToCString(ctx, argv[0]);
+    const char *ev = nullptr;
+    bool freeEv = false;
+    JSValueConst fn = JS_UNDEFINED;
+    if (argc >= 1 && JS_IsFunction(ctx, argv[0])) {
+        ev = "textEditFinished";
+        fn = argv[0];
+    } else if (argc >= 2 && JS_IsFunction(ctx, argv[1])) {
+        ev = JS_ToCString(ctx, argv[0]);
+        freeEv = true;
+        fn = argv[1];
+    } else {
+        return JS_UNDEFINED;
+    }
     if (!ev) return JS_UNDEFINED;
 
     JSValue global = JS_GetGlobalObject(ctx);
@@ -217,24 +228,39 @@ JSValue js_global_on(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
     JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
     JS_ToUint32(ctx, &len, lv);
     JS_FreeValue(ctx, lv);
-    JS_SetPropertyUint32(ctx, arr, len, JS_DupValue(ctx, argv[1]));
+    JS_SetPropertyUint32(ctx, arr, len, JS_DupValue(ctx, fn));
 
     JS_FreeValue(ctx, arr);
     JS_FreeValue(ctx, map);
     JS_FreeValue(ctx, global);
-    JS_FreeCString(ctx, ev);
+    if (freeEv) JS_FreeCString(ctx, ev);
     return JS_UNDEFINED;
 }
 
 JSValue js_global_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (argc < 1) return JS_UNDEFINED;
-    const char *ev = JS_ToCString(ctx, argv[0]);
+    const char *ev = nullptr;
+    bool freeEv = false;
+    bool clearAll = false;
+    JSValueConst targetFn = JS_UNDEFINED;
+    if (JS_IsFunction(ctx, argv[0])) {
+        ev = "textEditFinished";
+        targetFn = argv[0];
+    } else {
+        ev = JS_ToCString(ctx, argv[0]);
+        freeEv = true;
+        if (argc < 2 || JS_IsUndefined(argv[1]) || JS_IsNull(argv[1])) {
+            clearAll = true;
+        } else {
+            targetFn = argv[1];
+        }
+    }
     if (!ev) return JS_UNDEFINED;
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue map = JS_GetPropertyStr(ctx, global, "__of_global_evmap");
     if (JS_IsObject(map)) {
-        if (argc < 2 || JS_IsUndefined(argv[1]) || JS_IsNull(argv[1])) {
+        if (clearAll) {
             JS_SetPropertyStr(ctx, map, ev, JS_NewArray(ctx));
         } else {
             JSValue arr = JS_GetPropertyStr(ctx, map, ev);
@@ -246,7 +272,7 @@ JSValue js_global_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
                 JS_FreeValue(ctx, lv);
                 for (uint32_t i = 0; i < len; ++i) {
                     JSValue fn = JS_GetPropertyUint32(ctx, arr, i);
-                    if (JS_VALUE_GET_PTR(fn) != JS_VALUE_GET_PTR(argv[1])) {
+                    if (JS_VALUE_GET_PTR(fn) != JS_VALUE_GET_PTR(targetFn)) {
                         JS_SetPropertyUint32(ctx, nextArr, outIdx++, fn);
                     } else {
                         JS_FreeValue(ctx, fn);
@@ -259,7 +285,7 @@ JSValue js_global_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
     }
     JS_FreeValue(ctx, map);
     JS_FreeValue(ctx, global);
-    JS_FreeCString(ctx, ev);
+    if (freeEv) JS_FreeCString(ctx, ev);
     return JS_UNDEFINED;
 }
 
@@ -1576,7 +1602,7 @@ private:
     HttpCurlApi() {
         void *h = RTLD_DEFAULT;
         if (!dlsym(h, "curl_easy_init")) {
-            h = dlopen("libcurl.so.4", RTLD_LAZY | RTLD_LOCAL);
+            h = dlopen("libcurl.so.4", RTLD_LAZY | RTLD_GLOBAL);
         }
         if (!h) return;
         mEasyInit = reinterpret_cast<EasyInitFn>(dlsym(h, "curl_easy_init"));
@@ -1691,6 +1717,7 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
 
     JSValue optsVal = JS_UNDEFINED;
     JSValue cbVal = JS_UNDEFINED;
+    JSValue errCbVal = JS_UNDEFINED;
 
     if (argc >= 1 && JS_IsString(argv[0])) {
         const char *u = JS_ToCString(ctx, argv[0]);
@@ -1707,7 +1734,10 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
         }
     } else if (argc >= 1 && JS_IsObject(argv[0])) {
         optsVal = argv[0];
-        if (argc >= 2 && JS_IsFunction(ctx, argv[1])) {
+        if (argc >= 3 && JS_IsFunction(ctx, argv[1]) && JS_IsFunction(ctx, argv[2])) {
+            cbVal = argv[1];
+            errCbVal = argv[2];
+        } else if (argc >= 2 && JS_IsFunction(ctx, argv[1])) {
             cbVal = argv[1];
         }
     }
@@ -1739,7 +1769,7 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
         if (JS_IsNumber(tv) && JS_ToFloat64(ctx, &tnum, tv) == 0 && tnum > 0) {
             // Falcon SDK convention passes timeout in seconds (e.g. 8), while Web/uni-app passes ms (e.g. 8000)
             long ms = (tnum <= 120.0) ? static_cast<long>(tnum * 1000.0) : static_cast<long>(tnum);
-            spec.timeoutMs = std::clamp<long>(ms, 1000L, 60000L);
+            spec.timeoutMs = std::clamp<long>(ms, 1000L, 180000L);
         }
         JS_FreeValue(ctx, tv);
 
@@ -1854,7 +1884,10 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
             }
             JS_FreeValue(ctx, compFn);
         }
-        if (JS_IsFunction(ctx, cbVal)) {
+        if (JS_IsFunction(ctx, errCbVal)) {
+            JSValue r = JS_Call(ctx, errCbVal, JS_UNDEFINED, 1, &errObj);
+            JS_FreeValue(ctx, r);
+        } else if (JS_IsFunction(ctx, cbVal)) {
             JSValue r = JS_Call(ctx, cbVal, JS_UNDEFINED, 1, &errObj);
             JS_FreeValue(ctx, r);
         }
@@ -1880,6 +1913,7 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
     JSValue slot = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, slot, "opts", JS_DupValue(ctx, optsVal));
     JS_SetPropertyStr(ctx, slot, "cb", JS_DupValue(ctx, cbVal));
+    JS_SetPropertyStr(ctx, slot, "errCb", JS_DupValue(ctx, errCbVal));
     JS_SetPropertyStr(ctx, slot, "resolve", resolvingFuncs[0]);
     JS_SetPropertyStr(ctx, slot, "reject", resolvingFuncs[1]);
     JS_SetPropertyStr(ctx, slot, "parseJson", JS_NewBool(ctx, spec.parseJsonData));
@@ -1913,6 +1947,7 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
                     if (JS_IsObject(slot)) {
                         JSValue opts = JS_GetPropertyStr(mCtx, slot, "opts");
                         JSValue cb = JS_GetPropertyStr(mCtx, slot, "cb");
+                        JSValue errCb = JS_GetPropertyStr(mCtx, slot, "errCb");
                         JSValue resolveFn = JS_GetPropertyStr(mCtx, slot, "resolve");
                         JSValue rejectFn = JS_GetPropertyStr(mCtx, slot, "reject");
                         JSValue pjVal = JS_GetPropertyStr(mCtx, slot, "parseJson");
@@ -1935,6 +1970,7 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
                         if (mResp.netOk) {
                             JSValue bodyVal = JS_NewStringLen(mCtx, mResp.body.data(), mResp.body.size());
                             JS_SetPropertyStr(mCtx, resObj, "body", JS_DupValue(mCtx, bodyVal));
+                            JS_SetPropertyStr(mCtx, resObj, "result", JS_DupValue(mCtx, bodyVal));
                             if (parseJson && !mResp.body.empty()) {
                                 JSValue parsed = JS_ParseJSON(mCtx, mResp.body.c_str(), mResp.body.size(), "<http_json>");
                                 if (JS_IsException(parsed)) {
@@ -1984,7 +2020,13 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
                             JS_FreeValue(mCtx, compFn);
                         }
 
-                        if (JS_IsFunction(mCtx, cb)) {
+                        if (JS_IsFunction(mCtx, errCb)) {
+                            JSValue targetCb = mResp.netOk ? cb : errCb;
+                            if (JS_IsFunction(mCtx, targetCb)) {
+                                JSValue r = JS_Call(mCtx, targetCb, JS_UNDEFINED, 1, &resObj);
+                                JS_FreeValue(mCtx, r);
+                            }
+                        } else if (JS_IsFunction(mCtx, cb)) {
                             JSValue r = JS_Call(mCtx, cb, JS_UNDEFINED, 1, &resObj);
                             JS_FreeValue(mCtx, r);
                         }
@@ -1998,6 +2040,7 @@ JSValue js_http_request_impl(JSContext *ctx, int argc, JSValueConst *argv, const
                         JS_FreeValue(mCtx, resObj);
                         JS_FreeValue(mCtx, opts);
                         JS_FreeValue(mCtx, cb);
+                        JS_FreeValue(mCtx, errCb);
                         JS_FreeValue(mCtx, resolveFn);
                         JS_FreeValue(mCtx, rejectFn);
                     }
@@ -2253,6 +2296,14 @@ JSValue js_pm_installPackage(JSContext *ctx, JSValueConst, int argc, JSValueCons
 
 JSValue js_brightness_setAutoSleepTime(JSContext *, JSValueConst, int, JSValueConst *) {
     return JS_TRUE;
+}
+
+JSValue js_screen_setAutoOff(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    bool on = (argc > 0) ? (JS_ToBool(ctx, argv[0]) > 0) : true;
+    if (!on && g_pwr) {
+        g_pwr->notifyUserActivity();
+    }
+    return makeResolvedPromise(ctx, JS_TRUE);
 }
 
 JSValue js_noop_stub(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
@@ -3900,6 +3951,7 @@ JSModuleDef *loadBrightnessModule(JSContext *ctx, const char *name) {
         {"getBrightness", js_global_getBrightness, 0},
         {"setBrightness", js_global_setBrightness, 1},
         {"setAutoSleepTime", js_brightness_setAutoSleepTime, 1},
+        {"setAutoOff", js_screen_setAutoOff, 1},
         {"on", js_global_on, 2},
         {"off", js_global_off, 2},
     };
@@ -4400,10 +4452,13 @@ void registerAllSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("am", loadAmModule);
     registerCModuleLoader("fs", loadFsModule);
     registerCModuleLoader("storage", loadStorageModule);
+    registerCModuleLoader("system_kv", loadStorageModule);
+    registerCModuleLoader("kv", loadStorageModule);
     registerCModuleLoader("crypto", loadCryptoModule);
     registerCModuleLoader("zip", loadZipModule);
     registerCModuleLoader("sqlite3", loadSqlite3Module);
     registerCModuleLoader("brightness", loadBrightnessModule);
+    registerCModuleLoader("screen", loadBrightnessModule);
     registerCModuleLoader("http", loadHttpModule);
     registerCModuleLoader("$http", loadHttpModule);
     registerCModuleLoader("fetch", loadHttpModule);

@@ -869,6 +869,18 @@ static const char *const kPostVueBootstrapJs = R"JS(
     return np;
   }
 
+  function applyViewPort(vpOrW, _h) {
+    var w = (typeof vpOrW === "number")
+      ? vpOrW
+      : (vpOrW && typeof vpOrW === "object" ? Number(vpOrW.width) : Number(vpOrW));
+    if (w > 0 && !isNaN(w)) {
+      g.__of_viewportWidth = w;
+      if (typeof __of_set_viewport === "function") __of_set_viewport(w);
+      return true;
+    }
+    return false;
+  }
+
   function FalconApp() {
     this.$options = {};
   }
@@ -878,13 +890,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
   FalconApp.prototype.onDestroy = function() {};
   FalconApp.prototype.setBasePage = function(cls) { if (typeof cls === "function") $falcon.Page = cls; };
   FalconApp.prototype.useDefaultBasePageClass = function(cls) { if (typeof cls === "function") $falcon.Page = cls; };
-  FalconApp.prototype.setViewPort = function(vp) {
-    var w = (typeof vp === "number") ? vp : (vp && typeof vp === "object" ? Number(vp.width) : 0);
-    if (w > 0 && !isNaN(w)) {
-      g.__of_viewportWidth = w;
-      if (typeof __of_set_viewport === "function") __of_set_viewport(w);
-    }
-  };
+  FalconApp.prototype.setViewPort = applyViewPort;
   FalconApp.prototype.finish = function() { $falcon.finish(); };
   FalconApp.prototype.closeApp = function() { $falcon.closeApp(); };
 
@@ -906,6 +912,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     this.$npage = makeNativePage();
     this.$dom = domModuleApi;
     this._rootContainer = null;
+    this._mountComp = null;
     this._listeners = {};
   }
   FalconPage.prototype.on = function(evt, fn) {
@@ -926,9 +933,24 @@ static const char *const kPostVueBootstrapJs = R"JS(
       try { a[i].call(this, data); } catch (_) {}
     }
   };
+  FalconPage.prototype.setRootComponent = function(comp) {
+    if (!comp) return;
+    this._comp = comp;
+    this.vueOptions = comp;
+    if (typeof this._mountComp === "function" && !this.$vm) {
+      this._mountComp(comp);
+    }
+  };
+  FalconPage.prototype.getRootComponent = function() {
+    return this._comp || this.vueOptions || null;
+  };
   FalconPage.prototype.beforeVueInstantiate = function(_Vue) {};
-  FalconPage.prototype.onLoad = function(_opts) {};
-  FalconPage.prototype.onNewOptions = function(_opts) {};
+  FalconPage.prototype.onLoad = function(opts) {
+    if (opts && typeof opts === "object") this.options = opts;
+  };
+  FalconPage.prototype.onNewOptions = function(opts) {
+    if (opts && typeof opts === "object") this.options = opts;
+  };
   FalconPage.prototype.onReady = function() {};
   FalconPage.prototype.onShow = function() {};
   FalconPage.prototype.onHide = function() {};
@@ -1015,14 +1037,31 @@ static const char *const kPostVueBootstrapJs = R"JS(
 
   Vue.mixin({
     beforeCreate: function() {
-      if (this.$options && this.$options.$page) {
-        this.$page = this.$options.$page;
-        this.$app = this.$options.$app;
+      var opts = this.$options;
+      if (opts && opts.$page) {
+        this.$page = opts.$page;
+        this.$app = opts.$app;
+        if (opts.$isRootPageComp && !opts.$page.$vm) {
+          opts.$page.$vm = this;
+          opts.$page.$root = this;
+        }
       } else if (this.$parent) {
         this.$page = this.$parent.$page;
         this.$app = this.$parent.$app;
       }
       this.$falcon = g.$falcon;
+      if (opts) {
+        var hookNames = ["onLoad", "onReady", "onShow", "onHide", "onUnload",
+                         "onNewOptions", "onPageShow", "onPageHide", "onBackPress"];
+        for (var i = 0; i < hookNames.length; i++) {
+          var hn = hookNames[i];
+          if (typeof opts[hn] === "function" &&
+              !(opts.methods && typeof opts.methods[hn] === "function") &&
+              typeof this[hn] !== "function") {
+            this[hn] = opts[hn].bind(this);
+          }
+        }
+      }
     }
   });
 
@@ -1117,9 +1156,6 @@ static const char *const kPostVueBootstrapJs = R"JS(
     if (!pageInst.$dom) pageInst.$dom = domModuleApi;
     pageInst.$app = appInstance;
 
-    try { pageInst.beforeVueInstantiate(Vue); } catch (e) { g.console.error("beforeVueInstantiate err:", e); }
-    try { pageInst.onLoad(pageOpts); } catch (e) { g.console.error("onLoad err:", e); }
-
     var rootWrap = g.document.createElement("div");
     rootWrap.style.width = "100vw";
     rootWrap.style.height = "100vh";
@@ -1130,16 +1166,18 @@ static const char *const kPostVueBootstrapJs = R"JS(
     __of_set_active_root(rootWrap._nid);
     pageStack.push(pageInst);
 
-    if (vueComp) {
+    function mountVueComponent(comp) {
+      if (!comp || pageInst.$vm) return;
       var hasPageDataProp = false;
-      if (vueComp.props) {
-        hasPageDataProp = Array.isArray(vueComp.props)
-          ? (vueComp.props.indexOf("pageData") >= 0)
-          : Object.prototype.hasOwnProperty.call(vueComp.props, "pageData");
+      if (comp.props) {
+        hasPageDataProp = Array.isArray(comp.props)
+          ? (comp.props.indexOf("pageData") >= 0)
+          : Object.prototype.hasOwnProperty.call(comp.props, "pageData");
       }
-      var vmOpts = Object.assign({}, vueComp, {
+      var vmOpts = Object.assign({}, comp, {
         $page: pageInst,
-        $app: appInstance
+        $app: appInstance,
+        $isRootPageComp: true
       });
       if (hasPageDataProp) {
         vmOpts.propsData = Object.assign({}, vmOpts.propsData || {}, { pageData: pageOpts });
@@ -1157,17 +1195,37 @@ static const char *const kPostVueBootstrapJs = R"JS(
         try { newOptsFn.call(vm, pageOpts); } catch (e) { g.console.error("vm.onNewOptions err:", e); }
       }
     }
+    pageInst._mountComp = mountVueComponent;
+
+    try { pageInst.beforeVueInstantiate(Vue); } catch (e) { g.console.error("beforeVueInstantiate err:", e); }
+    try { pageInst.onLoad(pageOpts); } catch (e) { g.console.error("onLoad err:", e); }
+
+    if (!pageInst.$vm) {
+      var fallbackComp = pageInst._comp || pageInst.vueOptions || (PageDef && PageDef.vueOptions) || vueComp;
+      if (fallbackComp) mountVueComponent(fallbackComp);
+    }
 
     callPageShow(pageInst);
     try { pageInst.onReady(); } catch (e) { g.console.error("page.onReady err:", e); }
   }
 
   var eventMap = {};
+  var nextEventTokenId = 1;
+  function callHttpRequest(opts, cb, errCb) {
+    var h = __of_require_jsapi("http");
+    if (h && typeof h.request === "function") {
+      return h.request(opts, cb, errCb);
+    }
+    return Promise.reject(new Error("http module unavailable"));
+  }
   var jsapiBase = {
     storage: storageApi,
     "storage.getGlobalStorage": function(opts, cb) { return storageApi.getStorage(opts, cb); },
     "storage.setGlobalStorage": function(opts, cb) { return storageApi.setStorage(opts, cb); },
-    "storage.removeGlobalStorage": function(opts, cb) { return storageApi.removeStorage(opts, cb); }
+    "storage.removeGlobalStorage": function(opts, cb) { return storageApi.removeStorage(opts, cb); },
+    setViewPort: applyViewPort,
+    request: callHttpRequest,
+    "http.request": callHttpRequest
   };
   var jsapiProxy = new Proxy(jsapiBase, {
     get: function(target, prop) {
@@ -1178,6 +1236,17 @@ static const char *const kPostVueBootstrapJs = R"JS(
           target[prop] = mod;
           return mod;
         }
+        var dot = prop.indexOf(".");
+        if (dot > 0) {
+          var pfx = prop.slice(0, dot);
+          var mem = prop.slice(dot + 1);
+          var pmod = __of_require_jsapi(pfx);
+          if (pmod && pmod[mem] !== undefined) {
+            return (typeof pmod[mem] === "function") ? pmod[mem].bind(pmod) : pmod[mem];
+          }
+        }
+        var br = __of_require_jsapi("bridge") || __of_require_jsapi("custom");
+        if (br && prop in br) return br[prop];
       }
       return undefined;
     }
@@ -1223,6 +1292,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     useDefaultBasePageClass: function(cls) {
       if (typeof cls === "function") $falcon.Page = cls;
     },
+    setViewPort: applyViewPort,
     __AppClazz: null,
     __loadModuleDefault: null,
     eventMap: eventMap,
@@ -1247,21 +1317,27 @@ static const char *const kPostVueBootstrapJs = R"JS(
     on: function(evt, fn) {
       if (!evt || typeof fn !== "function") return null;
       if (!eventMap[evt]) eventMap[evt] = [];
-      eventMap[evt].push(fn);
-      return fn;
+      var id = nextEventTokenId++;
+      eventMap[evt].push({ id: id, callback: fn });
+      return id;
     },
-    off: function(evt, fn) {
+    off: function(evt, fnOrId) {
       if (!evt || !eventMap[evt]) return;
-      if (!fn) { delete eventMap[evt]; return; }
-      var idx = eventMap[evt].indexOf(fn);
-      if (idx >= 0) eventMap[evt].splice(idx, 1);
+      if (fnOrId === undefined || fnOrId === null) { delete eventMap[evt]; return; }
+      eventMap[evt] = eventMap[evt].filter(function(item) {
+        return item !== fnOrId && (!item || (item.callback !== fnOrId && item.id !== fnOrId));
+      });
+      if (!eventMap[evt].length) delete eventMap[evt];
     },
     trigger: function(evt, payload) {
       var list = eventMap[evt];
       if (list && list.length) {
         var copy = list.slice();
         for (var i = 0; i < copy.length; i++) {
-          try { copy[i](payload); } catch (e) { g.console.error("$falcon.trigger err:", e); }
+          try {
+            var cb = (typeof copy[i] === "function") ? copy[i] : (copy[i] && copy[i].callback);
+            if (typeof cb === "function") cb(payload);
+          } catch (e) { g.console.error("$falcon.trigger err:", e); }
         }
       }
     },
@@ -1354,7 +1430,10 @@ static const char *const kPostVueBootstrapJs = R"JS(
   g.$fs = {
     env: $falcon.env,
     storage: storageApi,
-    jsapi: jsapiProxy
+    jsapi: jsapiProxy,
+    setViewPort: applyViewPort,
+    request: callHttpRequest,
+    fetch: g.fetch
   };
   g.weex = {
     config: { env: $falcon.env },
@@ -1403,6 +1482,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
       });
     };
   }
+  if (!g.$fs.fetch) g.$fs.fetch = g.fetch;
 
   g.__of_boot_app = async function(entryPage) {
     g.__of_boot_failed = false;

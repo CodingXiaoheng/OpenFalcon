@@ -10326,6 +10326,11 @@ void JS_SetUncatchableException(JSContext *ctx, BOOL flag)
     ctx->rt->current_exception_is_uncatchable = flag;
 }
 
+void JS_ResetUncatchableError(JSContext *ctx)
+{
+    JS_SetUncatchableException(ctx, FALSE);
+}
+
 void JS_SetOpaque(JSValue obj, void *opaque)
 {
    JSObject *p;

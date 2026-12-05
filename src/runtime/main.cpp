@@ -1289,6 +1289,15 @@ private:
             }
         }
 
+        // Preload libcurl with RTLD_GLOBAL for plugins built without DT_NEEDED: libcurl.so.4
+        // (avoid RTLD_GLOBAL on libsqlite3 so bundled app libsqlite3.so versions don't interpose).
+        if (!jsapiPlugins.empty()) {
+            static std::once_flag sSysDepsOnce;
+            std::call_once(sSysDepsOnce, []() {
+                dlopen("libcurl.so.4", RTLD_LAZY | RTLD_GLOBAL);
+            });
+        }
+
         // Load libjsapi_*.so plugins first so system libraries (libcurl.so.4, libsqlite3.so.0)
         // satisfy DT_NEEDED cleanly without RTLD_GLOBAL symbol interposition across apps.
         bool loadedAnyPlugin = false;
@@ -1882,5 +1891,7 @@ int main(int argc, char **argv) {
         close(g_quitWakeFd);
         g_quitWakeFd = -1;
     }
-    return 0;
+    fflush(stdout);
+    fflush(stderr);
+    _exit(0);
 }
