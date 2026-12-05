@@ -25,6 +25,8 @@ std::mutex g_app_ctrl_mutex;
 JQuick::StartAppFunc g_start_app_func = nullptr;
 JQuick::StartAppFunc g_start_app_service_func = nullptr;
 JQuick::CloseAppFunc g_close_app_func = nullptr;
+JQuick::StartTextEditHook g_start_text_edit_hook;
+JQuick::CloseTextEditHook g_close_text_edit_hook;
 bool (*g_inject_key_func)(JQuick::KeyAction, KeyCode, int) = nullptr;
 std::string (*g_get_app_data_dir_func)(const std::string &) = nullptr;
 std::string (*g_exchange_appid_func)(const std::string &) = nullptr;
@@ -182,6 +184,22 @@ void startAppService(const std::string &appid, const std::string &page,
 void registerCloseAppFunc(CloseAppFunc fn) {
     std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
     g_close_app_func = fn;
+}
+
+void registerTextEditHooks(StartTextEditHook startFn, CloseTextEditHook closeFn) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_start_text_edit_hook = std::move(startFn);
+    g_close_text_edit_hook = std::move(closeFn);
+}
+
+StartTextEditHook getStartTextEditHook() {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    return g_start_text_edit_hook;
+}
+
+CloseTextEditHook getCloseTextEditHook() {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    return g_close_text_edit_hook;
 }
 
 void closeAppForce(const std::string &appid, bool force) {

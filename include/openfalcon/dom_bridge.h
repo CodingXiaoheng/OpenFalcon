@@ -143,6 +143,7 @@ private:
 
     // Touch / scroll gesture state
     bool mPointerDown = false;
+    bool mSeenMove = false;
     bool mDragging = false;
     bool mDownHasTouchListener = false;
     bool mClickValid = false;

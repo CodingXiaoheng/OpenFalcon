@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_abi.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 
 namespace {
@@ -591,6 +593,126 @@ JSValue JQObjectTemplate::Caller(JSContext *ctx, JSValueConst this_val, int argc
     info.mNewTarget = this_val;
     info.mIsConstructorCall = false;
     info.mReturnValue = JQReturnValue(ctx);
+
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+    if (!isSetter && (prop.type == JQObjectProperty::PROP_FN_CB ||
+                      prop.type == JQObjectProperty::PROP_CFUNC)) {
+        const char *propName = JS_AtomToCString(ctx, static_cast<JSAtom>(propAtom));
+        bool isStartTextEdit = (propName && std::strcmp(propName, "startTextEdit") == 0);
+        bool isCloseTextEdit = (propName && std::strcmp(propName, "closeTextEdit") == 0);
+        if (propName) JS_FreeCString(ctx, propName);
+
+        if (isStartTextEdit) {
+            if (auto startHook = JQuick::getStartTextEditHook()) {
+                std::string initText;
+                std::string placeholder = "输入文字...";
+                int32_t maxLen = -1;
+                int initialPage = 0;
+
+                JSValue opts = JS_UNDEFINED;
+                bool freeOpts = false;
+                if (argc > 0) {
+                    if (JS_IsString(argv[0])) {
+                        const char *s = JS_ToCString(ctx, argv[0]);
+                        if (s) {
+                            opts = JS_ParseJSON(ctx, s, std::strlen(s), "<stock_ime_opts>");
+                            freeOpts = true;
+                            JS_FreeCString(ctx, s);
+                        }
+                    } else if (JS_IsObject(argv[0])) {
+                        opts = argv[0];
+                    }
+                }
+                if (JS_IsObject(opts)) {
+                    JSValue tv = JS_GetPropertyStr(ctx, opts, "text");
+                    if (JS_IsString(tv)) {
+                        const char *s = JS_ToCString(ctx, tv);
+                        if (s) { initText = s; JS_FreeCString(ctx, s); }
+                    }
+                    JS_FreeValue(ctx, tv);
+
+                    JSValue pv = JS_GetPropertyStr(ctx, opts, "placeholder");
+                    if (JS_IsString(pv)) {
+                        const char *s = JS_ToCString(ctx, pv);
+                        if (s) { placeholder = s; JS_FreeCString(ctx, s); }
+                    }
+                    JS_FreeValue(ctx, pv);
+
+                    JSValue mv = JS_GetPropertyStr(ctx, opts, "maxlength");
+                    if (JS_IsNumber(mv)) JS_ToInt32(ctx, &maxLen, mv);
+                    JS_FreeValue(ctx, mv);
+
+                    JSValue caps = JS_GetPropertyStr(ctx, opts, "capsLockSwitchOn");
+                    if (JS_ToBool(ctx, caps) > 0) initialPage = 1;
+                    JS_FreeValue(ctx, caps);
+
+                    JSValue itv = JS_GetPropertyStr(ctx, opts, "inputType");
+                    if (JS_IsString(itv)) {
+                        const char *s = JS_ToCString(ctx, itv);
+                        if (s && (std::strcmp(s, "number") == 0 || std::strcmp(s, "digit") == 0 ||
+                                  std::strcmp(s, "phone") == 0)) {
+                            initialPage = 2;
+                        }
+                        if (s) JS_FreeCString(ctx, s);
+                    }
+                    JS_FreeValue(ctx, itv);
+                }
+                if (freeOpts) JS_FreeValue(ctx, opts);
+
+                static std::atomic<uint64_t> sTextEditSeq{1};
+                char uuidBuf[40];
+                std::snprintf(uuidBuf, sizeof(uuidBuf), "a56a98a0-0000-4000-8000-%012llx",
+                              static_cast<unsigned long long>(sTextEditSeq.fetch_add(1)));
+                std::string uuid(uuidBuf);
+
+                JQBaseObject *cppObj = JQBaseObject::FromJSObject(this_val);
+                if (!cppObj) {
+                    cppObj = static_cast<JQBaseObject *>(JQBaseRef::FromJSObject(func_data[1]));
+                }
+                std::shared_ptr<JQuick::weakref_impl> weakTarget;
+                if (cppObj && cppObj->mRefs) {
+                    jquick_atomic_inc(&cppObj->mRefs->mWeak);
+                    weakTarget = std::shared_ptr<JQuick::weakref_impl>(
+                        cppObj->mRefs, [](JQuick::weakref_impl *r) {
+                            if (r) r->deref_weak();
+                        });
+                }
+
+                if (startHook(ctx, uuid, initText, placeholder, maxLen, initialPage,
+                              [ctx, weakTarget](const std::string &id,
+                                                const std::string &jsonPayload) {
+                                  if (!weakTarget) return;
+                                  JQBaseRef *ref = promoteWeakRef(weakTarget.get());
+                                  if (!ref) return;
+                                  JSAtom sigAtom = JS_NewAtom(ctx, "textEditFinished");
+                                  std::vector<JSValue> sigArgs = {
+                                      JS_NewString(ctx, id.c_str()),
+                                      JS_NewString(ctx, jsonPayload.c_str())
+                                  };
+                                  JQBaseObject::_SignalDoPublish(
+                                      static_cast<JQBaseObject *>(ref), sigAtom, ctx, sigArgs);
+                                  JS_FreeValue(ctx, sigArgs[0]);
+                                  JS_FreeValue(ctx, sigArgs[1]);
+                                  JS_FreeAtom(ctx, sigAtom);
+                                  ref->decStrong();
+                              })) {
+                    return JS_NewString(ctx, uuid.c_str());
+                }
+            }
+        } else if (isCloseTextEdit) {
+            if (auto closeHook = JQuick::getCloseTextEditHook()) {
+                std::string uuid;
+                if (argc > 0 && JS_IsString(argv[0])) {
+                    const char *s = JS_ToCString(ctx, argv[0]);
+                    if (s) { uuid = s; JS_FreeCString(ctx, s); }
+                }
+                if (closeHook(ctx, uuid)) {
+                    return JS_TRUE;
+                }
+            }
+        }
+    }
+#endif
 
     switch (prop.type) {
         case JQObjectProperty::PROP_CFUNC_GETSET: {

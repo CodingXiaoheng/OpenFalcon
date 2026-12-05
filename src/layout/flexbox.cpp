@@ -481,6 +481,21 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         st.marginLeft = st.marginRight = parseCssLengthScaled(val, pxScale);
     } else if (key == "marginVertical") {
         st.marginTop = st.marginBottom = parseCssLengthScaled(val, pxScale);
+    } else if (key == "rowGap" || key == "row-gap") {
+        st.rowGap = parseCssLengthScaled(val, pxScale);
+    } else if (key == "columnGap" || key == "column-gap") {
+        st.columnGap = parseCssLengthScaled(val, pxScale);
+    } else if (key == "gap") {
+        std::string a, b;
+        size_t i = 0;
+        while (i < val.size() && (val[i] == ' ' || val[i] == '\t')) ++i;
+        while (i < val.size() && val[i] != ' ' && val[i] != '\t') a.push_back(val[i++]);
+        while (i < val.size() && (val[i] == ' ' || val[i] == '\t')) ++i;
+        while (i < val.size() && val[i] != ' ' && val[i] != '\t') b.push_back(val[i++]);
+        if (!a.empty()) {
+            st.rowGap = parseCssLengthScaled(a, pxScale);
+            st.columnGap = !b.empty() ? parseCssLengthScaled(b, pxScale) : st.rowGap;
+        }
     } else if (key == "borderWidth") {
         float bw = std::max(0.0f, parseCssLengthScaled(val, pxScale).resolve(0, vw, vh));
         if (std::isnan(bw)) bw = 0.0f;
@@ -731,8 +746,11 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
 
     // Generic flex container intrinsic measurement
     float innerAvailW = !std::isnan(boundW) ? std::max(0.0f, boundW - padL - padR) : NAN;
+    float cGap = std::max(0.0f, resolveOrZero(st.columnGap, innerAvailW, vw, vh));
+    float rGap = std::max(0.0f, resolveOrZero(st.rowGap, vh, vw, vh));
     float sumMain = 0.0f;
     float maxCross = 0.0f;
+    int colItemCount = 0;
     bool isRow = (st.flexDirection == FlexDir::Row) || node->isHorizontalScroller();
 
     struct RowMeasItem {
@@ -779,8 +797,15 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
             rowItems.push_back(RowMeasItem{ch, cw, chH, ml + mr, mt + mb});
         } else {
             sumMain += chH + mt + mb;
+            ++colItemCount;
             maxCross = std::max(maxCross, cw + ml + mr);
         }
+    }
+
+    if (isRow && !st.flexWrap && rowItems.size() > 1) {
+        sumMain += static_cast<float>(rowItems.size() - 1) * cGap;
+    } else if (!isRow && colItemCount > 1) {
+        sumMain += static_cast<float>(colItemCount - 1) * rGap;
     }
 
     // If a row container wraps across multiple lines, compute wrapped multi-line width & height!
@@ -789,21 +814,27 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
         float totalCross = 0.0f;
         float curLineMain = 0.0f;
         float curLineCross = 0.0f;
+        bool firstInLine = true;
+        int lineCount = 1;
         for (const auto &ri : rowItems) {
             float itemMain = ri.cw + ri.mh;
             float itemCross = ri.chH + ri.mv;
-            if (curLineMain > 0.0f && curLineMain + itemMain > innerAvailW + 0.5f) {
+            float gapNeed = firstInLine ? 0.0f : cGap;
+            if (!firstInLine && curLineMain + gapNeed + itemMain > innerAvailW + 0.5f) {
                 maxLineMain = std::max(maxLineMain, curLineMain);
                 totalCross += curLineCross;
+                ++lineCount;
                 curLineMain = itemMain;
                 curLineCross = itemCross;
+                firstInLine = false;
             } else {
-                curLineMain += itemMain;
+                curLineMain += gapNeed + itemMain;
                 curLineCross = std::max(curLineCross, itemCross);
+                firstInLine = false;
             }
         }
         maxLineMain = std::max(maxLineMain, curLineMain);
-        totalCross += curLineCross;
+        totalCross += curLineCross + (lineCount > 1 ? static_cast<float>(lineCount - 1) * rGap : 0.0f);
         sumMain = maxLineMain;
         maxCross = totalCross;
     }
@@ -818,7 +849,7 @@ void measureIntrinsic(DomNode *node, float availW, float vw, float vh, cairo_t *
         }
         if (sumWeightedShrink > 0.0f) {
             maxCross = 0.0f;
-            float newSumMain = 0.0f;
+            float newSumMain = (rowItems.size() > 1) ? static_cast<float>(rowItems.size() - 1) * cGap : 0.0f;
             for (auto &ri : rowItems) {
                 if (ri.ch->style.flexShrink > 0.0f) {
                     float ratio = (ri.ch->style.flexShrink * std::max(1.0f, ri.cw)) / sumWeightedShrink;
@@ -1000,18 +1031,39 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         allItems.push_back(item);
     }
 
+    // Page root container stretches single auto-sized root component to full viewport height (matches NWindow)
+    if (node->parent == nullptr && !isRow && !unboundedMain && allItems.size() == 1 && innerH > 0.0f) {
+        auto &only = allItems[0];
+        const ComputedStyle &cs = only.node->style;
+        if (cs.height.isAuto() && cs.flexBasis.isAuto() && cs.flexGrow == 0.0f) {
+            float availFill = std::max(0.0f, innerH - only.marginMainStart - only.marginMainEnd);
+            if (availFill > only.baseMain) {
+                float stretched = clampDim(availFill, cs.minHeight, cs.maxHeight, innerH, vw, vh);
+                only.baseMain = stretched;
+                only.finalMain = stretched;
+            }
+        }
+    }
+
+    float cGapCss = std::max(0.0f, resolveOrZero(st.columnGap, innerW, vw, vh));
+    float rGapCss = std::max(0.0f, resolveOrZero(st.rowGap, innerH, vw, vh));
+    float mainGapCss = isRow ? cGapCss : rGapCss;
+    float crossGapCss = isRow ? rGapCss : cGapCss;
+
     // Partition into flex lines
     std::vector<FlexLine> lines;
     if (!allItems.empty()) {
         lines.emplace_back();
         for (const auto &it : allItems) {
             float outer = it.baseMain + it.marginMainStart + it.marginMainEnd;
+            float itemGap = lines.back().items.empty() ? 0.0f : mainGapCss;
             if (st.flexWrap && !lines.back().items.empty() &&
-                (lines.back().sumOuterBaseMain + outer > containerMain + 0.5f)) {
+                (lines.back().sumOuterBaseMain + itemGap + outer > containerMain + 0.5f)) {
                 lines.emplace_back();
+                itemGap = 0.0f;
             }
             lines.back().items.push_back(it);
-            lines.back().sumOuterBaseMain += outer;
+            lines.back().sumOuterBaseMain += itemGap + outer;
         }
     }
 
@@ -1072,15 +1124,16 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     float maxRight = padL;
     float maxBottom = padT;
 
-    for (auto &line : lines) {
-        float usedMain = 0.0f;
+    for (size_t li = 0; li < lines.size(); ++li) {
+        auto &line = lines[li];
+        size_t n = line.items.size();
+        float usedMain = (n > 1) ? static_cast<float>(n - 1) * mainGapCss : 0.0f;
         for (const auto &it : line.items) {
             usedMain += it.finalMain + it.marginMainStart + it.marginMainEnd;
         }
         float remMain = unboundedMain ? 0.0f : std::max(0.0f, containerMain - usedMain);
         float mainStart = 0.0f;
         float gapMain = 0.0f;
-        size_t n = line.items.size();
 
         switch (st.justifyContent) {
             case Justify::Center:
@@ -1139,9 +1192,10 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
             maxRight = std::max(maxRight, childX + childW + (isRow ? it.marginMainEnd : it.marginCrossEnd));
             maxBottom = std::max(maxBottom, childY + childH + (isRow ? it.marginCrossEnd : it.marginMainEnd));
 
-            mainCursor += it.marginMainStart + it.finalMain + it.marginMainEnd + gapMain;
+            mainCursor += it.marginMainStart + it.finalMain + it.marginMainEnd + gapMain + mainGapCss;
         }
         crossCursor += line.crossSize;
+        if (li + 1 < lines.size()) crossCursor += crossGapCss;
     }
 
     // Place Absolute & Fixed children

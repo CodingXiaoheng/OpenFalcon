@@ -74,6 +74,7 @@ struct ComputedStyle {
               paddingBottom{UnitType::Px, 0}, paddingLeft{UnitType::Px, 0};
     CssLength marginTop{UnitType::Px, 0}, marginRight{UnitType::Px, 0},
               marginBottom{UnitType::Px, 0}, marginLeft{UnitType::Px, 0};
+    CssLength rowGap{UnitType::Px, 0}, columnGap{UnitType::Px, 0};
 
     float borderTopWidth = 0, borderRightWidth = 0, borderBottomWidth = 0, borderLeftWidth = 0;
     ColorRGBA borderColor{0, 0, 0, 0};

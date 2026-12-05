@@ -841,7 +841,17 @@ public:
             mPowerMgr->appendPollFds(pfds);
 #endif
 
-            bool preparedWlRead = (wlFd >= 0) ? mWindow.prepareRead() : false;
+            bool preparedWlRead = false;
+            if (wlFd >= 0) {
+                if (!mWindow.tryPrepareRead()) {
+                    if (!mWindow.dispatchPendingOnly()) {
+                        fprintf(stderr, "[OpenFalcon] Wayland dispatch error\n");
+                        break;
+                    }
+                    continue;
+                }
+                preparedWlRead = true;
+            }
             int prc = poll(pfds.data(), pfds.size(), timeoutMs);
             if (prc < 0) {
                 if (preparedWlRead) mWindow.finishRead(false);

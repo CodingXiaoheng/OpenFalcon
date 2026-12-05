@@ -85,7 +85,8 @@ public:
 
     int getDisplayFd() const;
     bool dispatchPending();
-    bool prepareRead();
+    bool tryPrepareRead();
+    bool dispatchPendingOnly();
     bool finishRead(bool hasInput);
     void flush();
     bool canPresentFrame(int64_t nowMs) const;
@@ -110,7 +111,8 @@ public:
     // Pure-black On-Screen Keyboard (IME) for global.startTextEdit & <textarea>/<input>
     // Supports direct pen-tip scan-to-input (no scan button needed) and tap-start/tap-stop voice input
     void openIme(const std::string &uuid, const std::string &initialText,
-                 const std::string &placeholder, int maxLen, ImeFinishCallback cb);
+                 const std::string &placeholder, int maxLen, ImeFinishCallback cb,
+                 int initialPage = 0);
     void closeIme(const std::string &uuid, bool invokeCancel = false);
     bool isImeActive() const { return mIme.active; }
     void setImeVoiceCallback(ImeVoiceCallback cb) { mImeVoiceCb = std::move(cb); }

@@ -121,6 +121,12 @@ All addresses below are relative to the P5 stock `/usr/lib/libfalcon.so` (`7,606
 - Uses a vertical `<slider class="slider-outer">` switching between Page 0 (main cards) and Page 1 (app grid).
 - Each page contains a `HorizontalScroller` (`<scroller scrollDirection="horizontal">`) with `scrollstart` / `scrollend` listeners and cards/icons with `@click` and `@longpress`.
 
+### 3.3 Stock Text Edit (`JSGlobalProxy::startTextEdit`) & Input Method (`8080272540443923`)
+- Stock `libjsapi_export.so` registers `startTextEdit(jsonOpts)` and `closeTextEdit(uuid)` on `Global`, plus a `textEditFinished(uuid, payloadJson)` signal (`payloadJson`: `{"text":..., "editConfirmed":..., "editCanceled":..., "cursorIndex":...}`).
+- Stock `JSGlobalProxy::startTextEdit` launches built-in IME app `8080272540443923` (`INPUT_METHOD`). That MiniApp imports native C module `'im'` (`supportChinese`, `searchWord`, `append`, `delete`, `confirm`) and expects single-child page roots (`page-root`) without explicit `height` to stretch to the full viewport (`960x266`).
+- On `OF_PLATFORM_YOUDAO_STOCK`, `JQObjectTemplate::Caller` (`libjsapi_proxy.so`) intercepts `startTextEdit` / `closeTextEdit` via `JQuick::registerTextEditHooks` (`DomBridge::attachContext`) to open OpenFalcon's responsive native IME overlay and publish `textEditFinished` directly on `Global` without switching away from the foreground app.
+- Note: Changes to `src/jsapi_proxy/` require pushing both `libfalcon.so` and `libjsapi_proxy.so` to `/tmp/openfalcon_test/`.
+
 ---
 
 ## 4. Stock Hardware JSAPI Symbols (`libjsapi_export.so`)
@@ -151,5 +157,6 @@ make -C openfalcon
 
 # Push to connected P5 via ADB and restart miniapp
 adb push openfalcon/build/p5-stock/libfalcon.so /tmp/openfalcon_test/libfalcon.so
+adb push openfalcon/build/p5-stock/libjsapi_proxy.so /tmp/openfalcon_test/libjsapi_proxy.so
 adb shell "killall miniapp 2>/dev/null || true; sleep 1; sh -c '. /etc/profile; cd /oem/YoudaoDictPen/output && export LC_ALL=zh_CN.utf8 && export OPENFALCON_VUE_RUNTIME=/tmp/openfalcon_test/vue.runtime.common.prod.js && export LD_LIBRARY_PATH=/tmp/openfalcon_test:/oem/YoudaoDictPen/output/libs:\$LD_LIBRARY_PATH && setsid /usr/bin/miniapp </dev/null >/tmp/openfalcon_test.log 2>&1 &'"
 ```

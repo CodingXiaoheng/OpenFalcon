@@ -4637,6 +4637,31 @@ JSModuleDef *loadStubModule(JSContext *ctx, const char *name) {
     return buildSimpleCModule(ctx, name, kEntries, alias);
 }
 
+JSValue js_im_empty_str(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    return JS_NewString(ctx, "");
+}
+
+JSModuleDef *loadImModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"supportChinese", js_stub_false, 0},
+        {"searchWord", js_stub_empty_array, 1},
+        {"getCandidates", js_stub_empty_array, 1},
+        {"append", js_im_empty_str, 1},
+        {"choose", js_im_empty_str, 1},
+        {"delete", js_im_empty_str, 0},
+        {"del", js_im_empty_str, 0},
+        {"confirm", js_stub_true, 0},
+        {"commit", js_stub_true, 0},
+        {"clear", js_noop_stub, 0},
+        {"reset", js_noop_stub, 0},
+        {"on", js_global_on, 2},
+        {"off", js_global_off, 2},
+        {"subscribe", js_global_on, 2},
+        {"unsubscribe", js_global_off, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "IM");
+}
+
 } // namespace
 
 void registerCoreSystemJsapis(WlCairoWindow *window,
@@ -4664,6 +4689,7 @@ void registerCoreSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("$service_proxy", loadServiceProxyModule);
     registerCModuleLoader("$service", loadServiceModule);
     registerCModuleLoader("service", loadServiceModule);
+    registerCModuleLoader("im", loadImModule);
     registerCModuleLoader("dlink", loadStubModule);
 }
 

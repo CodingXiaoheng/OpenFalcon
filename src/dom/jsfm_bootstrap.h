@@ -1142,19 +1142,49 @@ static const char *const kPostVueBootstrapJs = R"JS(
     try { p.emit("unload"); } catch (_) {}
   }
 
-  async function openPageInternal(rawUrl, extraOpts, replaceTop) {
+  function resolveFallbackEntryKey(excludeKey) {
+    var pages = $falcon.__AppClazz && $falcon.__AppClazz.meta && $falcon.__AppClazz.meta.pages;
+    if (Array.isArray(pages) && pages.length) {
+      if (pages.indexOf("index") >= 0 && excludeKey !== "index") return "index";
+      for (var i = 0; i < pages.length; i++) {
+        var pk = String(pages[i] || "");
+        if (pk && pk !== excludeKey && !/-[0-9a-f]{6,}$/i.test(pk)) return pk;
+      }
+      for (var j = 0; j < pages.length; j++) {
+        var pk2 = String(pages[j] || "");
+        if (pk2 && pk2 !== excludeKey) return pk2;
+      }
+    }
+    return excludeKey !== "index" ? "index" : "";
+  }
+
+  async function loadPageModuleDef(key) {
+    var def = null;
+    var loader = $falcon.__loadModuleDefault;
+    if (typeof loader === "function") {
+      try { def = await loader(key); } catch (_) { def = null; }
+    }
+    if (!def) {
+      try {
+        var mod = await import("./" + key + ".js");
+        def = mod && (mod.default || mod);
+      } catch (_) { def = null; }
+    }
+    return def;
+  }
+
+  async function openPageInternal(rawUrl, extraOpts, replaceTop, isFallback) {
     var parsed = normalizePageKey(rawUrl);
     var pageKey = parsed.key;
     var pageOpts = Object.assign({}, parsed.query, extraOpts || {});
 
-    var loader = $falcon.__loadModuleDefault;
-    var PageDef = null;
-    if (typeof loader === "function") {
-      PageDef = await loader(pageKey);
-    }
-    if (!PageDef) {
-      var mod = await import("./" + pageKey + ".js");
-      PageDef = mod && (mod.default || mod);
+    var PageDef = await loadPageModuleDef(pageKey);
+    if (!PageDef && !isFallback && pageStack.length === 0) {
+      var fbKey = resolveFallbackEntryKey(pageKey);
+      if (fbKey && fbKey !== pageKey) {
+        pageKey = fbKey;
+        PageDef = await loadPageModuleDef(pageKey);
+      }
     }
     if (!PageDef) {
       g.console.error("[OpenFalcon] Page module not found:", pageKey);
@@ -1206,11 +1236,11 @@ static const char *const kPostVueBootstrapJs = R"JS(
     var mountEl = g.document.createElement("div");
     rootWrap.appendChild(mountEl);
     pageInst._rootContainer = rootWrap;
-    __of_set_active_root(rootWrap._nid);
+    pageInst._aborted = false;
     pageStack.push(pageInst);
 
     function mountVueComponent(comp) {
-      if (!comp || pageInst.$vm) return;
+      if (!comp || pageInst.$vm || pageInst._aborted) return;
       var hasPageDataProp = false;
       if (comp.props) {
         hasPageDataProp = Array.isArray(comp.props)
@@ -1242,18 +1272,44 @@ static const char *const kPostVueBootstrapJs = R"JS(
     pageInst._readyToMount = false;
 
     try { pageInst.onLoad(pageOpts); } catch (e) { g.console.error("onLoad err:", e); }
+    if (pageInst._aborted) return;
+
     if (!pageInst._component) {
       pageInst._component = pageInst._comp || pageInst.vueOptions || (PageDef && PageDef.vueOptions) || vueComp || null;
     }
     try { pageInst.beforeVueInstantiate(Vue); } catch (e) { g.console.error("beforeVueInstantiate err:", e); }
+    if (pageInst._aborted) return;
 
     pageInst._readyToMount = true;
     if (!pageInst.$vm) {
       var fallbackComp = pageInst._component || pageInst._comp || pageInst.vueOptions || (PageDef && PageDef.vueOptions) || vueComp;
-      if (fallbackComp) mountVueComponent(fallbackComp);
+      if (fallbackComp && (typeof fallbackComp.render === "function" || typeof fallbackComp === "function")) {
+        mountVueComponent(fallbackComp);
+      }
+    }
+    if (pageInst._aborted) return;
+
+    if (!pageInst.$vm) {
+      var badIdx = pageStack.indexOf(pageInst);
+      if (badIdx >= 0) pageStack.splice(badIdx, 1);
+      g.console.error("[OpenFalcon] Page failed to mount component:", pageKey);
+      if (!isFallback && !prev) {
+        var fb2 = resolveFallbackEntryKey(pageKey);
+        if (fb2 && fb2 !== pageKey) {
+          return openPageInternal(fb2, extraOpts, true, true);
+        }
+      }
+      if (prev && prev._rootContainer && pageStack[pageStack.length - 1] === prev) {
+        __of_set_active_root(prev._rootContainer._nid);
+        callPageShow(prev);
+      }
+      return;
     }
 
-    callPageShow(pageInst);
+    if (pageStack[pageStack.length - 1] === pageInst) {
+      __of_set_active_root(rootWrap._nid);
+      callPageShow(pageInst);
+    }
     try { pageInst.onReady(); } catch (e) { g.console.error("page.onReady err:", e); }
   }
 
@@ -1311,11 +1367,13 @@ static const char *const kPostVueBootstrapJs = R"JS(
   function closePageAtIndex(idx) {
     if (idx < 0 || idx >= pageStack.length) return false;
     var isTop = (idx === pageStack.length - 1);
+    if (pageStack[idx]) pageStack[idx]._aborted = true;
     if (pageStack.length === 1) {
       __of_exit_app();
       return true;
     }
     var p = pageStack.splice(idx, 1)[0];
+    if (p) p._aborted = true;
     if (isTop) callPageHide(p);
     callPageUnload(p);
     try { if (p.$vm) p.$vm.$destroy(); } catch (_) {}
@@ -1502,6 +1560,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     finish: function(res) {
       if (pageStack.length > 1) {
         var top = pageStack.pop();
+        if (top) top._aborted = true;
         callPageHide(top);
         callPageUnload(top);
         try { if (top.$vm) top.$vm.$destroy(); } catch (_) {}
@@ -1512,6 +1571,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
           callPageShow(prev, res);
         }
         return;
+      }
+      if (pageStack.length === 1 && pageStack[0]) {
+        pageStack[0]._aborted = true;
       }
       __of_exit_app();
     },

@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -383,6 +384,18 @@ void registerScreenFlippedCallback(void (*cb)(bool));
 
 using StartAppFunc = void (*)(const std::string &, const std::string &, const std::map<std::string, std::string> &);
 using CloseAppFunc = void (*)(const std::string &, bool);
+using StartTextEditHook = std::function<bool(
+    JSContext *ctx,
+    const std::string &uuid,
+    const std::string &initText,
+    const std::string &placeholder,
+    int32_t maxLen,
+    int initialPage,
+    std::function<void(const std::string &id, const std::string &jsonPayload)> onFinish)>;
+using CloseTextEditHook = std::function<bool(JSContext *ctx, const std::string &uuid)>;
+void registerTextEditHooks(StartTextEditHook startFn, CloseTextEditHook closeFn);
+StartTextEditHook getStartTextEditHook();
+CloseTextEditHook getCloseTextEditHook();
 void registerStartAppFunc(StartAppFunc fn);
 void registerStartAppServiceFunc(StartAppFunc fn);
 void startApp(const std::string &appid, const std::string &page, const std::map<std::string, std::string> &params);
