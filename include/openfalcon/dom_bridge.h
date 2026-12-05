@@ -47,6 +47,11 @@ public:
     // Input dispatch from WlCairoWindow
     void onTouch(TouchPhase phase, float lx, float ly);
 
+    // Frame-driven scroll/snap fling animations and long-press timer
+    int64_t tickAnimations(int64_t nowMs);
+    bool hasActiveAnimation() const { return mScrollAnim.active; }
+    void cancelScrollAnimation();
+
     // Ensure flex layout is up to date (O(1) no-op when subtreeLayoutDirty is false)
     void ensureLayout();
 
@@ -107,8 +112,12 @@ private:
     void scheduleKvFlush();
 
     DomNode *hitTest(DomNode *node, float px, float py, float offsetX, float offsetY);
+    DomNode *hitTestInteractive(DomNode *node, float px, float py, float offsetX, float offsetY);
     DomNode *findScrollableAncestor(DomNode *node);
     void emitDomEvent(int nodeId, const char *type, float x, float y, bool bubble, JSValue extraObj = JS_UNDEFINED);
+    void resetVelocity();
+    void addVelocitySample(float x, float y, int64_t nowMs);
+    void computeVelocity(float &outVx, float &outVy) const;
 
     WlCairoWindow *mWindow = nullptr;
     JSContext *mCtx = nullptr;
@@ -136,19 +145,52 @@ private:
     bool mPointerDown = false;
     bool mDragging = false;
     bool mDownHasTouchListener = false;
+    bool mClickValid = false;
+    bool mAbsorbedFlingTap = false;
+    bool mLongPressFired = false;
+    bool mSeekbarDragging = false;
+    bool mScrollAxisHorizontal = false;
+    bool mTouchCancelledToChild = false;
     float mDesignViewportWidth = 800.0f;
     int mSeekbarNodeId = 0;
+    int mClickTargetId = 0;
+    int mLongPressNodeId = 0;
     bool mScrollStartedEmitted = false;
     float mDownX = 0.0f;
     float mDownY = 0.0f;
     float mLastX = 0.0f;
     float mLastY = 0.0f;
+    int64_t mDownTimeMs = 0;
+    int64_t mLastSeekbarEmitMs = 0;
+    double mLastSeekbarVal = -1e9;
     int mDownNodeId = 0;
     int mScrollNodeId = 0;
     float mScrollStartOffset = 0.0f;
     int mPendingScrollNodeId = 0;
     float mPendingScrollLx = 0.0f;
     float mPendingScrollLy = 0.0f;
+
+    struct VelocitySample {
+        float x = 0.0f;
+        float y = 0.0f;
+        int64_t tMs = 0;
+    };
+    VelocitySample mVelSamples[20]{};
+    size_t mVelHead = 0;
+    size_t mVelCount = 0;
+
+    struct ScrollAnimState {
+        bool active = false;
+        int nodeId = 0;
+        bool isSlider = false;
+        bool horizontal = false;
+        float startPos = 0.0f;
+        float targetPos = 0.0f;
+        float velocity = 0.0f;
+        int64_t startMs = 0;
+        int64_t durationMs = 0;
+        int64_t lastTickMs = 0;
+    } mScrollAnim;
 
     LaunchAppCallback mLaunchAppCb;
     ExitAppCallback mExitAppCb;

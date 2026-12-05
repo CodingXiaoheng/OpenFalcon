@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <mutex>
 #include <sys/stat.h>
@@ -13,6 +14,12 @@
 namespace openfalcon {
 
 namespace {
+
+int64_t bridgeMonotonicMs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+}
 
 std::mutex g_bridgeRegistryMutex;
 std::unordered_map<JSContext *, DomBridge *> g_bridgeRegistry;
@@ -281,9 +288,17 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
         if (ks == "__resetLoadmore") {
             n->lastLoadmoreContentH = -1.0f;
         } else if (n->tag == "slider" && ks == "index") {
+            auto existingIdx = n->attrs.find(ks);
+            bool sameIdx = (existingIdx != n->attrs.end() && existingIdx->second == vs);
             if (vs.empty()) n->attrs.erase(ks);
             else n->attrs[ks] = vs;
             int idx = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
+            if (sameIdx && bridge->hasActiveAnimation()) {
+                if (k) JS_FreeCString(ctx, k);
+                if (v) JS_FreeCString(ctx, v);
+                return JS_UNDEFINED;
+            }
+            bridge->cancelScrollAnimation();
             n->pendingSliderIndex = idx;
             if (n->layoutValid) {
                 if (n->isHorizontalScroller() && n->layout.w > 0.5f) {
@@ -325,6 +340,8 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
                         enforceModalStyle(n, n->style, vw, vh);
                         n->markLayoutDirty();
                     }
+                } else if (n->tag == "seekbar" && (ks == "value" || ks == "min" || ks == "max" || ks == "step")) {
+                    bridge->markWindowDirty();
                 } else if (ks == "value" || ks == "min" || ks == "max" || ks == "step" ||
                            ks == "placeholder" ||
                            ks == "scrollDirection" || ks == "scroll-direction" || ks == "vertical" ||
@@ -437,6 +454,7 @@ JSValue js_of_set_event_flag(JSContext *ctx, JSValueConst, int, JSValueConst *ar
     bool en = JS_ToBool(ctx, argv[2]);
     if (t) {
         if (strcmp(t, "click") == 0 || strcmp(t, "tap") == 0) n->hasEventClick = en;
+        else if (strcmp(t, "longpress") == 0) n->hasEventLongPress = en;
         else if (strcmp(t, "scroll") == 0) n->hasEventScroll = en;
         else if (strcmp(t, "scrollstart") == 0) n->hasEventScrollStart = en;
         else if (strcmp(t, "scrollend") == 0) n->hasEventScrollEnd = en;
@@ -626,7 +644,7 @@ JSValue js_of_canvas_cmd(JSContext *ctx, JSValueConst, int argc, JSValueConst *a
     } else if (strcmp(op, "fillText") == 0 && argc >= 5) {
         const char *txt = JS_ToCString(ctx, argv[2]);
         if (txt) {
-            cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_set_source_rgba(cr, st.fill.r, st.fill.g, st.fill.b, st.fill.a * st.alpha);
             cairo_move_to(cr, argD(3), argD(4));
@@ -888,7 +906,16 @@ void DomBridge::setForeground(bool fg) {
         mDragging = false;
         mDownNodeId = 0;
         mScrollNodeId = 0;
+        mSeekbarNodeId = 0;
+        mSeekbarDragging = false;
+        mClickValid = false;
+        mClickTargetId = 0;
+        mLongPressNodeId = 0;
+        mLongPressFired = false;
+        mAbsorbedFlingTap = false;
+        mTouchCancelledToChild = false;
         mDownHasTouchListener = false;
+        cancelScrollAnimation();
     } else if (mWindow) {
         mWindow->setAppWorkspace(mWorkspaceDir);
         if (mActiveRoot) mActiveRoot->markLayoutDirty();
@@ -1185,6 +1212,14 @@ void DomBridge::detachContext() {
     mCModLoaders.clear();
     mPendingScrollNodeId = 0;
     mCancelledTimers.clear();
+    cancelScrollAnimation();
+    mPointerDown = false;
+    mDragging = false;
+    mDownNodeId = 0;
+    mScrollNodeId = 0;
+    mSeekbarNodeId = 0;
+    mClickTargetId = 0;
+    mLongPressNodeId = 0;
     mCtx = nullptr;
 }
 
@@ -1209,6 +1244,7 @@ void DomBridge::setActiveRoot(int nodeId) {
 }
 
 void DomBridge::destroyAllNodes() {
+    cancelScrollAnimation();
     mActiveRoot = nullptr;
     mAppearNodes.clear();
     mNodes.clear();
@@ -1240,6 +1276,9 @@ bool DomBridge::scrollToNode(int nodeId, float offsetPx) {
         }
     }
     if (!sc) return false;
+    if (mScrollAnim.active && mScrollAnim.nodeId == sc->id) {
+        cancelScrollAnimation();
+    }
 
     float maxY = std::max(0.0f, sc->layout.contentH - sc->layout.h);
     float maxX = std::max(0.0f, sc->layout.contentW - sc->layout.w);
@@ -1357,13 +1396,65 @@ void collectHitStackingLayers(DomNode *container,
     }
 }
 
+bool isSeekbarDisabled(const DomNode *sb) {
+    if (!sb) return true;
+    auto it = sb->attrs.find("disabled");
+    return it != sb->attrs.end() && (it->second == "true" || it->second == "1");
+}
+
+bool isScrollableEnabled(const DomNode *cur) {
+    if (!cur || !cur->isScrollable()) return false;
+    if (auto it = cur->attrs.find("scrollable"); it != cur->attrs.end() &&
+        (it->second == "false" || it->second == "0")) {
+        return false;
+    }
+    if (auto it = cur->attrs.find("scrollDirection"); it != cur->attrs.end() && it->second == "none") {
+        return false;
+    }
+    if (auto it = cur->attrs.find("scroll-direction"); it != cur->attrs.end() && it->second == "none") {
+        return false;
+    }
+    return true;
+}
+
+bool isScrollableDirectionEnabled(const DomNode *cur, bool horiz) {
+    if (!isScrollableEnabled(cur)) return false;
+    if (cur->isSliderCarousel()) {
+        if (horiz != cur->isHorizontalScroller()) return false;
+        return horiz ? (cur->layout.contentW > cur->layout.w + 1.0f)
+                     : (cur->layout.contentH > cur->layout.h + 1.0f);
+    }
+    auto itDir = cur->attrs.find("scrollDirection");
+    if (itDir == cur->attrs.end()) itDir = cur->attrs.find("scroll-direction");
+    if (itDir != cur->attrs.end() && itDir->second == "both") {
+        return horiz ? (cur->layout.contentW > cur->layout.w + 1.0f)
+                     : (cur->layout.contentH > cur->layout.h + 1.0f);
+    }
+    if (horiz != cur->isHorizontalScroller()) return false;
+    return horiz ? (cur->layout.contentW > cur->layout.w + 1.0f)
+                 : (cur->layout.contentH > cur->layout.h + 1.0f);
+}
+
+bool isNodeTouchInteractive(const DomNode *node) {
+    if (!node) return false;
+    if (node->tag == "seekbar") return !isSeekbarDisabled(node);
+    if (node->tag == "input" || node->tag == "textarea" || node->tag == "modal") return true;
+    if (node->hasEventClick || node->hasEventLongPress || node->hasEventTouch) return true;
+    if (isScrollableEnabled(node)) {
+        return (node->layout.contentW > node->layout.w + 1.0f) ||
+               (node->layout.contentH > node->layout.h + 1.0f);
+    }
+    return false;
+}
+
 DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float offsetY,
-                     bool isStackingRoot, bool onlyFixed) {
+                     bool isStackingRoot, bool onlyFixed, bool requireInteractive) {
     if (!node || node->style.displayNone || node->style.pointerEventsNone ||
         node->tag == "#comment" || node->tag == "#text") {
         return nullptr;
     }
-    if (node->style.opacity <= 0.002f && !node->hasEventClick && !node->hasEventTouch) {
+    if (node->style.opacity <= 0.002f && !node->hasEventClick && !node->hasEventLongPress &&
+        !node->hasEventTouch && node->tag != "seekbar") {
         return nullptr;
     }
     const bool selfIsFixed = (node->style.position == PositionType::Fixed);
@@ -1415,7 +1506,7 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
             std::sort(posLayers.begin(), posLayers.end(), cmpLayer);
             for (auto it = posLayers.rbegin(); it != posLayers.rend(); ++it) {
                 DomNode *hit = hitTestImpl(it->node, px, py, it->parentOffX, it->parentOffY,
-                                           /*isStackingRoot=*/true, onlyFixed);
+                                           /*isStackingRoot=*/true, onlyFixed, requireInteractive);
                 if (hit) return hit;
             }
         }
@@ -1424,7 +1515,7 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
             DomNode *ch = *it;
             if (!ch || ch->style.zIndex != 0) continue;
             DomNode *hit = hitTestImpl(ch, px, py, childOffX, childOffY,
-                                       /*isStackingRoot=*/false, onlyFixed);
+                                       /*isStackingRoot=*/false, onlyFixed, requireInteractive);
             if (hit) return hit;
         }
 
@@ -1432,32 +1523,40 @@ DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float off
             std::sort(negLayers.begin(), negLayers.end(), cmpLayer);
             for (auto it = negLayers.rbegin(); it != negLayers.rend(); ++it) {
                 DomNode *hit = hitTestImpl(it->node, px, py, it->parentOffX, it->parentOffY,
-                                           /*isStackingRoot=*/true, onlyFixed);
+                                           /*isStackingRoot=*/true, onlyFixed, requireInteractive);
                 if (hit) return hit;
             }
         }
-        return insideSelf ? node : nullptr;
+        if (!insideSelf) return nullptr;
+        return (!requireInteractive || isNodeTouchInteractive(node)) ? node : nullptr;
     }
 
     for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
         DomNode *ch = *it;
         if (!ch || (!isStackingRoot && ch->style.zIndex != 0)) continue;
         DomNode *hit = hitTestImpl(ch, px, py, childOffX, childOffY,
-                                   /*isStackingRoot=*/false, onlyFixed);
+                                   /*isStackingRoot=*/false, onlyFixed, requireInteractive);
         if (hit) return hit;
     }
-    return insideSelf ? node : nullptr;
+    if (!insideSelf) return nullptr;
+    return (!requireInteractive || isNodeTouchInteractive(node)) ? node : nullptr;
 }
 
 } // namespace
 
 DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, float offsetY) {
-    return hitTestImpl(node, px, py, offsetX, offsetY, /*isStackingRoot=*/true, /*onlyFixed=*/false);
+    return hitTestImpl(node, px, py, offsetX, offsetY, /*isStackingRoot=*/true, /*onlyFixed=*/false,
+                       /*requireInteractive=*/false);
+}
+
+DomNode *DomBridge::hitTestInteractive(DomNode *node, float px, float py, float offsetX, float offsetY) {
+    return hitTestImpl(node, px, py, offsetX, offsetY, /*isStackingRoot=*/true, /*onlyFixed=*/false,
+                       /*requireInteractive=*/true);
 }
 
 DomNode *DomBridge::findScrollableAncestor(DomNode *node) {
     for (DomNode *cur = node; cur; cur = cur->parent) {
-        if (cur->isScrollable() &&
+        if (isScrollableEnabled(cur) &&
             (cur->layout.contentH > cur->layout.h + 1.0f || cur->layout.contentW > cur->layout.w + 1.0f)) {
             return cur;
         }
@@ -1685,12 +1784,49 @@ void DomBridge::flushPostRenderEvents() {
 }
 
 static DomNode *findSeekbarTarget(DomNode *hit) {
-    for (DomNode *cur = hit; cur; cur = cur->parent) {
-        if (cur->tag == "seekbar") return cur;
-        if (cur->parent && cur->parent->tag == "seekbar") return cur->parent;
-        break;
+    int depth = 0;
+    for (DomNode *cur = hit; cur && depth < 2; cur = cur->parent, ++depth) {
+        if (cur->tag == "seekbar" && !isSeekbarDisabled(cur)) return cur;
     }
     return nullptr;
+}
+
+static bool computeNodeScreenRect(DomNode *node, float &outX, float &outY, float &outW, float &outH) {
+    if (!node) return false;
+    float x = 0.0f;
+    float y = 0.0f;
+    for (DomNode *cur = node; cur; cur = cur->parent) {
+        x += cur->layout.x;
+        y += cur->layout.y;
+        if (cur->parent && cur->parent->isScrollable()) {
+            x -= cur->parent->scrollX;
+            y -= cur->parent->scrollY;
+        }
+        if (cur->style.position == PositionType::Fixed) break;
+    }
+    outX = x;
+    outY = y;
+    outW = node->layout.w;
+    outH = node->layout.h;
+    return true;
+}
+
+static int findClickTargetIdInChain(DomNode *hit) {
+    for (DomNode *cur = hit; cur; cur = cur->parent) {
+        if (cur->hasEventClick || cur->tag == "input" || cur->tag == "textarea" || cur->tag == "modal") {
+            return cur->id;
+        }
+    }
+    return 0;
+}
+
+static int findLongPressTargetIdInChain(DomNode *hit) {
+    for (DomNode *cur = hit; cur; cur = cur->parent) {
+        if (cur->hasEventLongPress) {
+            return cur->id;
+        }
+    }
+    return 0;
 }
 
 static double updateSeekbarFromTouch(DomNode *sb, float lx, float vw, float vh) {
@@ -1705,8 +1841,19 @@ static double updateSeekbarFromTouch(DomNode *sb, float lx, float vw, float vh) 
     }
     float padL = sb->style.paddingLeft.resolve(sb->layout.w, vw, vh);
     float padR = sb->style.paddingRight.resolve(sb->layout.w, vw, vh);
-    float trackX = nodeX + padL;
-    float trackW = std::max(1.0f, sb->layout.w - padL - padR);
+    if (std::isnan(padL)) padL = 0.0f;
+    if (std::isnan(padR)) padR = 0.0f;
+
+    float thumbR = std::clamp(sb->layout.h * 0.34f, 5.0f, 9.0f);
+    auto itHs = sb->attrs.find("handleSize");
+    if (itHs == sb->attrs.end()) itHs = sb->attrs.find("handle-size");
+    if (itHs != sb->attrs.end() && !itHs->second.empty()) {
+        float hs = std::strtof(itHs->second.c_str(), nullptr);
+        thumbR = (hs <= 0.0f) ? 0.0f : std::clamp(hs * 0.5f, 2.0f, sb->layout.h * 0.5f);
+    }
+
+    float trackX = nodeX + padL + thumbR;
+    float trackW = std::max(1.0f, sb->layout.w - padL - padR - thumbR * 2.0f);
     double ratio = std::clamp(static_cast<double>((lx - trackX) / trackW), 0.0, 1.0);
 
     double minV = 0.0, maxV = 100.0, stepV = 1.0;
@@ -1735,102 +1882,366 @@ static double updateSeekbarFromTouch(DomNode *sb, float lx, float vw, float vh) 
 static JSValue makeValueExtra(JSContext *ctx, double val) {
     JSValue extra = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, extra, "value", JS_NewFloat64(ctx, val));
+    JS_SetPropertyStr(ctx, extra, "lvalue", JS_NewInt32(ctx, 0));
     JSValue det = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, det, "value", JS_NewFloat64(ctx, val));
+    JS_SetPropertyStr(ctx, det, "lvalue", JS_NewInt32(ctx, 0));
     JS_SetPropertyStr(ctx, extra, "detail", det);
     return extra;
+}
+
+void DomBridge::resetVelocity() {
+    mVelHead = 0;
+    mVelCount = 0;
+}
+
+void DomBridge::addVelocitySample(float x, float y, int64_t nowMs) {
+    if (mVelCount > 0) {
+        size_t lastIdx = (mVelHead + 19) % 20;
+        if (mVelSamples[lastIdx].tMs == nowMs) {
+            mVelSamples[lastIdx].x = x;
+            mVelSamples[lastIdx].y = y;
+            return;
+        }
+    }
+    mVelSamples[mVelHead] = VelocitySample{x, y, nowMs};
+    mVelHead = (mVelHead + 1) % 20;
+    if (mVelCount < 20) ++mVelCount;
+}
+
+void DomBridge::computeVelocity(float &outVx, float &outVy) const {
+    outVx = 0.0f;
+    outVy = 0.0f;
+    if (mVelCount < 2) return;
+
+    size_t newestIdx = (mVelHead + 19) % 20;
+    const VelocitySample &newest = mVelSamples[newestIdx];
+
+    // Use samples within the last 100ms window (matching greenui::VelocityTracker)
+    double sumT = 0.0, sumT2 = 0.0;
+    double sumX = 0.0, sumTX = 0.0;
+    double sumY = 0.0, sumTY = 0.0;
+    int used = 0;
+    for (size_t i = 0; i < mVelCount; ++i) {
+        size_t idx = (newestIdx + 20 - i) % 20;
+        const VelocitySample &s = mVelSamples[idx];
+        int64_t ageMs = newest.tMs - s.tMs;
+        if (ageMs > 100) break;
+        double t = -static_cast<double>(ageMs) / 1000.0;
+        sumT += t;
+        sumT2 += t * t;
+        sumX += s.x;
+        sumTX += t * s.x;
+        sumY += s.y;
+        sumTY += t * s.y;
+        ++used;
+    }
+    if (used < 2) return;
+    double denom = used * sumT2 - sumT * sumT;
+    if (denom <= 1e-7) return;
+    double vx = (used * sumTX - sumT * sumX) / denom;
+    double vy = (used * sumTY - sumT * sumY) / denom;
+    const float kMaxVel = 6000.0f;
+    outVx = std::clamp(static_cast<float>(vx), -kMaxVel, kMaxVel);
+    outVy = std::clamp(static_cast<float>(vy), -kMaxVel, kMaxVel);
+}
+
+void DomBridge::cancelScrollAnimation() {
+    mScrollAnim.active = false;
+    mScrollAnim.nodeId = 0;
+    mScrollAnim.velocity = 0.0f;
+}
+
+int64_t DomBridge::tickAnimations(int64_t nowMs) {
+    if (!mIsForeground || !mActiveRoot) return -1;
+    int64_t nextWakeMs = -1;
+    auto mergeWake = [&](int64_t w) {
+        if (w < 0) return;
+        if (nextWakeMs < 0 || w < nextWakeMs) nextWakeMs = w;
+    };
+
+    if (mPointerDown && !mDragging && !mLongPressFired && mLongPressNodeId > 0) {
+        int64_t elapsed = nowMs - mDownTimeMs;
+        if (elapsed >= 800) {
+            mLongPressFired = true;
+            mClickValid = false;
+            int lpId = mLongPressNodeId;
+            mLongPressNodeId = 0;
+            if (DomNode *lpNode = getNode(lpId)) {
+                (void)lpNode;
+                emitDomEvent(lpId, "longpress", mLastX, mLastY, true);
+                markWindowDirty();
+            }
+        } else {
+            mergeWake(800 - elapsed);
+        }
+    }
+
+    if (mScrollAnim.active) {
+        DomNode *sc = getNode(mScrollAnim.nodeId);
+        if (!sc) {
+            cancelScrollAnimation();
+            return nextWakeMs;
+        }
+        if (mScrollAnim.isSlider) {
+            float dur = static_cast<float>(std::max<int64_t>(1, mScrollAnim.durationMs));
+            float t = std::clamp(static_cast<float>(nowMs - mScrollAnim.startMs) / dur, 0.0f, 1.0f);
+            float inv = 1.0f - t;
+            float ease = 1.0f - inv * inv * inv;
+            float pos = mScrollAnim.startPos + (mScrollAnim.targetPos - mScrollAnim.startPos) * ease;
+            if (mScrollAnim.horizontal) {
+                sc->scrollX = pos;
+                sc->scrollY = 0.0f;
+            } else {
+                sc->scrollY = pos;
+                sc->scrollX = 0.0f;
+            }
+            markWindowDirty();
+            if (t >= 1.0f) {
+                int sid = sc->id;
+                cancelScrollAnimation();
+                if (DomNode *scDone = getNode(sid); scDone && scDone->hasEventScrollEnd) {
+                    emitDomEvent(sid, "scrollend", mLastX, mLastY, false);
+                }
+            } else {
+                mergeWake(16);
+            }
+        } else {
+            float dt = std::clamp(static_cast<float>(nowMs - mScrollAnim.lastTickMs) / 1000.0f, 0.001f, 0.05f);
+            mScrollAnim.lastTickMs = nowMs;
+
+            float maxPos = mScrollAnim.horizontal
+                ? std::max(0.0f, sc->layout.contentW - sc->layout.w)
+                : std::max(0.0f, sc->layout.contentH - sc->layout.h);
+            float curPos = mScrollAnim.horizontal ? sc->scrollX : sc->scrollY;
+            float nextPos = std::clamp(curPos + mScrollAnim.velocity * dt, 0.0f, maxPos);
+            bool hitBoundary = (nextPos <= 0.01f && mScrollAnim.velocity < 0.0f) ||
+                               (nextPos >= maxPos - 0.01f && mScrollAnim.velocity > 0.0f);
+
+            if (mScrollAnim.horizontal) sc->scrollX = nextPos;
+            else sc->scrollY = nextPos;
+            if (std::fabs(nextPos - curPos) > 0.01f) {
+                markWindowDirty();
+                if (sc->hasEventScroll || sc->hasEventLoadmore || sc->hasEventScrollToLower) {
+                    mPendingScrollNodeId = sc->id;
+                    mPendingScrollLx = mLastX;
+                    mPendingScrollLy = mLastY;
+                }
+            }
+
+            float nextVel = mScrollAnim.velocity * std::exp(-3.2f * dt);
+            float linDecel = 350.0f * dt;
+            if (nextVel > linDecel) nextVel -= linDecel;
+            else if (nextVel < -linDecel) nextVel += linDecel;
+            else nextVel = 0.0f;
+            mScrollAnim.velocity = nextVel;
+
+            if (hitBoundary || std::fabs(mScrollAnim.velocity) < 25.0f) {
+                int sid = sc->id;
+                cancelScrollAnimation();
+                flushPreRenderEvents(true);
+                if (DomNode *scDone = getNode(sid); scDone && scDone->hasEventScrollEnd) {
+                    emitDomEvent(sid, "scrollend", mLastX, mLastY, false);
+                }
+            } else {
+                mergeWake(16);
+            }
+        }
+    }
+
+    return nextWakeMs;
 }
 
 void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
     if (!mActiveRoot) return;
     const float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
     const float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : 254.0f;
+    const float touchSlop = std::max(10.0f, vw * 0.015f);
+    const int64_t nowMs = bridgeMonotonicMs();
+
+    auto resetGestureState = [&]() {
+        mDownNodeId = 0;
+        mScrollNodeId = 0;
+        mSeekbarNodeId = 0;
+        mSeekbarDragging = false;
+        mClickTargetId = 0;
+        mLongPressNodeId = 0;
+        mClickValid = false;
+        mAbsorbedFlingTap = false;
+        mLongPressFired = false;
+        mTouchCancelledToChild = false;
+        mDownHasTouchListener = false;
+        mDragging = false;
+        mScrollStartedEmitted = false;
+    };
 
     if (phase == TouchPhase::Down) {
         ensureLayout();
         mPointerDown = true;
-        mDragging = false;
-        mScrollStartedEmitted = false;
-        mSeekbarNodeId = 0;
+        resetGestureState();
+        mDownTimeMs = nowMs;
         mDownX = mLastX = lx;
         mDownY = mLastY = ly;
-        DomNode *hit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
+        resetVelocity();
+        addVelocitySample(lx, ly, nowMs);
+
+        DomNode *hit = hitTestInteractive(mActiveRoot, lx, ly, 0.0f, 0.0f);
+        if (!hit) {
+            hit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
+        }
         mDownNodeId = hit ? hit->id : 0;
         mDownHasTouchListener = hasTouchListenerInChain(hit);
-        if (DomNode *sb = findSeekbarTarget(hit)) {
-            auto itDis = sb->attrs.find("disabled");
-            if (itDis == sb->attrs.end() || (itDis->second != "true" && itDis->second != "1")) {
-                mSeekbarNodeId = sb->id;
-                double val = updateSeekbarFromTouch(sb, lx, vw, vh);
-                markWindowDirty();
-                if (sb->hasEventChanging) {
-                    emitDomEvent(sb->id, "changing", lx, ly, false, makeValueExtra(mCtx, val));
+
+        // If user taps while a scroll/slider animation is active on an ancestor, stop it cleanly
+        if (mScrollAnim.active) {
+            int animNodeId = mScrollAnim.nodeId;
+            bool animHoriz = mScrollAnim.horizontal;
+            bool isAncestor = false;
+            for (DomNode *cur = hit; cur; cur = cur->parent) {
+                if (cur->id == animNodeId) {
+                    isAncestor = true;
+                    break;
                 }
-                return;
             }
+            if (!isAncestor) {
+                if (DomNode *animNode = getNode(animNodeId)) {
+                    float rx = 0, ry = 0, rw = 0, rh = 0;
+                    if (computeNodeScreenRect(animNode, rx, ry, rw, rh) &&
+                        lx >= rx && lx <= rx + rw && ly >= ry && ly <= ry + rh) {
+                        isAncestor = true;
+                    }
+                }
+            }
+            if (isAncestor) {
+                if (DomNode *animNode = getNode(animNodeId)) {
+                    cancelScrollAnimation();
+                    mAbsorbedFlingTap = true;
+                    mDragging = true;
+                    mScrollNodeId = animNodeId;
+                    mScrollAxisHorizontal = animHoriz;
+                    mScrollStartOffset = animHoriz ? animNode->scrollX : animNode->scrollY;
+                    mScrollStartedEmitted = true;
+                    return;
+                }
+            }
+            cancelScrollAnimation();
         }
-        DomNode *sc = findScrollableAncestor(hit);
-        mScrollNodeId = sc ? sc->id : 0;
-        mScrollStartOffset = sc ? (sc->isHorizontalScroller() ? sc->scrollX : sc->scrollY) : 0.0f;
+
+        if (DomNode *sb = findSeekbarTarget(hit)) {
+            mSeekbarNodeId = sb->id;
+            mSeekbarDragging = false;
+            mLastSeekbarEmitMs = 0;
+            mLastSeekbarVal = -1e9;
+            if (auto itVal = sb->attrs.find("value"); itVal != sb->attrs.end() && !itVal->second.empty()) {
+                mLastSeekbarVal = std::strtod(itVal->second.c_str(), nullptr);
+            }
+            return;
+        }
+
+        mClickTargetId = findClickTargetIdInChain(hit);
+        mLongPressNodeId = findLongPressTargetIdInChain(hit);
+        mClickValid = true;
+
         if (mDownNodeId > 0 && mDownHasTouchListener) {
             emitDomEvent(mDownNodeId, "touchstart", lx, ly, true);
         }
     } else if (phase == TouchPhase::Move) {
         if (!mPointerDown) return;
+        addVelocitySample(lx, ly, nowMs);
+
         if (mSeekbarNodeId > 0) {
-            if (DomNode *sb = getNode(mSeekbarNodeId)) {
+            DomNode *sb = getNode(mSeekbarNodeId);
+            if (!sb) {
+                mSeekbarNodeId = 0;
+                return;
+            }
+            if (!mSeekbarDragging) {
+                float adx = std::fabs(lx - mDownX);
+                float ady = std::fabs(ly - mDownY);
+                if (ady > 16.0f && ady > adx * 1.6f) {
+                    // Yield vertical gesture back to parent scroller
+                    mSeekbarNodeId = 0;
+                } else if (adx >= 5.0f) {
+                    mSeekbarDragging = true;
+                } else {
+                    return;
+                }
+            }
+            if (mSeekbarNodeId > 0) {
                 double val = updateSeekbarFromTouch(sb, lx, vw, vh);
                 markWindowDirty();
                 if (sb->hasEventChanging) {
-                    emitDomEvent(sb->id, "changing", lx, ly, false, makeValueExtra(mCtx, val));
+                    int64_t intervalMs = 50;
+                    if (auto itInt = sb->attrs.find("changingInterval"); itInt != sb->attrs.end() && !itInt->second.empty()) {
+                        intervalMs = std::max<int64_t>(16, std::strtoll(itInt->second.c_str(), nullptr, 10));
+                    }
+                    if (std::fabs(val - mLastSeekbarVal) > 1e-4 &&
+                        (mLastSeekbarEmitMs == 0 || nowMs - mLastSeekbarEmitMs >= intervalMs)) {
+                        mLastSeekbarVal = val;
+                        mLastSeekbarEmitMs = nowMs;
+                        emitDomEvent(sb->id, "changing", lx, ly, false, makeValueExtra(mCtx, val));
+                    }
                 }
+                return;
             }
-            return;
         }
+
         float dx = lx - mLastX;
         float dy = ly - mLastY;
+        float totalDx = lx - mDownX;
+        float totalDy = ly - mDownY;
         mLastX = lx;
         mLastY = ly;
-        if (!mDragging && (std::fabs(lx - mDownX) > 7.0f || std::fabs(ly - mDownY) > 7.0f)) {
+
+        if (std::fabs(totalDx) > touchSlop || std::fabs(totalDy) > touchSlop) {
+            mClickValid = false;
+            mLongPressNodeId = 0;
+        } else if (mClickValid && mClickTargetId > 0) {
+            float rx = 0, ry = 0, rw = 0, rh = 0;
+            if (DomNode *ct = getNode(mClickTargetId); ct && computeNodeScreenRect(ct, rx, ry, rw, rh)) {
+                const float kOutSlop = 8.0f;
+                if (lx < rx - kOutSlop || lx > rx + rw + kOutSlop ||
+                    ly < ry - kOutSlop || ly > ry + rh + kOutSlop) {
+                    mClickValid = false;
+                    mLongPressNodeId = 0;
+                }
+            }
+        }
+
+        if (!mDragging && (std::fabs(totalDx) > touchSlop || std::fabs(totalDy) > touchSlop)) {
             ensureLayout();
             mDragging = true;
-            bool horizGesture = std::fabs(lx - mDownX) > std::fabs(ly - mDownY);
+            mClickValid = false;
+            mLongPressNodeId = 0;
+            bool horizGesture = std::fabs(totalDx) > std::fabs(totalDy);
             DomNode *startHit = getNode(mDownNodeId);
             DomNode *dirSc = nullptr;
             for (DomNode *cur = startHit; cur; cur = cur->parent) {
-                if (!cur->isScrollable()) continue;
-                if (cur->isSliderCarousel()) {
-                    if (horizGesture && cur->isHorizontalScroller() && cur->layout.contentW > cur->layout.w + 1.0f) {
-                        dirSc = cur;
-                        break;
-                    }
-                    if (!horizGesture && !cur->isHorizontalScroller() && cur->layout.contentH > cur->layout.h + 1.0f) {
-                        dirSc = cur;
-                        break;
-                    }
-                    continue;
-                }
-                if (horizGesture && cur->layout.contentW > cur->layout.w + 1.0f) {
-                    dirSc = cur;
-                    break;
-                }
-                if (!horizGesture && cur->layout.contentH > cur->layout.h + 1.0f) {
+                if (isScrollableDirectionEnabled(cur, horizGesture)) {
                     dirSc = cur;
                     break;
                 }
             }
             if (dirSc) {
                 mScrollNodeId = dirSc->id;
-                mScrollStartOffset = dirSc->isHorizontalScroller() ? dirSc->scrollX : dirSc->scrollY;
+                mScrollAxisHorizontal = horizGesture;
+                mScrollStartOffset = horizGesture ? dirSc->scrollX : dirSc->scrollY;
+                if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
+                    mTouchCancelledToChild = true;
+                    emitDomEvent(mDownNodeId, "touchcancel", lx, ly, true);
+                }
+            } else {
+                mScrollNodeId = 0;
             }
         }
+
         if (mDragging && mScrollNodeId > 0) {
             ensureLayout();
             if (DomNode *sc = getNode(mScrollNodeId)) {
                 float maxY = std::max(0.0f, sc->layout.contentH - sc->layout.h);
                 float maxX = std::max(0.0f, sc->layout.contentW - sc->layout.w);
-                float nextY = std::clamp(sc->scrollY - dy, 0.0f, maxY);
-                float nextX = std::clamp(sc->scrollX - dx, 0.0f, maxX);
+                float nextX = mScrollAxisHorizontal ? std::clamp(sc->scrollX - dx, 0.0f, maxX) : sc->scrollX;
+                float nextY = mScrollAxisHorizontal ? sc->scrollY : std::clamp(sc->scrollY - dy, 0.0f, maxY);
                 if (sc->isSliderCarousel()) {
                     if (sc->isHorizontalScroller()) nextY = 0.0f;
                     else nextX = 0.0f;
@@ -1856,84 +2267,132 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
                 }
             }
         }
-        if (mDownNodeId > 0 && mDownHasTouchListener) {
+        if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
             emitDomEvent(mDownNodeId, "touchmove", lx, ly, true);
         }
     } else if (phase == TouchPhase::Up) {
         if (!mPointerDown) return;
         mPointerDown = false;
+        addVelocitySample(lx, ly, nowMs);
+
         if (mSeekbarNodeId > 0) {
             int sbId = mSeekbarNodeId;
-            mSeekbarNodeId = 0;
             if (DomNode *sb = getNode(sbId)) {
                 double val = updateSeekbarFromTouch(sb, lx, vw, vh);
                 markWindowDirty();
-                if (sb->hasEventInput) {
+                if (sb->hasEventChanging && std::fabs(val - mLastSeekbarVal) > 1e-4) {
+                    mLastSeekbarVal = val;
+                    emitDomEvent(sb->id, "changing", lx, ly, false, makeValueExtra(mCtx, val));
+                    sb = getNode(sbId);
+                }
+                if (sb && sb->hasEventInput) {
                     emitDomEvent(sb->id, "change", lx, ly, false, makeValueExtra(mCtx, val));
                 }
             }
-            mDownNodeId = 0;
-            mScrollNodeId = 0;
-            mDownHasTouchListener = false;
-            mDragging = false;
+            resetGestureState();
             return;
         }
+
         flushPreRenderEvents(true);
+        float vx = 0.0f, vy = 0.0f;
+        computeVelocity(vx, vy);
+
+        bool startedAnim = false;
         if (mDragging && mScrollNodeId > 0) {
-            if (DomNode *sc = getNode(mScrollNodeId); sc && sc->isSliderCarousel()) {
-                bool horiz = sc->isHorizontalScroller();
-                float pageSize = horiz ? sc->layout.w : sc->layout.h;
-                float contentSize = horiz ? sc->layout.contentW : sc->layout.contentH;
-                if (pageSize > 1.0f) {
-                    int pageCount = std::max(1, static_cast<int>(std::round(contentSize / pageSize)));
-                    int prevIdx = std::clamp(static_cast<int>(std::round(mScrollStartOffset / pageSize)),
-                                             0, pageCount - 1);
-                    float curPos = horiz ? sc->scrollX : sc->scrollY;
-                    float delta = curPos - mScrollStartOffset;
-                    int targetIdx = prevIdx;
-                    if (std::fabs(delta) > pageSize * 0.15f) {
-                        targetIdx = std::clamp(prevIdx + (delta > 0.0f ? 1 : -1), 0, pageCount - 1);
-                    } else {
-                        targetIdx = std::clamp(static_cast<int>(std::round(curPos / pageSize)),
-                                               0, pageCount - 1);
+            if (DomNode *sc = getNode(mScrollNodeId)) {
+                if (sc->isSliderCarousel()) {
+                    bool horiz = sc->isHorizontalScroller();
+                    float pageSize = horiz ? sc->layout.w : sc->layout.h;
+                    float contentSize = horiz ? sc->layout.contentW : sc->layout.contentH;
+                    if (pageSize > 1.0f) {
+                        int pageCount = std::max(1, static_cast<int>(std::round(contentSize / pageSize)));
+                        int prevIdx = std::clamp(static_cast<int>(std::round(mScrollStartOffset / pageSize)),
+                                                 0, pageCount - 1);
+                        float curPos = horiz ? sc->scrollX : sc->scrollY;
+                        float delta = curPos - mScrollStartOffset;
+                        float vAxis = horiz ? -vx : -vy;
+                        int targetIdx = prevIdx;
+                        if (std::fabs(vAxis) >= 180.0f) {
+                            targetIdx = std::clamp(prevIdx + (vAxis > 0.0f ? 1 : -1), 0, pageCount - 1);
+                        } else if (std::fabs(delta) > pageSize * 0.20f) {
+                            targetIdx = std::clamp(prevIdx + (delta > 0.0f ? 1 : -1), 0, pageCount - 1);
+                        } else {
+                            targetIdx = std::clamp(static_cast<int>(std::round(curPos / pageSize)),
+                                                   0, pageCount - 1);
+                        }
+                        float maxPos = std::max(0.0f, contentSize - pageSize);
+                        float targetPos = std::clamp(targetIdx * pageSize, 0.0f, maxPos);
+                        if (std::fabs(targetPos - curPos) > 0.5f) {
+                            mScrollAnim.active = true;
+                            mScrollAnim.nodeId = sc->id;
+                            mScrollAnim.isSlider = true;
+                            mScrollAnim.horizontal = horiz;
+                            mScrollAnim.startPos = curPos;
+                            mScrollAnim.targetPos = targetPos;
+                            mScrollAnim.velocity = 0.0f;
+                            mScrollAnim.startMs = nowMs;
+                            mScrollAnim.durationMs = 220;
+                            mScrollAnim.lastTickMs = nowMs;
+                            startedAnim = true;
+                        } else {
+                            if (horiz) {
+                                sc->scrollX = targetPos;
+                                sc->scrollY = 0.0f;
+                            } else {
+                                sc->scrollY = targetPos;
+                                sc->scrollX = 0.0f;
+                            }
+                        }
+                        sc->attrs["index"] = std::to_string(targetIdx);
+                        markWindowDirty();
+                        if (targetIdx != prevIdx && sc->hasEventInput) {
+                            int sid = sc->id;
+                            JSValue extra = JS_NewObject(mCtx);
+                            JS_SetPropertyStr(mCtx, extra, "index", JS_NewInt32(mCtx, targetIdx));
+                            JSValue det = JS_NewObject(mCtx);
+                            JS_SetPropertyStr(mCtx, det, "index", JS_NewInt32(mCtx, targetIdx));
+                            JS_SetPropertyStr(mCtx, extra, "detail", det);
+                            emitDomEvent(sid, "change", lx, ly, false, extra);
+                        }
                     }
-                    float maxPos = std::max(0.0f, contentSize - pageSize);
-                    float targetPos = std::clamp(targetIdx * pageSize, 0.0f, maxPos);
-                    if (horiz) {
-                        sc->scrollX = targetPos;
-                        sc->scrollY = 0.0f;
-                    } else {
-                        sc->scrollY = targetPos;
-                        sc->scrollX = 0.0f;
-                    }
-                    sc->attrs["index"] = std::to_string(targetIdx);
-                    markWindowDirty();
-                    if (targetIdx != prevIdx && sc->hasEventInput) {
-                        int sid = sc->id;
-                        JSValue extra = JS_NewObject(mCtx);
-                        JS_SetPropertyStr(mCtx, extra, "index", JS_NewInt32(mCtx, targetIdx));
-                        JSValue det = JS_NewObject(mCtx);
-                        JS_SetPropertyStr(mCtx, det, "index", JS_NewInt32(mCtx, targetIdx));
-                        JS_SetPropertyStr(mCtx, extra, "detail", det);
-                        emitDomEvent(sid, "change", lx, ly, false, extra);
+                } else {
+                    float vAxis = mScrollAxisHorizontal ? -vx : -vy;
+                    float curPos = mScrollAxisHorizontal ? sc->scrollX : sc->scrollY;
+                    float maxPos = mScrollAxisHorizontal
+                        ? std::max(0.0f, sc->layout.contentW - sc->layout.w)
+                        : std::max(0.0f, sc->layout.contentH - sc->layout.h);
+                    bool atEdge = (curPos <= 0.5f && vAxis < 0.0f) || (curPos >= maxPos - 0.5f && vAxis > 0.0f);
+                    if (!atEdge && std::fabs(vAxis) > 80.0f) {
+                        mScrollAnim.active = true;
+                        mScrollAnim.nodeId = sc->id;
+                        mScrollAnim.isSlider = false;
+                        mScrollAnim.horizontal = mScrollAxisHorizontal;
+                        mScrollAnim.startPos = curPos;
+                        mScrollAnim.targetPos = curPos;
+                        mScrollAnim.velocity = vAxis;
+                        mScrollAnim.startMs = nowMs;
+                        mScrollAnim.durationMs = 0;
+                        mScrollAnim.lastTickMs = nowMs;
+                        startedAnim = true;
+                        markWindowDirty();
                     }
                 }
             }
         }
-        if (mScrollStartedEmitted && mScrollNodeId > 0) {
+        if (!startedAnim && mScrollStartedEmitted && mScrollNodeId > 0) {
             if (DomNode *sc = getNode(mScrollNodeId)) {
                 if (sc->hasEventScrollEnd) {
                     emitDomEvent(sc->id, "scrollend", lx, ly, false);
                 }
             }
         }
-        mScrollStartedEmitted = false;
-        if (mDownNodeId > 0 && mDownHasTouchListener) {
+        if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
             emitDomEvent(mDownNodeId, "touchend", lx, ly, true);
         }
-        if (!mDragging) {
+        if (!mDragging && mClickValid && !mLongPressFired && !mAbsorbedFlingTap) {
             ensureLayout();
-            DomNode *upHit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
+            DomNode *upHit = hitTestInteractive(mActiveRoot, lx, ly, 0.0f, 0.0f);
+            if (!upHit) upHit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
             if (upHit && upHit->tag == "modal") {
                 auto itCan = upHit->attrs.find("cancelable");
                 if (itCan == upHit->attrs.end() || (itCan->second != "false" && itCan->second != "0")) {
@@ -1943,16 +2402,57 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
                     }
                 }
             }
-            upHit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
-            int clickTarget = upHit ? upHit->id : mDownNodeId;
+            upHit = hitTestInteractive(mActiveRoot, lx, ly, 0.0f, 0.0f);
+            if (!upHit) upHit = hitTest(mActiveRoot, lx, ly, 0.0f, 0.0f);
+            int clickTarget = upHit ? upHit->id : mClickTargetId;
+            if (clickTarget <= 0) clickTarget = mDownNodeId;
             if (clickTarget > 0) {
                 emitDomEvent(clickTarget, "click", lx, ly, true);
             }
         }
-        mDownNodeId = 0;
-        mScrollNodeId = 0;
-        mDownHasTouchListener = false;
-        mDragging = false;
+        resetGestureState();
+    } else if (phase == TouchPhase::Cancel) {
+        if (!mPointerDown) return;
+        mPointerDown = false;
+        if (mSeekbarNodeId > 0) {
+            if (mSeekbarDragging) {
+                if (DomNode *sb = getNode(mSeekbarNodeId)) {
+                    double val = updateSeekbarFromTouch(sb, lx, vw, vh);
+                    markWindowDirty();
+                    if (sb->hasEventInput) {
+                        emitDomEvent(sb->id, "change", lx, ly, false, makeValueExtra(mCtx, val));
+                    }
+                }
+            }
+            resetGestureState();
+            return;
+        }
+        if (mDragging && mScrollNodeId > 0) {
+            if (DomNode *sc = getNode(mScrollNodeId); sc && sc->isSliderCarousel()) {
+                bool horiz = sc->isHorizontalScroller();
+                float pageSize = horiz ? sc->layout.w : sc->layout.h;
+                float contentSize = horiz ? sc->layout.contentW : sc->layout.contentH;
+                if (pageSize > 1.0f) {
+                    int pageCount = std::max(1, static_cast<int>(std::round(contentSize / pageSize)));
+                    int targetIdx = std::clamp(static_cast<int>(std::round((horiz ? sc->scrollX : sc->scrollY) / pageSize)),
+                                               0, pageCount - 1);
+                    float maxPos = std::max(0.0f, contentSize - pageSize);
+                    float targetPos = std::clamp(targetIdx * pageSize, 0.0f, maxPos);
+                    if (horiz) { sc->scrollX = targetPos; sc->scrollY = 0.0f; }
+                    else { sc->scrollY = targetPos; sc->scrollX = 0.0f; }
+                    markWindowDirty();
+                }
+            }
+            if (mScrollStartedEmitted) {
+                if (DomNode *sc = getNode(mScrollNodeId); sc && sc->hasEventScrollEnd) {
+                    emitDomEvent(sc->id, "scrollend", lx, ly, false);
+                }
+            }
+        }
+        if (mDownNodeId > 0 && mDownHasTouchListener && !mTouchCancelledToChild) {
+            emitDomEvent(mDownNodeId, "touchcancel", lx, ly, true);
+        }
+        resetGestureState();
     }
 }
 

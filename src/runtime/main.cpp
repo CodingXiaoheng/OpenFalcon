@@ -763,6 +763,13 @@ public:
 #endif
 
             openfalcon::DomBridge *fgDom = activeDom();
+            int64_t nextAnimMs = (!screenOff && fgDom) ? fgDom->tickAnimations(now) : -1;
+            if (!screenOff && fgDom) {
+                drainJobs();
+                checkPendingNavigation();
+                fgDom = activeDom();
+            }
+
             if (!screenOff && fgDom &&
                 (fgDom->hasPendingPreRenderEvents() || mWindow.isDirty())) {
                 if (fgDom->hasPendingPreRenderEvents()) {
@@ -779,7 +786,7 @@ public:
                     fgDom = activeDom();
                 }
 
-                if (!screenOff && mWindow.isDirty() && fgDom) {
+                if (!screenOff && mWindow.isDirty() && fgDom && mWindow.canPresentFrame(now)) {
                     fgDom->ensureLayout();
                     mWindow.renderAndPresent(fgDom->activeRoot());
                     fgDom->flushPostRenderEvents();
@@ -796,13 +803,14 @@ public:
                 if (timeoutMs < 0 || ti < timeoutMs) timeoutMs = ti;
             };
             mergeTimeout(nextLooperMs);
+            mergeTimeout(nextAnimMs);
             mergeTimeout(nextToastMs);
             mergeTimeout(nextPowerMs);
             mergeTimeout(nextReapMs);
             fgDom = activeDom();
             if (!screenOff &&
                 (mWindow.isDirty() || (fgDom && fgDom->hasPendingPreRenderEvents()))) {
-                mergeTimeout(0);
+                mergeTimeout(mWindow.canPresentFrame(now) ? 0 : mWindow.nextFrameWaitMs(now));
             }
 
             std::vector<struct pollfd> pfds;
@@ -833,17 +841,25 @@ public:
             mPowerMgr->appendPollFds(pfds);
 #endif
 
+            bool preparedWlRead = (wlFd >= 0) ? mWindow.prepareRead() : false;
             int prc = poll(pfds.data(), pfds.size(), timeoutMs);
-            if (prc < 0) continue;
+            if (prc < 0) {
+                if (preparedWlRead) mWindow.finishRead(false);
+                continue;
+            }
 
             size_t idx = 0;
             if (wlFd >= 0) {
                 if (pfds[idx].revents & (POLLERR | POLLHUP)) {
+                    if (preparedWlRead) mWindow.finishRead(false);
                     fprintf(stderr, "[OpenFalcon] Wayland connection closed\n");
                     break;
                 }
-                if (pfds[idx].revents & POLLIN) {
-                    mWindow.dispatchPending();
+                if (preparedWlRead) {
+                    if (!mWindow.finishRead((pfds[idx].revents & POLLIN) != 0)) {
+                        fprintf(stderr, "[OpenFalcon] Wayland dispatch error\n");
+                        break;
+                    }
                 }
                 ++idx;
             }
@@ -1735,13 +1751,16 @@ private:
                 float y1 = static_cast<float>(parseNumField("y1"));
                 float x2 = static_cast<float>(parseNumField("x2"));
                 float y2 = static_cast<float>(parseNumField("y2"));
+                int durMs = std::clamp(static_cast<int>(parseNumField("durationMs", 120.0)), 0, 2000);
                 bool ran = runOnMainThreadTimed([&]() {
 #if !defined(OF_PLATFORM_YOUDAO_STOCK)
                     if (mPowerMgr) mPowerMgr->notifyUserActivity();
 #endif
                     mWindow.injectLogicalTouch(openfalcon::TouchPhase::Down, x1, y1);
                     const int kSteps = 8;
+                    const int stepUs = (durMs > 0) ? (durMs * 1000) / kSteps : 0;
                     for (int s = 1; s <= kSteps; ++s) {
+                        if (stepUs > 0) usleep(static_cast<useconds_t>(stepUs));
                         float t = static_cast<float>(s) / static_cast<float>(kSteps);
                         mWindow.injectLogicalTouch(openfalcon::TouchPhase::Move,
                                                    x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);

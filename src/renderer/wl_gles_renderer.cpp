@@ -642,7 +642,7 @@ const Gles2Renderer::TextTexEntry *Gles2Renderer::resolveTextTex(
     cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, texW, texH);
     cairo_t *cr = cairo_create(surf);
 
-    cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL,
+    cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL,
                            st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, st.fontSize);
     cairo_font_extents_t fext{};
@@ -1218,34 +1218,60 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         float padR = st.paddingRight.resolve(box.w, vw, vh);
         if (std::isnan(padL)) padL = 0.0f;
         if (std::isnan(padR)) padR = 0.0f;
+
+        auto findAttr = [&](std::initializer_list<const char *> keys) -> const std::string * {
+            for (const char *k : keys) {
+                if (auto it = node->attrs.find(k); it != node->attrs.end() && !it->second.empty()) {
+                    return &it->second;
+                }
+            }
+            return nullptr;
+        };
+        auto pickAttrColor = [&](std::initializer_list<const char *> keys, ColorRGBA defCol) {
+            if (const std::string *v = findAttr(keys)) return parseCssColor(*v);
+            return defCol;
+        };
+
         float thumbR = std::clamp(box.h * 0.34f, 5.0f, 9.0f);
+        if (const std::string *hs = findAttr({"handleSize", "handle-size"})) {
+            float v = std::strtof(hs->c_str(), nullptr);
+            thumbR = (v <= 0.0f) ? 0.0f : std::clamp(v * 0.5f, 2.0f, box.h * 0.5f);
+        }
         float trackH = std::clamp(box.h * 0.22f, 4.0f, 8.0f);
+        if (const std::string *ts = findAttr({"trackSize", "track-size"})) {
+            float v = std::strtof(ts->c_str(), nullptr);
+            if (v > 0.0f) trackH = std::clamp(v, 2.0f, box.h);
+        }
+
         float tx = nx + padL + thumbR;
         float tw = std::max(4.0f, box.w - padL - padR - thumbR * 2.0f);
         float ty = ny + (box.h - trackH) * 0.5f;
         float knobX = tx + static_cast<float>(ratio) * tw;
 
-        auto pickAttrColor = [&](const char *k1, const char *k2, ColorRGBA defCol) {
-            if (auto it = node->attrs.find(k1); it != node->attrs.end() && !it->second.empty()) return parseCssColor(it->second);
-            if (k2) {
-                if (auto it = node->attrs.find(k2); it != node->attrs.end() && !it->second.empty()) return parseCssColor(it->second);
-            }
-            return defCol;
-        };
-        ColorRGBA trackCol = pickAttrColor("track-color", "trackColor", ColorRGBA{1.0f, 1.0f, 1.0f, 0.25f});
-        ColorRGBA activeCol = pickAttrColor("active-color", "progress-color",
+        ColorRGBA trackCol = pickAttrColor({"backgroundColor", "background-color", "track-color", "trackColor"},
+                                           ColorRGBA{1.0f, 1.0f, 1.0f, 0.25f});
+        ColorRGBA activeCol = pickAttrColor({"activeColor", "active-color", "progress-color"},
                                             st.color.isVisible() ? st.color : ColorRGBA{0.93f, 0.22f, 0.24f, 1.0f});
-        ColorRGBA thumbCol = pickAttrColor("block-color", "thumb-color", ColorRGBA{1.0f, 1.0f, 1.0f, 1.0f});
+        if (const std::string *dis = findAttr({"disabled"}); dis && (*dis == "true" || *dis == "1")) {
+            activeCol = pickAttrColor({"disabledColor", "disabled-color"}, activeCol);
+        }
+        ColorRGBA thumbCol = pickAttrColor({"handleColor", "handle-color", "block-color", "thumb-color"},
+                                           ColorRGBA{1.0f, 1.0f, 1.0f, 1.0f});
 
-        emitSolidRoundedRect(tx, ty, tw, trackH, trackH * 0.5f,
-                             trackCol.r, trackCol.g, trackCol.b, trackCol.a * effOpacity);
+        float trackRad = std::min(trackH * 0.5f, st.borderRadius > 0.0f ? st.borderRadius : trackH * 0.5f);
+        if (trackCol.a * effOpacity > 0.002f) {
+            emitSolidRoundedRect(tx, ty, tw, trackH, trackRad,
+                                 trackCol.r, trackCol.g, trackCol.b, trackCol.a * effOpacity);
+        }
         float fillW = std::max(0.0f, knobX - tx);
-        if (fillW > 0.5f) {
-            emitSolidRoundedRect(tx, ty, fillW, trackH, trackH * 0.5f,
+        if (fillW > 0.5f && activeCol.a * effOpacity > 0.002f) {
+            emitSolidRoundedRect(tx, ty, fillW, trackH, trackRad,
                                  activeCol.r, activeCol.g, activeCol.b, activeCol.a * effOpacity);
         }
-        emitSolidRoundedRect(knobX - thumbR, ny + box.h * 0.5f - thumbR, thumbR * 2.0f, thumbR * 2.0f, thumbR,
-                             thumbCol.r, thumbCol.g, thumbCol.b, thumbCol.a * effOpacity);
+        if (thumbR > 0.5f && thumbCol.a * effOpacity > 0.002f) {
+            emitSolidRoundedRect(knobX - thumbR, ny + box.h * 0.5f - thumbR, thumbR * 2.0f, thumbR * 2.0f, thumbR,
+                                 thumbCol.r, thumbCol.g, thumbCol.b, thumbCol.a * effOpacity);
+        }
     } else if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext" ||
                node->tag == "input" || node->tag == "textarea") {
         const std::string *txtPtr = nullptr;

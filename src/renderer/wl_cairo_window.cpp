@@ -602,40 +602,87 @@ const struct wl_pointer_listener kPointerListener = {
     pointerAxis, pointerFrame, pointerAxisSource, pointerAxisStop, pointerAxisDiscrete
 };
 
+void frameDone(void *data, struct wl_callback * /*cb*/, uint32_t /*time*/) {
+    static_cast<WlCairoWindow *>(data)->onSurfaceFrameDone();
+}
+
+const struct wl_callback_listener kFrameListener = {
+    frameDone,
+};
+
 struct TouchTracker {
     int32_t activeId = -1;
     double lastX = 0.0;
     double lastY = 0.0;
+    bool motionPending = false;
+    int32_t downIds[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int downCount = 0;
+
+    void addDown(int32_t id) {
+        for (int i = 0; i < downCount; ++i) {
+            if (downIds[i] == id) return;
+        }
+        if (downCount < 8) downIds[downCount++] = id;
+    }
+
+    void removeDown(int32_t id) {
+        for (int i = 0; i < downCount; ++i) {
+            if (downIds[i] == id) {
+                downIds[i] = downIds[--downCount];
+                return;
+            }
+        }
+    }
+
+    void clear() {
+        activeId = -1;
+        motionPending = false;
+        downCount = 0;
+    }
 };
 static TouchTracker g_touch;
 
 void touchDown(void *data, struct wl_touch *, uint32_t, uint32_t, struct wl_surface *,
                int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    g_touch.addDown(id);
     if (g_touch.activeId != -1 && g_touch.activeId != id) return;
     g_touch.activeId = id;
     g_touch.lastX = wl_fixed_to_double(x);
     g_touch.lastY = wl_fixed_to_double(y);
+    g_touch.motionPending = false;
     static_cast<WlCairoWindow *>(data)->onSurfaceInput(TouchPhase::Down, g_touch.lastX, g_touch.lastY);
 }
 
 void touchUp(void *data, struct wl_touch *, uint32_t, uint32_t, int32_t id) {
+    g_touch.removeDown(id);
     if (id != g_touch.activeId) return;
     g_touch.activeId = -1;
+    g_touch.motionPending = false;
     static_cast<WlCairoWindow *>(data)->onSurfaceInput(TouchPhase::Up, g_touch.lastX, g_touch.lastY);
 }
 
 void touchMotion(void *data, struct wl_touch *, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    (void)data;
     if (id != g_touch.activeId) return;
     g_touch.lastX = wl_fixed_to_double(x);
     g_touch.lastY = wl_fixed_to_double(y);
-    static_cast<WlCairoWindow *>(data)->onSurfaceInput(TouchPhase::Move, g_touch.lastX, g_touch.lastY);
+    g_touch.motionPending = true;
 }
 
-void touchFrame(void *, struct wl_touch *) {}
+void touchFrame(void *data, struct wl_touch *) {
+    if (g_touch.activeId != -1 && g_touch.motionPending) {
+        g_touch.motionPending = false;
+        static_cast<WlCairoWindow *>(data)->onSurfaceInput(TouchPhase::Move, g_touch.lastX, g_touch.lastY);
+    }
+}
+
 void touchCancel(void *data, struct wl_touch *) {
-    if (g_touch.activeId != -1) {
-        g_touch.activeId = -1;
-        static_cast<WlCairoWindow *>(data)->onSurfaceInput(TouchPhase::Up, g_touch.lastX, g_touch.lastY);
+    bool hadActive = (g_touch.activeId != -1);
+    double lx = g_touch.lastX;
+    double ly = g_touch.lastY;
+    g_touch.clear();
+    if (hadActive) {
+        static_cast<WlCairoWindow *>(data)->onSurfaceInput(TouchPhase::Cancel, lx, ly);
     }
 }
 void touchShape(void *, struct wl_touch *, int32_t, wl_fixed_t, wl_fixed_t) {}
@@ -714,7 +761,7 @@ void WlCairoWindow::onSurfaceInput(TouchPhase phase, double sx, double sy) {
         sx = mPointerX;
         sy = mPointerY;
         if (phase == TouchPhase::Down) mPointerDown = true;
-        else if (phase == TouchPhase::Up) mPointerDown = false;
+        else if (phase == TouchPhase::Up || phase == TouchPhase::Cancel) mPointerDown = false;
     }
     if (phase == TouchPhase::Move && sx > -9000.0 && g_touch.activeId == -1 && !mPointerDown) {
         return; // hover without button/touch held
@@ -870,6 +917,11 @@ bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stri
 }
 
 void WlCairoWindow::shutdown() {
+    if (mFrameCallback) {
+        wl_callback_destroy(mFrameCallback);
+        mFrameCallback = nullptr;
+    }
+    mFrameCallbackPending = false;
     if (mGlRenderer) {
         mGlRenderer->shutdown();
         mGlRenderer.reset();
@@ -902,8 +954,46 @@ bool WlCairoWindow::dispatchPending() {
     return wl_display_dispatch_pending(mDisplay) >= 0;
 }
 
+bool WlCairoWindow::prepareRead() {
+    if (!mDisplay) return false;
+    while (wl_display_prepare_read(mDisplay) != 0) {
+        if (wl_display_dispatch_pending(mDisplay) < 0) return false;
+    }
+    wl_display_flush(mDisplay);
+    return true;
+}
+
+bool WlCairoWindow::finishRead(bool hasInput) {
+    if (!mDisplay) return false;
+    if (hasInput) {
+        if (wl_display_read_events(mDisplay) < 0) return false;
+    } else {
+        wl_display_cancel_read(mDisplay);
+    }
+    return wl_display_dispatch_pending(mDisplay) >= 0;
+}
+
 void WlCairoWindow::flush() {
     if (mDisplay) wl_display_flush(mDisplay);
+}
+
+void WlCairoWindow::onSurfaceFrameDone() {
+    if (mFrameCallback) {
+        wl_callback_destroy(mFrameCallback);
+        mFrameCallback = nullptr;
+    }
+    mFrameCallbackPending = false;
+}
+
+bool WlCairoWindow::canPresentFrame(int64_t nowMs) const {
+    return !mFrameCallbackPending || (nowMs - mLastPresentMs >= 25);
+}
+
+int64_t WlCairoWindow::nextFrameWaitMs(int64_t nowMs) const {
+    if (!mFrameCallbackPending) return 0;
+    int64_t elapsed = nowMs - mLastPresentMs;
+    if (elapsed >= 25) return 0;
+    return std::max<int64_t>(1, 25 - elapsed);
 }
 
 void WlCairoWindow::setAppWorkspace(const std::string &workspaceDir) {
@@ -1310,40 +1400,66 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         float padR = st.paddingRight.resolve(box.w, mLogicalW, mLogicalH);
         if (std::isnan(padL)) padL = 0.0f;
         if (std::isnan(padR)) padR = 0.0f;
+
+        auto findAttr = [&](std::initializer_list<const char *> keys) -> const std::string * {
+            for (const char *k : keys) {
+                if (auto it = node->attrs.find(k); it != node->attrs.end() && !it->second.empty()) {
+                    return &it->second;
+                }
+            }
+            return nullptr;
+        };
+        auto pickAttrColor = [&](std::initializer_list<const char *> keys, ColorRGBA defCol) {
+            if (const std::string *v = findAttr(keys)) return parseCssColor(*v);
+            return defCol;
+        };
+
         float thumbR = std::clamp(box.h * 0.34f, 5.0f, 9.0f);
+        if (const std::string *hs = findAttr({"handleSize", "handle-size"})) {
+            float v = std::strtof(hs->c_str(), nullptr);
+            thumbR = (v <= 0.0f) ? 0.0f : std::clamp(v * 0.5f, 2.0f, box.h * 0.5f);
+        }
         float trackH = std::clamp(box.h * 0.22f, 4.0f, 8.0f);
+        if (const std::string *ts = findAttr({"trackSize", "track-size"})) {
+            float v = std::strtof(ts->c_str(), nullptr);
+            if (v > 0.0f) trackH = std::clamp(v, 2.0f, box.h);
+        }
+
         float tx = padL + thumbR;
         float tw = std::max(4.0f, box.w - padL - padR - thumbR * 2.0f);
         float ty = (box.h - trackH) * 0.5f;
         float knobX = tx + static_cast<float>(ratio) * tw;
 
-        auto pickAttrColor = [&](const char *k1, const char *k2, ColorRGBA defCol) {
-            if (auto it = node->attrs.find(k1); it != node->attrs.end() && !it->second.empty()) return parseCssColor(it->second);
-            if (k2) {
-                if (auto it = node->attrs.find(k2); it != node->attrs.end() && !it->second.empty()) return parseCssColor(it->second);
-            }
-            return defCol;
-        };
-        ColorRGBA trackCol = pickAttrColor("track-color", "trackColor", ColorRGBA{1.0f, 1.0f, 1.0f, 0.25f});
-        ColorRGBA activeCol = pickAttrColor("active-color", "progress-color",
+        ColorRGBA trackCol = pickAttrColor({"backgroundColor", "background-color", "track-color", "trackColor"},
+                                           ColorRGBA{1.0f, 1.0f, 1.0f, 0.25f});
+        ColorRGBA activeCol = pickAttrColor({"activeColor", "active-color", "progress-color"},
                                             st.color.isVisible() ? st.color : ColorRGBA{0.93f, 0.22f, 0.24f, 1.0f});
-        ColorRGBA thumbCol = pickAttrColor("block-color", "thumb-color", ColorRGBA{1.0f, 1.0f, 1.0f, 1.0f});
+        if (const std::string *dis = findAttr({"disabled"}); dis && (*dis == "true" || *dis == "1")) {
+            activeCol = pickAttrColor({"disabledColor", "disabled-color"}, activeCol);
+        }
+        ColorRGBA thumbCol = pickAttrColor({"handleColor", "handle-color", "block-color", "thumb-color"},
+                                           ColorRGBA{1.0f, 1.0f, 1.0f, 1.0f});
 
-        roundedRectPath(cr, tx, ty, tw, trackH, trackH * 0.5f);
-        cairo_set_source_rgba(cr, trackCol.r, trackCol.g, trackCol.b, trackCol.a);
-        cairo_fill(cr);
+        float trackRad = std::min(trackH * 0.5f, st.borderRadius > 0.0f ? st.borderRadius : trackH * 0.5f);
+        if (trackCol.a > 0.002f) {
+            roundedRectPath(cr, tx, ty, tw, trackH, trackRad);
+            cairo_set_source_rgba(cr, trackCol.r, trackCol.g, trackCol.b, trackCol.a);
+            cairo_fill(cr);
+        }
 
         float fillW = std::max(0.0f, knobX - tx);
-        if (fillW > 0.5f) {
-            roundedRectPath(cr, tx, ty, fillW, trackH, trackH * 0.5f);
+        if (fillW > 0.5f && activeCol.a > 0.002f) {
+            roundedRectPath(cr, tx, ty, fillW, trackH, trackRad);
             cairo_set_source_rgba(cr, activeCol.r, activeCol.g, activeCol.b, activeCol.a);
             cairo_fill(cr);
         }
 
-        cairo_new_path(cr);
-        cairo_arc(cr, knobX, box.h * 0.5f, thumbR, 0.0, 2.0 * M_PI);
-        cairo_set_source_rgba(cr, thumbCol.r, thumbCol.g, thumbCol.b, thumbCol.a);
-        cairo_fill(cr);
+        if (thumbR > 0.5f && thumbCol.a > 0.002f) {
+            cairo_new_path(cr);
+            cairo_arc(cr, knobX, box.h * 0.5f, thumbR, 0.0, 2.0 * M_PI);
+            cairo_set_source_rgba(cr, thumbCol.r, thumbCol.g, thumbCol.b, thumbCol.a);
+            cairo_fill(cr);
+        }
     } else if (node->tag == "#text" || node->tag == "text" || node->tag == "richtext" ||
                node->tag == "input" || node->tag == "textarea") {
         const std::string *txtPtr = nullptr;
@@ -1381,7 +1497,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
                               ? (st.lineHeight <= 4.0f ? st.fontSize * st.lineHeight : st.lineHeight)
                               : std::round(st.fontSize * 1.32f);
 
-            cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL,
+            cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL,
                                    st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, st.fontSize);
             cairo_font_extents_t fext{};
@@ -1684,7 +1800,7 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
     cairo_rectangle(cr, 0, 0, mLogicalW, mLogicalH);
     cairo_fill(cr);
 
-    cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
 
     // Top bar: [取消] [ #111113 text input box + live cursor ] [确定]
     auto addKey = [&](float x, float y, float w, float h, const std::string &lbl, const std::string &act,
@@ -1863,6 +1979,11 @@ void WlCairoWindow::paintImeOverlay(cairo_t *cr) {
 }
 
 bool WlCairoWindow::handleImeTouch(TouchPhase phase, float lx, float ly) {
+    if (phase == TouchPhase::Cancel) {
+        mIme.pressedAction.clear();
+        mDirty = true;
+        return true;
+    }
     if (phase == TouchPhase::Down) {
         mIme.pressedAction.clear();
         for (const auto &k : mIme.keys) {
@@ -1990,7 +2111,7 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
     cairo_rectangle(cr, 0, 0, mLogicalW, mLogicalH);
     cairo_fill(cr);
 
-    cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
     cairo_set_font_size(cr, 22.0);
     cairo_set_source_rgba(cr, 0.96, 0.96, 0.98, 1.0);
     cairo_move_to(cr, 24.0, 38.0);
@@ -2025,7 +2146,7 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
         cairo_set_line_width(cr, pressed ? 1.5 : 1.0);
         cairo_stroke(cr);
 
-        cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_set_font_size(cr, 22.0);
         cairo_text_extents_t ext{};
         cairo_text_extents(cr, kPowerCards[i].title, &ext);
@@ -2033,7 +2154,7 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
         cairo_move_to(cr, cx + (cw - ext.width) * 0.5, cy + 78.0);
         cairo_show_text(cr, kPowerCards[i].title);
 
-        cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, 15.0);
         cairo_text_extents(cr, kPowerCards[i].sub, &ext);
         cairo_set_source_rgba(cr, 0.65, 0.66, 0.70, 1.0);
@@ -2056,6 +2177,11 @@ bool WlCairoWindow::handlePowerMenuTouch(TouchPhase phase, float lx, float ly) {
         return {};
     };
 
+    if (phase == TouchPhase::Cancel) {
+        mPowerMenu.pressedAction.clear();
+        mDirty = true;
+        return true;
+    }
     if (phase == TouchPhase::Down) {
         mPowerMenu.pressedAction = hitAction();
         mDirty = true;
@@ -2085,7 +2211,7 @@ bool WlCairoWindow::handlePowerMenuTouch(TouchPhase phase, float lx, float ly) {
 
 void WlCairoWindow::paintToastOverlay(cairo_t *cr) {
     if (mToast.text.empty()) return;
-    cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, 19.0);
     cairo_text_extents_t ext{};
     cairo_text_extents(cr, mToast.text.c_str(), &ext);
@@ -2155,6 +2281,17 @@ void WlCairoWindow::paintScene(cairo_t *cr, DomNode *root, bool flip180) {
 void WlCairoWindow::renderAndPresent(DomNode *root) {
     if (!mConfigured || !mSurface) return;
 
+    auto attachFrameCallback = [&]() {
+        if (!mFrameCallback && mSurface) {
+            mFrameCallback = wl_surface_frame(mSurface);
+            if (mFrameCallback) {
+                wl_callback_add_listener(mFrameCallback, &kFrameListener, this);
+                mFrameCallbackPending = true;
+            }
+        }
+        mLastPresentMs = monotonicMs();
+    };
+
     if (mGlRenderer && mGlRenderer->isReady()) {
         bool hasModal = mPowerMenu.active || mIme.active;
         std::string modalSig;
@@ -2168,6 +2305,7 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
                        ":" + std::to_string(mIme.voiceTranscribing ? 1 : 0) +
                        ":" + mIme.text + ":" + mIme.placeholder;
         }
+        attachFrameCallback();
         mGlRenderer->renderAndPresent(
             root,
             mStripMode,
@@ -2206,6 +2344,7 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
     cairo_destroy(cr);
     cairo_surface_flush(buf.cairoSurface);
 
+    attachFrameCallback();
     buf.busy = true;
     wl_surface_attach(mSurface, buf.buffer, 0, 0);
     wl_surface_damage_buffer(mSurface, 0, 0, mBufW, mBufH);

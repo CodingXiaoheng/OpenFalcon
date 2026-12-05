@@ -25,6 +25,7 @@ struct wl_seat;
 struct wl_pointer;
 struct wl_touch;
 struct wl_surface;
+struct wl_callback;
 struct xdg_wm_base;
 struct xdg_surface;
 struct xdg_toplevel;
@@ -47,7 +48,8 @@ struct ShmBuffer {
 enum class TouchPhase : uint8_t {
     Down = 0,
     Move = 1,
-    Up = 2
+    Up = 2,
+    Cancel = 3
 };
 
 enum class PowerAction : uint8_t {
@@ -83,7 +85,12 @@ public:
 
     int getDisplayFd() const;
     bool dispatchPending();
+    bool prepareRead();
+    bool finishRead(bool hasInput);
     void flush();
+    bool canPresentFrame(int64_t nowMs) const;
+    int64_t nextFrameWaitMs(int64_t nowMs) const;
+    void onSurfaceFrameDone();
 
     void setAppWorkspace(const std::string &workspaceDir);
     void setPreTouchCallback(PreTouchCallback cb) { mPreTouchCb = std::move(cb); }
@@ -190,6 +197,7 @@ private:
     struct wl_pointer *mPointer = nullptr;
     struct wl_touch *mTouch = nullptr;
     struct wl_surface *mSurface = nullptr;
+    struct wl_callback *mFrameCallback = nullptr;
     struct xdg_wm_base *mWmBase = nullptr;
     struct xdg_surface *mXdgSurface = nullptr;
     struct xdg_toplevel *mXdgToplevel = nullptr;
@@ -205,6 +213,8 @@ private:
 
     bool mConfigured = false;
     bool mDirty = true;
+    bool mFrameCallbackPending = false;
+    int64_t mLastPresentMs = 0;
     double mPointerX = 0.0;
     double mPointerY = 0.0;
     bool mPointerDown = false;

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <unistd.h>
 #include <unordered_map>
 
 namespace openfalcon {
@@ -126,7 +127,7 @@ TextMetrics measureTextBlock(const std::string &text, const ComputedStyle &st, f
     }
 
     if (cr) {
-        cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL,
+        cairo_select_font_face(cr, defaultUiFontFamily(), CAIRO_FONT_SLANT_NORMAL,
                                st.fontWeight >= 600 ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, st.fontSize);
     }
@@ -1260,6 +1261,42 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
 }
 
 } // namespace
+
+const char *defaultUiFontFamily() {
+    static std::string sEnvOverride;
+    static const char *sFamily = []() -> const char * {
+        if (const char *env = std::getenv("OPENFALCON_FONT_FAMILY")) {
+            if (*env) {
+                sEnvOverride = env;
+                return sEnvOverride.c_str();
+            }
+        }
+        struct FontCandidate {
+            const char *path;
+            const char *family;
+        };
+        static const FontCandidate kCandidates[] = {
+            {"/usr/share/fonts/youdao/NotoSansSC-Regular.otf", "Noto Sans SC"},
+            {"/usr/share/fonts/youdao/OPPOSans-R.ttf", "OPPOSans"},
+            {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", "WenQuanYi Micro Hei"},
+            {"/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", "WenQuanYi Micro Hei"},
+            {"/usr/share/fonts/wqy-microhei/wqy-microhei.ttc", "WenQuanYi Micro Hei"},
+            {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "Noto Sans CJK SC"},
+            {"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "Noto Sans CJK SC"},
+        };
+        for (const auto &c : kCandidates) {
+            if (access(c.path, R_OK) == 0) {
+                return c.family;
+            }
+        }
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        return "Noto Sans SC";
+#else
+        return "WenQuanYi Micro Hei";
+#endif
+    }();
+    return sFamily;
+}
 
 void computeFlexLayout(DomNode *root, float viewportW, float viewportH, cairo_t *measureCr) {
     if (!root) return;

@@ -1,0 +1,155 @@
+# Youdao Stock `libfalcon.so` & P5 Hardware Analysis Reference
+
+This document consolidates verified reverse-engineering and symbol analysis findings for Youdao Dictionary Pen P5 (`almond_platform`) stock `libfalcon.so` (greenui / JQuick / falcon runtime) and built-in MiniApps, so future OpenFalcon debugging and compatibility work can reuse these exact symbols, addresses, and behavioral contracts without repeating IDA Pro analysis.
+
+## 1. P5 Device & Display Geometry
+
+- **Platform / SKU**: `almond_platform` (Youdao Dictionary Pen P5, Rockchip RK3566, aarch64).
+- **Display & Weston**:
+  - Physical DSI panel mode (`/sys/class/drm/card0-DSI-1/modes`): `480x960`
+  - Weston config (`/etc/xdg/weston/weston.ini`): `name=DSI-1`, `transform=270`
+  - Stock `/etc/miniapp/resources/cfg.json`:
+    - `screen.width = 960`, `screen.height = 266`, `xoffset = 0`, `yoffset = 107`, `direction = 270`, `tp_direction = 270`, `tp_xoffset = 113`, `tp_yoffset = 0`
+    - Effective full Wayland surface: `960x480` with active strip centered at `yOffset = 107` (`107 + 266 + 107 = 480`).
+- **Touchscreen Input Device**:
+  - Kernel input node: `TPYD_sec_touchscreen` (`5-0020/input0`, `/dev/input/event5`, symlink `/dev/input/by-path/platform-fe5e0000.i2c-event`).
+  - Note: `/usr/lib/libydhal_devices.so` logs `there are 8 input devices / device TPYD_sec_touchscreen has evt type 3` when HAL device probing is triggered (e.g., via `YBrightnessModule::keepScreenOn()`).
+- **Fonts & Locale**:
+  - P5 `/usr/share/fonts/youdao/` ships `Noto Sans SC` (`NotoSansSC-Regular.otf`, `NotoSansSC-Bold.otf`), `OPPOSans`, `STXihei_CP.ttf`, plus Latin-only fonts (`Poppins`, `Nunito Sans`), and does **not** ship `WenQuanYi Micro Hei`.
+  - Without `LC_ALL=zh_CN.utf8`, fontconfig falls back to `Poppins` (causing Chinese tofu boxes) when requesting `WenQuanYi Micro Hei`; OpenFalcon selects `Noto Sans SC` via `defaultUiFontFamily()` and ensures `LC_ALL`/`LANG` default to `zh_CN.utf8` on stock targets.
+
+---
+
+## 2. Stock `libfalcon.so` Touch & Rendering Pipeline
+
+All addresses below are relative to the P5 stock `/usr/lib/libfalcon.so` (`7,606,624` bytes, IDA database `libfalcon.so.i64`).
+
+### 2.1 Wayland Input & Choreographer (`greenui::WLNativeWindow`)
+- `greenui::WLNativeWindow::init()` (`0x249fe0`) -> calls `JQuick::Looper::prepareMainLooper`, then `greenui::NativeWindow::init()` (`0x2d5080`).
+- `wl_touch` listener callbacks:
+  - `touch_handle_down` (`sub_24B520`, `0x24b520`): converts `wl_fixed_t` (`>> 8`), tracks active pointers in `greenui::_eventsOnGoing`, emits `MotionEvent` action `1` (`ACTION_DOWN`) for first pointer or `5` (`ACTION_POINTER_DOWN`) for additional pointers.
+  - `touch_handle_motion` (`sub_24AFB0`, `0x24afb0`): updates ongoing pointer coordinates and inserts into `_eventsOnMoving` **without** immediately dispatching.
+  - `touch_handle_frame` (`sub_24B240`, `0x24b240`): coalesces all `_eventsOnMoving` updates from a single hardware report into one `ACTION_MOVE` (`3`) `MotionEvent` passed to `WLNativeWindow::inputTouchEvent()`, then clears `_eventsOnMoving`.
+  - `touch_handle_up` (`sub_24B370`, `0x24b370`): removes pointer from `_eventsOnGoing` and emits `ACTION_UP` (`2`) when last pointer lifts or `ACTION_POINTER_UP` (`6`) otherwise.
+  - `touch_handle_cancel` (`sub_24AF00`, `0x24af00`): logs `touch_handle_cancel` and cancels active touch sequence (`ACTION_CANCEL` = `4`), never emitting `ACTION_UP` / click.
+- `greenui::WLNativeWindow::inputTouchEvent(const greenui::MotionEvent&)` (`0x24b100`): offsets by window origin, queues into vector, and schedules `doInputTouchEvent()` (`0x24ac80`) via `greenui::Choreographer::postCallback` (`0x268630`).
+- `greenui::Choreographer` (`0x268500`–`0x2687c0`): batches input callbacks (`0`), animations (`1`), and traversal/draw (`2`) per frame on `JQuick::Handler`.
+
+### 2.2 Window & Global Gesture Routing
+- `greenui::WindowManager::dispatchTouchEvent(greenui::MotionEvent)` (`0x2d2cc0`):
+  - Passes event through `greenui::GlobalGestureHelper::dispatchTouchEvent` (`0x2d41e0`), which runs detectors such as `LeftSwipeBackGesture` (`0x2d4830`), `TopSettingPanelGesture::onHandle` (`0x344720`), and `BottomSettingPanelGesture::onHandle` (`0x345400`).
+  - If a global gesture intercepts during `ACTION_UP`, action is converted to `ACTION_CANCEL` (`4`) before forwarding to the focused window.
+- `greenui::NWindow::dispatchTouchEvent(greenui::MotionEvent&)` (`0x507320`):
+  - Only dispatches `MOVE`/`UP`/`CANCEL` if an initial `DOWN` (`action == 1`) was accepted (`*(this + 29) = 1`). Clears gate on `UP` (`2`) or `CANCEL` (`4`).
+- `falcon::SettingPanel` (`0x3442b0`–`0x345400`): manages `top_panel` pull-to-show, pull-to-hide, fling, and touch dispatch (`0x344b00`).
+
+### 2.3 View / ViewGroup Hit-Testing & Click/Longpress Semantics
+- `greenui::ViewGroup::dispatchTouchEvent(greenui::MotionEvent&)` (`0x522060`):
+  - Traverses children in reverse paint order (topmost first).
+  - Checks `View::isVisible(child)` and `ViewGroup::isTransformedTouchPointInView` (`0x521c60`).
+  - Calls `ViewGroup::dispatchTransformedTouchEvent` (`0x521d60`); **if a non-interactive child returns `0` (not handled), traversal continues to siblings underneath!**
+  - Once a child returns `1` on `DOWN`, it becomes the sticky touch target (`*(this + 55)`), receiving subsequent `MOVE`/`UP`/`CANCEL` unless parent `onInterceptTouchEvent` steals the stream and sends `ACTION_CANCEL` (`4`) to the child.
+- `greenui::View::onTouchEvent(greenui::MotionEvent&)` (`0x51e2f0`):
+  - Returns `0` immediately if neither `isClickable()` (`0x51cb80`) nor `isLongClickable()` (`0x51cd10`).
+  - On `ACTION_DOWN` (`1`): sets pressed flag `0x800`, calls `setActivated(true)`, schedules long-click message at **`800ms`** delay (`JQuick::Handler::sendMessageDelayed(..., 800, -1)`).
+  - On `ACTION_MOVE` (`3`): calls `View::pointInView(x, y, 8.0f)` (8px slop margin outside view bounds); if outside, clears `0x800` and cancels long-click timer.
+  - On `ACTION_UP` (`2`): only calls `performClick` if `0x800` flag is still set and long-click did not already consume it; removes long-click message and clears `0x800`.
+  - On `ACTION_CANCEL` (`4`): clears `0x800`, removes long-click message, never clicks.
+- Event handlers (`0x468430`, `0x46c090`, `0x46c1e0`):
+  - `JQuick::Component::onAddEvent` registers `click`, `longpress` (`LongClickHandler::onLongClick` fires `"longpress"` and returns `1`), `touchstart`/`touchmove`/`touchend`/`touchcancel`, `keydown`/`keyup`.
+
+### 2.4 Scrolling, Velocity, Fling & Carousel (`ScrollView`, `SplineOverScroller`, `VelocityTracker`, `SliderView`)
+- `greenui::VelocityTracker` (`0x51bd30`–`0x51bda0`):
+  - 20-sample circular buffer storing `(x, y, eventTimeNs)`.
+  - `computeCurrentVelocity(1000, 8000.0f)` fits polynomial over samples within the last `100,000,000 ns` (`100ms`), clamped to `±8000 px/s`.
+- `greenui::ScrollView` (`0x50fef0`–`0x512070`):
+  - `onInterceptTouchEvent` (`0x5112a0`):
+    - Returns `0` if cannot scroll along its axis (`canScrollVertically` / `canScrollHorizontally`).
+    - On `ACTION_DOWN` (`1`): checks `!Scroller::isFinished()`. **If a fling animation was active**, aborts animation and returns `true` (`mIsBeingDragged = 1`) so the tap stops the scroll cleanly without triggering child `click`!
+    - On `ACTION_MOVE` (`3`): steals gesture only when displacement along scroll axis exceeds `touchSlop` AND dominates perpendicular axis (`v_main > v_cross`). Sends `requestDisallowInterceptTouchEvent(1)` to parents.
+  - `onTouchEvent` (`0x511630`):
+    - On `ACTION_UP` (`2`): calls `VelocityTracker::computeCurrentVelocity(1000, 8000.0f)`. If `|velocity| > 50.0f`, calls `ScrollView::fling(-v)`.
+- `greenui::SplineOverScroller` (`0x5129e0`–`0x513400`):
+  - Uses Android spline deceleration curve (`flt_755010` 100-entry LUT, `scroller_getSplineDeceleration` `log(|v| * 0.35 / 778.353)`, duration `exp(decel / 1.3582) * 1000`, distance `exp(decel * 1.73627) * 778.353`).
+- `greenui::SliderView` (`0x513b90`–`0x515fd0`) & `WXSlider` (`0x481c60`–`0x4841b0`):
+  - Directional axis locking in `onInterceptTouchEvent` (`0x5155b0`) and `onTouchEvent` (`0x5158f0`) based on orientation flag `*(this + 698)` (`vertical`).
+  - `dragFling` (`0x5152f0`): uses `VelocityTracker` (`50.0f` threshold) and start-vs-end position (`lastX`/`lastY` vs `initialX`/`initialY`) to decide whether to advance/retreat page or snap back via `scrollToItem`.
+
+### 2.5 Seekbar (`JQuick::WXExternalSlider` & `greenui::ExternalSlider`)
+- Registered tag: `"seekbar"` in `JQuick::init_runtime` (`0x450b90`), implemented by `JQuick::WXExternalSlider` (`0x46fbe0`–`0x471550`).
+- Child view hierarchy inside `ExternalSlider` (`0x50cfc0`):
+  1. `ExternalSliderBar` (`0x50ce00`, `onTouchEvent` returns `0`).
+  2. `ExternalSliderHandle` (`0x50cf60`, `onTouchEvent` at `0x50dc30`).
+- Supported properties (`WXExternalSlider::setProperty`, `0x4705b0`):
+  - `min`, `max`, `step`, `value`, `lvalue`, `disabled`
+  - `backgroundColor` (inactive track color), `activeColor`, `disabledColor`
+  - `trackSize`, `handleSize`, `handleColor`, `handleInnerColor`
+  - `changingInterval` (ms throttle for `changing` events), `range` (bool), `borderRadius`
+- `ExternalSliderHandle::onTouchEvent` (`0x50dc30`):
+  - Returns `0` immediately if `disabled` (`*(v3 + 496)`).
+  - `ACTION_DOWN` (`1`): records initial X, returns `1` (does **not** immediately jump/fire `changing`).
+  - `ACTION_MOVE` (`3`): requires `|x - downX| > 8` before setting dragging flag; once dragging, maps X into `[0, width]` (accounting for `handleSize`), calls `calculateCurrentValue`, and calls `requestDisallowInterceptTouchEvent(1)` on parent so ancestor scrollers do not steal horizontal drags.
+  - `ACTION_UP` (`2`): updates value and invokes `ExternalSlider::onChange()`.
+- Event payloads (`SliderChangeHandler::change` `0x470c20` & `SliderChangingHandler::changing` `0x471550`):
+  - Both `"change"` and `"changing"` populate top-level `value`, `lvalue`, and nested `detail: { value, lvalue }`.
+
+---
+
+## 3. Built-in P5 Apps Touch/Layout Notes
+
+### 3.1 Pull-Down Control Bar (`top_panel`, `8080222501178405`)
+- Structure around both Volume and Brightness sliders (`div.seekbar-container`):
+  ```xml
+  <div class="seekbar-container" :style="seekbarStyle">
+    <img class="seekbar-bg" :style="seekbarBgStyle" />
+    <seekbar class="seekbar-item"
+             backgroundColor="rgba(255, 255, 255, 0.0)"
+             activeColor="rgba(255, 255, 255, 0.0)"
+             handleSize="0"
+             trackSize="97px"
+             :value="volumeValue"
+             @changing="volumeChanging"
+             @change="volumeChanging" />
+    <div class="seekbar-mask" :style="volumeStyle" />
+    <img class="seekbar-icon" :style="volumeIconStyle" :src="volumeIcon" />
+  </div>
+  ```
+- **Critical implication**: `seekbar-mask` (dark `#171930` right-anchored overlay whose width shrinks as value increases) and `seekbar-icon` sit **above** `<seekbar>` in paint order. Neither has click/touch handlers. Hit-testing MUST pass through non-interactive overlays so touches land on `<seekbar>`.
+- Also, `<seekbar>` uses `backgroundColor="rgba(255, 255, 255, 0.0)"`, `activeColor="rgba(255, 255, 255, 0.0)"`, and `handleSize="0"` so it is invisible and lets `seekbar-bg` + `seekbar-mask` provide the custom UI.
+
+### 3.2 Stock Home (`8080222437664451`)
+- Uses a vertical `<slider class="slider-outer">` switching between Page 0 (main cards) and Page 1 (app grid).
+- Each page contains a `HorizontalScroller` (`<scroller scrollDirection="horizontal">`) with `scrollstart` / `scrollend` listeners and cards/icons with `@click` and `@longpress`.
+
+---
+
+## 4. Stock Hardware JSAPI Symbols (`libjsapi_export.so`)
+
+- `YDALBASEAPI::YSingleton<YDALAPI::YBrightnessModule>::instance()`:
+  `_ZN11YDALBASEAPI10YSingletonIN7YDALAPI17YBrightnessModuleEE8instanceEv`
+- `YDALAPI::YBrightnessModule::keepScreenOn()`:
+  `_ZN7YDALAPI17YBrightnessModule12keepScreenOnEv`
+  (Calls into `libydhal_devices.so` input probing; throttle calls to avoid excessive `/dev/input` scans on every touch event.)
+- `YDALBASEAPI::YSingleton<YDALAPI::YButtonEventModule>::instance()`:
+  `_ZN11YDALBASEAPI10YSingletonIN7YDALAPI18YButtonEventModuleEE8instanceEv`
+
+---
+
+## 5. Repeatable Build, IDA & P5 Testing Workflows
+
+### 5.1 IDA Pro 9.3 Headless Decompilation (Read-Only `.i64`)
+Always call `idaapi.set_database_flag(idaapi.DBFL_KILL)` in headless scripts so `.i64` files are not modified:
+```bash
+/home/xiaoheng/ida-pro-9.3/idat -A -S"/path/to/script.py /tmp/out.txt" /path/to/libfalcon.so.i64
+```
+
+### 5.2 Build & Deploy `libfalcon.so` to P5 `/tmp/openfalcon_test`
+```bash
+# Build P5 stock target + host target
+make -C openfalcon p5-stock
+make -C openfalcon
+
+# Push to connected P5 via ADB and restart miniapp
+adb push openfalcon/build/p5-stock/libfalcon.so /tmp/openfalcon_test/libfalcon.so
+adb shell "killall miniapp 2>/dev/null || true; sleep 1; sh -c '. /etc/profile; cd /oem/YoudaoDictPen/output && export LC_ALL=zh_CN.utf8 && export OPENFALCON_VUE_RUNTIME=/tmp/openfalcon_test/vue.runtime.common.prod.js && export LD_LIBRARY_PATH=/tmp/openfalcon_test:/oem/YoudaoDictPen/output/libs:\$LD_LIBRARY_PATH && setsid /usr/bin/miniapp </dev/null >/tmp/openfalcon_test.log 2>&1 &'"
+```

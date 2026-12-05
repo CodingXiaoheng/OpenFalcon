@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <dlfcn.h>
 #include <fstream>
 #include <sys/stat.h>
@@ -112,6 +113,10 @@ RuntimePlatformProfile detectPlatformProfile(bool stripModeFlag) {
 #if defined(OF_PLATFORM_YOUDAO_STOCK)
 
 bool StockPlatformAdapter::init(WlCairoWindow *window, NavigateBackFn onBackKey) {
+    // Ensure fontconfig/libc have zh_CN UTF-8 locale even when launched from a minimal adb/daemon env
+    setenv("LC_ALL", "zh_CN.utf8", 0);
+    setenv("LANG", "zh_CN.utf8", 0);
+
     g_stockWin = window;
     g_stockBackFn = std::move(onBackKey);
 
@@ -135,8 +140,15 @@ bool StockPlatformAdapter::init(WlCairoWindow *window, NavigateBackFn onBackKey)
     if (window) {
         window->setPreTouchCallback([](TouchPhase phase) -> bool {
             if (phase == TouchPhase::Down && g_getBrightnessInst && g_keepScreenOn) {
-                if (void *inst = g_getBrightnessInst()) {
-                    g_keepScreenOn(inst);
+                struct timespec ts{};
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                int64_t nowMs = static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+                static int64_t sLastKeepOnMs = 0;
+                if (sLastKeepOnMs == 0 || nowMs - sLastKeepOnMs >= 3000) {
+                    sLastKeepOnMs = nowMs;
+                    if (void *inst = g_getBrightnessInst()) {
+                        g_keepScreenOn(inst);
+                    }
                 }
             }
             return true;

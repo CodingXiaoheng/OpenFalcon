@@ -156,6 +156,7 @@ struct DomNode {
     float lastEmittedScrollX = -99999.0f;
     float lastEmittedScrollY = -99999.0f;
     bool hasEventClick = false;
+    bool hasEventLongPress = false;
     bool hasEventScroll = false;
     bool hasEventScrollStart = false;
     bool hasEventScrollEnd = false;
@@ -291,6 +292,8 @@ struct DomNode {
         return style.color;
     }
 };
+
+const char *defaultUiFontFamily();
 
 CssLength parseCssLength(const std::string &str);
 ColorRGBA parseCssColor(const std::string &str);
