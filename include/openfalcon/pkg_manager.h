@@ -18,6 +18,8 @@ struct MiniAppInfo {
     std::string version;
     std::string iconPath;
     std::string pkgDir;
+    std::string category;
+    std::vector<std::string> bootupAliases;
     bool showOnDesktop = true;
     bool isSystem = false;
     bool supportUninstall = true;
@@ -28,9 +30,13 @@ public:
     PackageManager();
     ~PackageManager();
 
+    void setReadOnlyStockMode(bool ro) { mReadOnlyStockMode = ro; }
+    bool isReadOnlyStockMode() const { return mReadOnlyStockMode; }
+
     void ensureDirectoriesAndRegistry(JSContext *parseCtx);
     std::vector<MiniAppInfo> listInstalledApps(JSContext *parseCtx, bool includeHidden = false);
     bool findApp(JSContext *parseCtx, const std::string &appId, MiniAppInfo &outInfo);
+    std::string resolveAppIdAlias(JSContext *parseCtx, const std::string &idOrAlias);
 
     bool installAmr(JSContext *parseCtx, const std::string &amrPath, std::string &outAppId, std::string &outErr);
     bool uninstallApp(JSContext *parseCtx, const std::string &appId, std::string &outErr);
@@ -40,6 +46,7 @@ public:
 private:
     bool readManifestFile(JSContext *ctx, const std::string &pkgDir, MiniAppInfo &outInfo);
     mutable std::recursive_mutex mMutex;
+    bool mReadOnlyStockMode = false;
 };
 
 class ControlSocketServer {

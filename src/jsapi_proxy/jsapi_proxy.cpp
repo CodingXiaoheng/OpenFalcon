@@ -14,6 +14,8 @@
 namespace {
 std::mutex g_cmod_mutex;
 std::map<std::string, JQuickCModuleLoaderFn> g_cmod_loaders;
+std::mutex g_plugin_cache_mutex;
+std::map<std::string, std::map<std::string, JQuickCModuleLoaderFn>> g_plugin_loader_cache;
 std::mutex g_lifecycle_mutex;
 std::vector<JQuick::AppLifecycleCallback> g_lifecycle_cbs;
 bool g_screen_flipped = false;
@@ -27,6 +29,10 @@ bool (*g_inject_key_func)(JQuick::KeyAction, KeyCode, int) = nullptr;
 std::string (*g_get_app_data_dir_func)(const std::string &) = nullptr;
 std::string (*g_exchange_appid_func)(const std::string &) = nullptr;
 std::string g_top_app;
+std::map<std::string, std::string> g_prev_app_map;
+std::string g_last_prev_app;
+std::map<std::string, std::string> g_curr_page_map;
+bool g_is_secondary_startup = false;
 
 std::mutex g_env_mutex;
 std::map<std::string, std::string> g_custom_env_str = {
@@ -203,7 +209,53 @@ std::string getTopApp() {
 
 void setTopApp(const std::string &appid) {
     std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    if (!g_top_app.empty() && g_top_app != appid) {
+        g_last_prev_app = g_top_app;
+        if (!appid.empty()) {
+            g_prev_app_map[appid] = g_top_app;
+        }
+    }
     g_top_app = appid;
+}
+
+std::string getPreviousAppId(const std::string &appid) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    auto it = g_prev_app_map.find(appid);
+    if (it != g_prev_app_map.end()) return it->second;
+    return g_last_prev_app;
+}
+
+void setPreviousAppId(const std::string &appid, const std::string &prevAppid) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_last_prev_app = prevAppid;
+    if (!appid.empty()) {
+        g_prev_app_map[appid] = prevAppid;
+    }
+}
+
+std::string getCurrentPageName(const std::string &appid) {
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    auto it = g_curr_page_map.find(appid);
+    if (it != g_curr_page_map.end()) return it->second;
+    if (!g_top_app.empty()) {
+        auto tit = g_curr_page_map.find(g_top_app);
+        if (tit != g_curr_page_map.end()) return tit->second;
+    }
+    return {};
+}
+
+void setCurrentPageName(const std::string &appid, const std::string &pageName) {
+    if (appid.empty()) return;
+    std::lock_guard<std::mutex> lk(g_app_ctrl_mutex);
+    g_curr_page_map[appid] = pageName;
+}
+
+void setIsSecondaryStartUp(bool val) {
+    g_is_secondary_startup = val;
+}
+
+bool isSecondaryStartUp() {
+    return g_is_secondary_startup;
 }
 
 bool injectKeyEvent(KeyAction action, KeyCode code, int flags) {
@@ -428,33 +480,77 @@ std::map<std::string, JQuickCModuleLoaderFn> snapshotCModuleLoaders() {
     return g_cmod_loaders;
 }
 
+void restoreCModuleLoaders(const std::map<std::string, JQuickCModuleLoaderFn> &loaders) {
+    std::lock_guard<std::mutex> lk(g_cmod_mutex);
+    for (const auto &kv : loaders) {
+        if (!kv.first.empty() && kv.second) {
+            g_cmod_loaders[kv.first] = kv.second;
+        }
+    }
+}
+
 void clearCModuleLoaders() {
     std::lock_guard<std::mutex> lk(g_cmod_mutex);
     g_cmod_loaders.clear();
 }
 
-bool loadNativeJsapiPlugin(const char *so_path) {
+static bool loadNativeJsapiPluginImpl(const char *so_path, int dl_flags, void **out_handle = nullptr) {
     if (!so_path) return false;
-    // Use RTLD_LOCAL so distinct apps bundling identically named plugins (e.g. libjsapi_bridge.so)
-    // do not clobber each other's symbols when resident concurrently.
-    void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
-    if (!handle) {
-        handle = dlopen(so_path, RTLD_NOW | RTLD_GLOBAL);
+    std::string key(so_path);
+    {
+        std::lock_guard<std::mutex> clk(g_plugin_cache_mutex);
+        auto cit = g_plugin_loader_cache.find(key);
+        if (cit != g_plugin_loader_cache.end()) {
+            restoreCModuleLoaders(cit->second);
+            if (out_handle) *out_handle = dlopen(so_path, RTLD_LAZY | RTLD_NOLOAD);
+            return true;
+        }
     }
+
+    auto before = snapshotCModuleLoaders();
+    void *handle = dlopen(so_path, dl_flags);
     if (!handle) {
         fprintf(stderr, "[OpenFalcon] dlopen(%s) failed: %s\n", so_path, dlerror());
         return false;
     }
+    if (out_handle) *out_handle = handle;
     using InitFn = void (*)(void);
+    auto init_core = reinterpret_cast<InitFn>(dlsym(handle, "custom_init_jsapi_core"));
     auto init_apis = reinterpret_cast<InitFn>(dlsym(handle, "custom_init_jsapis"));
     auto init_mods = reinterpret_cast<InitFn>(dlsym(handle, "custom_init_jsmodules"));
-    if (!init_apis && !init_mods) {
+    if (!init_core && !init_apis && !init_mods) {
         fprintf(stderr, "[OpenFalcon] %s exports neither custom_init_jsapis nor custom_init_jsmodules\n", so_path);
         return false;
     }
+    if (init_core) init_core();
     if (init_apis) init_apis();
     if (init_mods) init_mods();
+
+    auto after = snapshotCModuleLoaders();
+    std::map<std::string, JQuickCModuleLoaderFn> delta;
+    for (const auto &kv : after) {
+        auto bit = before.find(kv.first);
+        if (bit == before.end() || bit->second != kv.second) {
+            delta[kv.first] = kv.second;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> clk(g_plugin_cache_mutex);
+        g_plugin_loader_cache[key] = std::move(delta);
+    }
     return true;
+}
+
+bool loadNativeJsapiPlugin(const char *so_path) {
+    // Match stock JQuick::dynamic_load_jsapi (RTLD_LAZY | RTLD_LOCAL) so per-app C++ template
+    // symbols (e.g. RapidJSON / nlohmann) stay isolated within each plugin's own link map.
+    return loadNativeJsapiPluginImpl(so_path, RTLD_LAZY | RTLD_LOCAL);
+}
+
+bool loadSystemJsapiPlugin(const char *so_path, void **out_handle) {
+    // Keep libjsapi_export.so (and transitive libopencc.so) in RTLD_LOCAL so its older
+    // RapidJSON template instantiations never interpose over MiniApp C++ plugins!
+    return loadNativeJsapiPluginImpl(so_path, RTLD_LAZY | RTLD_LOCAL, out_handle);
 }
 
 } // namespace JQuick

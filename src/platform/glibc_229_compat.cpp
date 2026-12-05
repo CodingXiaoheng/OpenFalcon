@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT
+// Compatibility shims when cross-compiling with modern GCC/glibc headers
+// against Buildroot glibc <= 2.29 and libstdc++ <= 3.4.27 (e.g. Youdao P5).
+
+#if defined(OF_GLIBC_COMPAT_229)
+
+#include <cerrno>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <new>
+#include <pthread.h>
+#include <sys/stat.h>
+
+extern "C" {
+
+// AArch64 _STAT_VER_LINUX is 0 in glibc <= 2.32
+#ifndef _STAT_VER_LINUX
+#define _STAT_VER_LINUX 0
+#endif
+
+extern int __xstat(int ver, const char *path, struct stat *buf);
+extern int __fxstat(int ver, int fd, struct stat *buf);
+extern int __lxstat(int ver, const char *path, struct stat *buf);
+extern int __fxstatat(int ver, int dirfd, const char *path, struct stat *buf, int flags);
+extern int __xstat64(int ver, const char *path, struct stat64 *buf);
+extern int __fxstat64(int ver, int fd, struct stat64 *buf);
+extern int __lxstat64(int ver, const char *path, struct stat64 *buf);
+
+__attribute__((visibility("hidden"))) int stat(const char *path, struct stat *buf) noexcept {
+    return __xstat(_STAT_VER_LINUX, path, buf);
+}
+
+__attribute__((visibility("hidden"))) int fstat(int fd, struct stat *buf) noexcept {
+    return __fxstat(_STAT_VER_LINUX, fd, buf);
+}
+
+__attribute__((visibility("hidden"))) int lstat(const char *path, struct stat *buf) noexcept {
+    return __lxstat(_STAT_VER_LINUX, path, buf);
+}
+
+__attribute__((visibility("hidden"))) int fstatat(int dirfd, const char *path, struct stat *buf, int flags) noexcept {
+    return __fxstatat(_STAT_VER_LINUX, dirfd, path, buf, flags);
+}
+
+__attribute__((visibility("hidden"))) int stat64(const char *path, struct stat64 *buf) noexcept {
+    return __xstat64(_STAT_VER_LINUX, path, buf);
+}
+
+__attribute__((visibility("hidden"))) int fstat64(int fd, struct stat64 *buf) noexcept {
+    return __fxstat64(_STAT_VER_LINUX, fd, buf);
+}
+
+__attribute__((visibility("hidden"))) int lstat64(const char *path, struct stat64 *buf) noexcept {
+    return __lxstat64(_STAT_VER_LINUX, path, buf);
+}
+
+// Redirect C23 strto* / *scanf wrappers introduced in glibc 2.38 headers to glibc 2.17 base symbols
+extern long __real_strtol(const char *nptr, char **endptr, int base) __asm__("strtol");
+extern unsigned long __real_strtoul(const char *nptr, char **endptr, int base) __asm__("strtoul");
+extern long long __real_strtoll(const char *nptr, char **endptr, int base) __asm__("strtoll");
+extern unsigned long long __real_strtoull(const char *nptr, char **endptr, int base) __asm__("strtoull");
+extern int __real_vsscanf(const char *str, const char *fmt, va_list ap) __asm__("vsscanf");
+extern int __real_vfscanf(FILE *stream, const char *fmt, va_list ap) __asm__("vfscanf");
+
+__attribute__((visibility("hidden"))) long __isoc23_strtol(const char *nptr, char **endptr, int base) noexcept {
+    return __real_strtol(nptr, endptr, base);
+}
+
+__attribute__((visibility("hidden"))) unsigned long __isoc23_strtoul(const char *nptr, char **endptr, int base) noexcept {
+    return __real_strtoul(nptr, endptr, base);
+}
+
+__attribute__((visibility("hidden"))) long long __isoc23_strtoll(const char *nptr, char **endptr, int base) noexcept {
+    return __real_strtoll(nptr, endptr, base);
+}
+
+__attribute__((visibility("hidden"))) unsigned long long __isoc23_strtoull(const char *nptr, char **endptr, int base) noexcept {
+    return __real_strtoull(nptr, endptr, base);
+}
+
+__attribute__((visibility("hidden"))) int __isoc23_sscanf(const char *str, const char *fmt, ...) noexcept {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = __real_vsscanf(str, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+__attribute__((visibility("hidden"))) int __isoc23_fscanf(FILE *stream, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = __real_vfscanf(stream, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+// GCC 12+ <ext/atomicity.h> checks __libc_single_threaded (glibc 2.32+).
+// Keeping it 0 forces thread-safe atomic reference counting everywhere.
+__attribute__((visibility("hidden"))) char __libc_single_threaded = 0;
+
+// GCC 11+ std::condition_variable::wait_for calls pthread_cond_clockwait (glibc 2.30+).
+// Convert CLOCK_MONOTONIC deadlines into equivalent CLOCK_REALTIME deadlines for glibc <= 2.29.
+__attribute__((visibility("hidden"))) int pthread_cond_clockwait(
+    pthread_cond_t *cond,
+    pthread_mutex_t *mutex,
+    clockid_t clock_id,
+    const struct timespec *abstime) {
+    if (!abstime) return EINVAL;
+    if (clock_id == CLOCK_REALTIME) {
+        return pthread_cond_timedwait(cond, mutex, abstime);
+    }
+    struct timespec monoNow{};
+    struct timespec realNow{};
+    clock_gettime(clock_id, &monoNow);
+    clock_gettime(CLOCK_REALTIME, &realNow);
+
+    int64_t diffSec = static_cast<int64_t>(abstime->tv_sec) - static_cast<int64_t>(monoNow.tv_sec);
+    int64_t diffNsec = static_cast<int64_t>(abstime->tv_nsec) - static_cast<int64_t>(monoNow.tv_nsec);
+    if (diffNsec < 0) {
+        diffSec -= 1;
+        diffNsec += 1000000000LL;
+    }
+    if (diffSec < 0) {
+        return pthread_cond_timedwait(cond, mutex, &realNow);
+    }
+    struct timespec target{};
+    target.tv_sec = realNow.tv_sec + static_cast<time_t>(diffSec);
+    int64_t nsec = static_cast<int64_t>(realNow.tv_nsec) + diffNsec;
+    if (nsec >= 1000000000LL) {
+        target.tv_sec += 1;
+        nsec -= 1000000000LL;
+    }
+    target.tv_nsec = static_cast<long>(nsec);
+    return pthread_cond_timedwait(cond, mutex, &target);
+}
+
+} // extern "C"
+
+namespace std {
+
+__attribute__((visibility("hidden"), noreturn)) void __throw_bad_array_new_length() {
+    throw bad_array_new_length();
+}
+
+[[noreturn]] void __glibcxx_assert_fail(
+    const char *file, int line, const char *function, const char *condition) noexcept {
+    fprintf(stderr, "[libstdc++ assert] %s:%d (%s): %s\n",
+            file ? file : "?", line, function ? function : "?", condition ? condition : "?");
+    abort();
+}
+
+} // namespace std
+
+#endif // OF_GLIBC_COMPAT_229

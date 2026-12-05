@@ -151,11 +151,42 @@ JSValue js_of_cancel_timer(JSContext *ctx, JSValueConst, int, JSValueConst *argv
     return JS_UNDEFINED;
 }
 
+bool isModalShown(const DomNode *n) {
+    if (!n) return false;
+    auto checkAttr = [&](const char *k) {
+        auto it = n->attrs.find(k);
+        if (it == n->attrs.end()) return false;
+        const std::string &s = it->second;
+        return !s.empty() && s != "false" && s != "0";
+    };
+    return checkAttr("show") || checkAttr("visible");
+}
+
+void enforceModalStyle(const DomNode *n, ComputedStyle &st, float vw, float vh) {
+    if (!n || n->tag != "modal") return;
+    if (!isModalShown(n)) {
+        st.displayNone = true;
+    }
+    if (st.position == PositionType::Relative) {
+        st.position = PositionType::Fixed;
+        if (st.left.isAuto()) st.left = CssLength{UnitType::Px, 0.0f};
+        if (st.top.isAuto()) st.top = CssLength{UnitType::Px, 0.0f};
+        if (st.width.isAuto()) st.width = CssLength{UnitType::Px, vw};
+        if (st.height.isAuto()) st.height = CssLength{UnitType::Px, vh};
+    }
+    if (st.zIndex < 999) st.zIndex = 999;
+}
+
 JSValue js_of_create_node(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
     DomBridge *bridge = DomBridge::fromContext(ctx);
     if (!bridge) return JS_NewInt32(ctx, 0);
     const char *tag = JS_ToCString(ctx, argv[0]);
     int id = bridge->createNode(tag ? tag : "div");
+    if (DomNode *n = bridge->getNode(id)) {
+        float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : 800.0f;
+        float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : 254.0f;
+        enforceModalStyle(n, n->style, vw, vh);
+    }
     if (tag) JS_FreeCString(ctx, tag);
     return JS_NewInt32(ctx, id);
 }
@@ -249,6 +280,27 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
         std::string vs(v ? v : "");
         if (ks == "__resetLoadmore") {
             n->lastLoadmoreContentH = -1.0f;
+        } else if (n->tag == "slider" && ks == "index") {
+            if (vs.empty()) n->attrs.erase(ks);
+            else n->attrs[ks] = vs;
+            int idx = vs.empty() ? 0 : std::max(0, std::atoi(vs.c_str()));
+            n->pendingSliderIndex = idx;
+            if (n->layoutValid) {
+                if (n->isHorizontalScroller() && n->layout.w > 0.5f) {
+                    float maxX = std::max(0.0f, n->layout.contentW - n->layout.w);
+                    n->scrollX = std::clamp(idx * n->layout.w, 0.0f, maxX);
+                    n->scrollY = 0.0f;
+                    n->pendingSliderIndex = -1;
+                } else if (!n->isHorizontalScroller() && n->layout.h > 0.5f) {
+                    float maxY = std::max(0.0f, n->layout.contentH - n->layout.h);
+                    n->scrollY = std::clamp(idx * n->layout.h, 0.0f, maxY);
+                    n->scrollX = 0.0f;
+                    n->pendingSliderIndex = -1;
+                }
+            } else {
+                n->markLayoutDirty();
+            }
+            bridge->markWindowDirty();
         } else {
             auto existing = n->attrs.find(ks);
             bool unchanged = vs.empty() ? (existing == n->attrs.end())
@@ -267,16 +319,15 @@ JSValue js_of_set_attr(JSContext *ctx, JSValueConst, int, JSValueConst *argv) {
                     n->markLayoutDirty();
                 } else if (ks == "show" || ks == "visible") {
                     if (n->tag == "modal") {
-                        auto itShow = n->attrs.find("show");
-                        auto itVis = n->attrs.find("visible");
-                        bool hide = (itShow != n->attrs.end() && (itShow->second == "false" || itShow->second == "0")) ||
-                                    (itVis != n->attrs.end() && (itVis->second == "false" || itVis->second == "0"));
-                        n->style.displayNone = hide;
+                        n->style.displayNone = !isModalShown(n);
+                        float vw = bridge->window() ? static_cast<float>(bridge->window()->logicalWidth()) : 800.0f;
+                        float vh = bridge->window() ? static_cast<float>(bridge->window()->logicalHeight()) : 254.0f;
+                        enforceModalStyle(n, n->style, vw, vh);
                         n->markLayoutDirty();
                     }
                 } else if (ks == "value" || ks == "min" || ks == "max" || ks == "step" ||
                            ks == "placeholder" ||
-                           ks == "scrollDirection" || ks == "scroll-direction" ||
+                           ks == "scrollDirection" || ks == "scroll-direction" || ks == "vertical" ||
                            ks == "width" || ks == "height") {
                     n->invalidateTextCache();
                     n->markLayoutDirty();
@@ -367,20 +418,7 @@ JSValue js_of_apply_style_batch(JSContext *ctx, JSValueConst, int argc, JSValueC
         }
     }
     if (n->tag == "modal") {
-        auto itShow = n->attrs.find("show");
-        auto itVis = n->attrs.find("visible");
-        if ((itShow != n->attrs.end() && (itShow->second == "false" || itShow->second == "0")) ||
-            (itVis != n->attrs.end() && (itVis->second == "false" || itVis->second == "0"))) {
-            fresh.displayNone = true;
-        }
-        if (fresh.position == PositionType::Relative) {
-            fresh.position = PositionType::Fixed;
-            if (fresh.left.isAuto()) fresh.left = CssLength{UnitType::Px, 0.0f};
-            if (fresh.top.isAuto()) fresh.top = CssLength{UnitType::Px, 0.0f};
-            if (fresh.width.isAuto()) fresh.width = CssLength{UnitType::Px, vw};
-            if (fresh.height.isAuto()) fresh.height = CssLength{UnitType::Px, vh};
-        }
-        if (fresh.zIndex < 999) fresh.zIndex = 999;
+        enforceModalStyle(n, fresh, vw, vh);
     }
     n->style = fresh;
     n->markLayoutDirty();
@@ -809,7 +847,19 @@ JSValue js_of_exit_app(JSContext *ctx, JSValueConst, int, JSValueConst *) {
     return JS_UNDEFINED;
 }
 
-JSValue js_of_close_app(JSContext *ctx, JSValueConst, int, JSValueConst *) {
+JSValue js_of_close_app(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc > 0 && JS_IsString(argv[0])) {
+        const char *target = JS_ToCString(ctx, argv[0]);
+        std::string targetId = target ? target : "";
+        if (target) JS_FreeCString(ctx, target);
+        if (!targetId.empty()) {
+            DomBridge *bridge = DomBridge::fromContext(ctx);
+            if (!bridge || targetId != bridge->appId()) {
+                JQuick::closeAppForce(targetId, true);
+                return JS_UNDEFINED;
+            }
+        }
+    }
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__of_pending_close", JS_TRUE);
     JS_FreeValue(ctx, global);
@@ -1022,7 +1072,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     mWorkspaceDir = workspaceDir;
     mDataDir = dataDir;
     mIsForeground = true;
-    mDesignViewportWidth = 800.0f;
+    mDesignViewportWidth = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
     mSeekbarNodeId = 0;
     mScrollStartedEmitted = false;
     mCancelledTimers.clear();
@@ -1032,10 +1082,35 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     mkdirsRecursive(dataDir);
     loadKvStore(ctx, dataDir + "/kv_storage.json");
 
+    int scrW = mWindow ? mWindow->logicalWidth() : 800;
+    int scrH = mWindow ? mWindow->logicalHeight() : 254;
+    std::string platId = "x3s_platform";
+    JQuick::getEnv(platId);
+    std::string devModel = "Youdao Dictionary Pen X3S";
+    JQuick::getCustomEnvString("deviceModel", devModel);
+
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "$appid", JS_NewString(ctx, appId.c_str()));
     JS_SetPropertyStr(ctx, global, "$workspace", JS_NewString(ctx, workspaceDir.c_str()));
     JS_SetPropertyStr(ctx, global, "$dataDir", JS_NewString(ctx, dataDir.c_str()));
+    JS_SetPropertyStr(ctx, global, "__of_screenWidth", JS_NewInt32(ctx, scrW));
+    JS_SetPropertyStr(ctx, global, "__of_screenHeight", JS_NewInt32(ctx, scrH));
+    JS_SetPropertyStr(ctx, global, "__of_platform", JS_NewString(ctx, platId.c_str()));
+    JS_SetPropertyStr(ctx, global, "__of_deviceModel", JS_NewString(ctx, devModel.c_str()));
+
+    std::string customEnvJson;
+    for (const char *envPath : {"/userdisk/miniapp/resources/env.json", "/etc/miniapp/resources/env.json"}) {
+        std::ifstream eifs(envPath, std::ios::binary);
+        if (eifs.is_open()) {
+            std::ostringstream eoss;
+            eoss << eifs.rdbuf();
+            if (!eoss.str().empty()) {
+                customEnvJson = eoss.str();
+                break;
+            }
+        }
+    }
+    JS_SetPropertyStr(ctx, global, "__of_customEnvJson", JS_NewString(ctx, customEnvJson.c_str()));
 
     auto regFn = [&](const char *name, JSCFunction *fn, int nargs) {
         JS_SetPropertyStr(ctx, global, name, JS_NewCFunction(ctx, fn, name, nargs));
@@ -1069,7 +1144,7 @@ void DomBridge::attachContext(JSContext *ctx, const std::string &vueRuntimeJs,
     regFn("__of_require_jsapi", js_of_require_jsapi, 1);
     regFn("__of_launch_app", js_of_launch_app, 2);
     regFn("__of_exit_app", js_of_exit_app, 0);
-    regFn("__of_close_app", js_of_close_app, 0);
+    regFn("__of_close_app", js_of_close_app, 1);
     JS_FreeValue(ctx, global);
 
     auto evalChecked = [&](const char *src, size_t len, const char *fname) {
@@ -1200,6 +1275,11 @@ bool DomBridge::applyCachedStyle(int nodeId, const std::string &cacheKey) {
             fresh.maxLines = std::max(0, std::atoi(itLines->second.c_str()));
         }
     }
+    if (n->tag == "modal") {
+        float vw = mWindow ? static_cast<float>(mWindow->logicalWidth()) : 800.0f;
+        float vh = mWindow ? static_cast<float>(mWindow->logicalHeight()) : 254.0f;
+        enforceModalStyle(n, fresh, vw, vh);
+    }
     n->style = fresh;
     n->markLayoutDirty();
     markWindowDirty();
@@ -1221,7 +1301,64 @@ void DomBridge::ensureLayout() {
                       mWindow->getMeasureContext());
 }
 
-DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, float offsetY) {
+namespace {
+
+struct HitStackingLayer {
+    DomNode *node;
+    float parentOffX;
+    float parentOffY;
+    int order;
+};
+
+void collectHitStackingLayers(DomNode *container,
+                              float px,
+                              float py,
+                              float childOffX,
+                              float childOffY,
+                              bool onlyFixed,
+                              int &orderCounter,
+                              std::vector<HitStackingLayer> &posLayers,
+                              std::vector<HitStackingLayer> &negLayers) {
+    for (DomNode *ch : container->children) {
+        if (!ch || ch->style.displayNone || ch->style.pointerEventsNone ||
+            ch->tag == "#comment" || ch->tag == "#text") {
+            continue;
+        }
+        if (ch->style.opacity <= 0.002f && !ch->hasEventClick && !ch->hasEventTouch) {
+            continue;
+        }
+        if (ch->style.zIndex != 0) {
+            if (onlyFixed && ch->style.position != PositionType::Fixed && !ch->hasFixedDescendant) {
+                continue;
+            }
+            HitStackingLayer item{ch, childOffX, childOffY, orderCounter++};
+            if (ch->style.zIndex > 0) posLayers.push_back(item);
+            else negLayers.push_back(item);
+            continue; // Nested stacking context handles its own descendants
+        }
+        if (ch->minSubtreeZ == 0 && ch->maxSubtreeZ == 0) {
+            continue;
+        }
+        float cnx = (ch->style.position == PositionType::Fixed) ? ch->layout.x : (childOffX + ch->layout.x);
+        float cny = (ch->style.position == PositionType::Fixed) ? ch->layout.y : (childOffY + ch->layout.y);
+        bool nextOnlyFixed = (ch->style.position == PositionType::Fixed) ? false : onlyFixed;
+        if (ch->style.overflowHidden || ch->isScrollable()) {
+            bool insideCh = (px >= cnx && px <= cnx + ch->layout.w &&
+                             py >= cny && py <= cny + ch->layout.h);
+            if (!insideCh) {
+                if (!ch->hasFixedDescendant) continue;
+                nextOnlyFixed = true;
+            }
+        }
+        float subOffX = cnx - (ch->isScrollable() ? ch->scrollX : 0.0f);
+        float subOffY = cny - (ch->isScrollable() ? ch->scrollY : 0.0f);
+        collectHitStackingLayers(ch, px, py, subOffX, subOffY, nextOnlyFixed,
+                                 orderCounter, posLayers, negLayers);
+    }
+}
+
+DomNode *hitTestImpl(DomNode *node, float px, float py, float offsetX, float offsetY,
+                     bool isStackingRoot, bool onlyFixed) {
     if (!node || node->style.displayNone || node->style.pointerEventsNone ||
         node->tag == "#comment" || node->tag == "#text") {
         return nullptr;
@@ -1229,8 +1366,16 @@ DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, fl
     if (node->style.opacity <= 0.002f && !node->hasEventClick && !node->hasEventTouch) {
         return nullptr;
     }
-    float nx = (node->style.position == PositionType::Fixed) ? node->layout.x : (offsetX + node->layout.x);
-    float ny = (node->style.position == PositionType::Fixed) ? node->layout.y : (offsetY + node->layout.y);
+    const bool selfIsFixed = (node->style.position == PositionType::Fixed);
+    if (onlyFixed && !selfIsFixed && !node->hasFixedDescendant) {
+        return nullptr;
+    }
+    if (selfIsFixed) {
+        onlyFixed = false;
+    }
+
+    float nx = selfIsFixed ? node->layout.x : (offsetX + node->layout.x);
+    float ny = selfIsFixed ? node->layout.y : (offsetY + node->layout.y);
 
     if (!node->hasFixedDescendant && node->layoutValid) {
         if (px < nx + node->visualMinX || px > nx + node->visualMaxX ||
@@ -1241,38 +1386,73 @@ DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, fl
 
     float nw = node->layout.w;
     float nh = node->layout.h;
-
-    bool insideSelf = (px >= nx && px <= nx + nw && py >= ny && py <= ny + nh);
+    bool insideSelf = !onlyFixed && (px >= nx && px <= nx + nw && py >= ny && py <= ny + nh);
     if ((node->style.overflowHidden || node->isScrollable()) && !insideSelf) {
-        return nullptr;
+        if (!node->hasFixedDescendant) {
+            return nullptr;
+        }
+        onlyFixed = true;
     }
 
     float childOffX = nx - (node->isScrollable() ? node->scrollX : 0.0f);
     float childOffY = ny - (node->isScrollable() ? node->scrollY : 0.0f);
 
-    bool hasNonZeroZ = false;
-    for (DomNode *ch : node->children) {
-        if (ch && ch->style.zIndex != 0) {
-            hasNonZeroZ = true;
-            break;
+    if (isStackingRoot && (node->minSubtreeZ < 0 || node->maxSubtreeZ > 0)) {
+        std::vector<HitStackingLayer> posLayers;
+        std::vector<HitStackingLayer> negLayers;
+        int orderCounter = 0;
+        collectHitStackingLayers(node, px, py, childOffX, childOffY, onlyFixed,
+                                 orderCounter, posLayers, negLayers);
+
+        auto cmpLayer = [](const HitStackingLayer &a, const HitStackingLayer &b) {
+            if (a.node->style.zIndex != b.node->style.zIndex) {
+                return a.node->style.zIndex < b.node->style.zIndex;
+            }
+            return a.order < b.order;
+        };
+
+        if (!posLayers.empty()) {
+            std::sort(posLayers.begin(), posLayers.end(), cmpLayer);
+            for (auto it = posLayers.rbegin(); it != posLayers.rend(); ++it) {
+                DomNode *hit = hitTestImpl(it->node, px, py, it->parentOffX, it->parentOffY,
+                                           /*isStackingRoot=*/true, onlyFixed);
+                if (hit) return hit;
+            }
         }
-    }
-    if (hasNonZeroZ) {
-        std::vector<DomNode *> ordered = node->children;
-        std::stable_sort(ordered.begin(), ordered.end(), [](const DomNode *a, const DomNode *b) {
-            return (a ? a->style.zIndex : 0) < (b ? b->style.zIndex : 0);
-        });
-        for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) {
-            DomNode *hit = hitTest(*it, px, py, childOffX, childOffY);
-            if (hit) return hit;
-        }
-    } else {
+
         for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
-            DomNode *hit = hitTest(*it, px, py, childOffX, childOffY);
+            DomNode *ch = *it;
+            if (!ch || ch->style.zIndex != 0) continue;
+            DomNode *hit = hitTestImpl(ch, px, py, childOffX, childOffY,
+                                       /*isStackingRoot=*/false, onlyFixed);
             if (hit) return hit;
         }
+
+        if (!negLayers.empty()) {
+            std::sort(negLayers.begin(), negLayers.end(), cmpLayer);
+            for (auto it = negLayers.rbegin(); it != negLayers.rend(); ++it) {
+                DomNode *hit = hitTestImpl(it->node, px, py, it->parentOffX, it->parentOffY,
+                                           /*isStackingRoot=*/true, onlyFixed);
+                if (hit) return hit;
+            }
+        }
+        return insideSelf ? node : nullptr;
+    }
+
+    for (auto it = node->children.rbegin(); it != node->children.rend(); ++it) {
+        DomNode *ch = *it;
+        if (!ch || (!isStackingRoot && ch->style.zIndex != 0)) continue;
+        DomNode *hit = hitTestImpl(ch, px, py, childOffX, childOffY,
+                                   /*isStackingRoot=*/false, onlyFixed);
+        if (hit) return hit;
     }
     return insideSelf ? node : nullptr;
+}
+
+} // namespace
+
+DomNode *DomBridge::hitTest(DomNode *node, float px, float py, float offsetX, float offsetY) {
+    return hitTestImpl(node, px, py, offsetX, offsetY, /*isStackingRoot=*/true, /*onlyFixed=*/false);
 }
 
 DomNode *DomBridge::findScrollableAncestor(DomNode *node) {
@@ -1591,6 +1771,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
         }
         DomNode *sc = findScrollableAncestor(hit);
         mScrollNodeId = sc ? sc->id : 0;
+        mScrollStartOffset = sc ? (sc->isHorizontalScroller() ? sc->scrollX : sc->scrollY) : 0.0f;
         if (mDownNodeId > 0 && mDownHasTouchListener) {
             emitDomEvent(mDownNodeId, "touchstart", lx, ly, true);
         }
@@ -1618,6 +1799,17 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
             DomNode *dirSc = nullptr;
             for (DomNode *cur = startHit; cur; cur = cur->parent) {
                 if (!cur->isScrollable()) continue;
+                if (cur->isSliderCarousel()) {
+                    if (horizGesture && cur->isHorizontalScroller() && cur->layout.contentW > cur->layout.w + 1.0f) {
+                        dirSc = cur;
+                        break;
+                    }
+                    if (!horizGesture && !cur->isHorizontalScroller() && cur->layout.contentH > cur->layout.h + 1.0f) {
+                        dirSc = cur;
+                        break;
+                    }
+                    continue;
+                }
                 if (horizGesture && cur->layout.contentW > cur->layout.w + 1.0f) {
                     dirSc = cur;
                     break;
@@ -1629,6 +1821,7 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
             }
             if (dirSc) {
                 mScrollNodeId = dirSc->id;
+                mScrollStartOffset = dirSc->isHorizontalScroller() ? dirSc->scrollX : dirSc->scrollY;
             }
         }
         if (mDragging && mScrollNodeId > 0) {
@@ -1638,6 +1831,10 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
                 float maxX = std::max(0.0f, sc->layout.contentW - sc->layout.w);
                 float nextY = std::clamp(sc->scrollY - dy, 0.0f, maxY);
                 float nextX = std::clamp(sc->scrollX - dx, 0.0f, maxX);
+                if (sc->isSliderCarousel()) {
+                    if (sc->isHorizontalScroller()) nextY = 0.0f;
+                    else nextX = 0.0f;
+                }
                 if (std::fabs(nextY - sc->scrollY) > 0.01f || std::fabs(nextX - sc->scrollX) > 0.01f) {
                     if (!mScrollStartedEmitted && sc->hasEventScrollStart) {
                         mScrollStartedEmitted = true;
@@ -1682,6 +1879,47 @@ void DomBridge::onTouch(TouchPhase phase, float lx, float ly) {
             return;
         }
         flushPreRenderEvents(true);
+        if (mDragging && mScrollNodeId > 0) {
+            if (DomNode *sc = getNode(mScrollNodeId); sc && sc->isSliderCarousel()) {
+                bool horiz = sc->isHorizontalScroller();
+                float pageSize = horiz ? sc->layout.w : sc->layout.h;
+                float contentSize = horiz ? sc->layout.contentW : sc->layout.contentH;
+                if (pageSize > 1.0f) {
+                    int pageCount = std::max(1, static_cast<int>(std::round(contentSize / pageSize)));
+                    int prevIdx = std::clamp(static_cast<int>(std::round(mScrollStartOffset / pageSize)),
+                                             0, pageCount - 1);
+                    float curPos = horiz ? sc->scrollX : sc->scrollY;
+                    float delta = curPos - mScrollStartOffset;
+                    int targetIdx = prevIdx;
+                    if (std::fabs(delta) > pageSize * 0.15f) {
+                        targetIdx = std::clamp(prevIdx + (delta > 0.0f ? 1 : -1), 0, pageCount - 1);
+                    } else {
+                        targetIdx = std::clamp(static_cast<int>(std::round(curPos / pageSize)),
+                                               0, pageCount - 1);
+                    }
+                    float maxPos = std::max(0.0f, contentSize - pageSize);
+                    float targetPos = std::clamp(targetIdx * pageSize, 0.0f, maxPos);
+                    if (horiz) {
+                        sc->scrollX = targetPos;
+                        sc->scrollY = 0.0f;
+                    } else {
+                        sc->scrollY = targetPos;
+                        sc->scrollX = 0.0f;
+                    }
+                    sc->attrs["index"] = std::to_string(targetIdx);
+                    markWindowDirty();
+                    if (targetIdx != prevIdx && sc->hasEventInput) {
+                        int sid = sc->id;
+                        JSValue extra = JS_NewObject(mCtx);
+                        JS_SetPropertyStr(mCtx, extra, "index", JS_NewInt32(mCtx, targetIdx));
+                        JSValue det = JS_NewObject(mCtx);
+                        JS_SetPropertyStr(mCtx, det, "index", JS_NewInt32(mCtx, targetIdx));
+                        JS_SetPropertyStr(mCtx, extra, "detail", det);
+                        emitDomEvent(sid, "change", lx, ly, false, extra);
+                    }
+                }
+            }
+        }
         if (mScrollStartedEmitted && mScrollNodeId > 0) {
             if (DomNode *sc = getNode(mScrollNodeId)) {
                 if (sc->hasEventScrollEnd) {

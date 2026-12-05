@@ -519,9 +519,28 @@ void applyStyleProp(ComputedStyle &st, const std::string &rawKey, const std::str
         float br = parseCssLengthScaled(val, pxScale).resolve(0, vw, vh);
         if (!std::isnan(br)) st.borderRadius = std::max(0.0f, br);
     } else if (key == "backgroundColor" || key == "background" || key == "backgroundImage") {
-        ColorRGBA c = parseCssColor(val);
-        if (c.isVisible() || toLowerCopy(val) == "transparent") {
-            st.backgroundColor = c;
+        std::string lv = toLowerCopy(val);
+        size_t urlPos = lv.find("url(");
+        if (urlPos != std::string::npos) {
+            size_t start = urlPos + 4;
+            size_t end = val.find(')', start);
+            std::string u = (end != std::string::npos) ? val.substr(start, end - start) : val.substr(start);
+            u = trimStr(u);
+            if (u.size() >= 2 &&
+                ((u.front() == '"' && u.back() == '"') || (u.front() == '\'' && u.back() == '\''))) {
+                u = trimStr(u.substr(1, u.size() - 2));
+            }
+            st.backgroundImage = u;
+        } else if (key == "backgroundImage" && (lv == "none" || lv.empty())) {
+            st.backgroundImage.clear();
+        } else {
+            ColorRGBA c = parseCssColor(val);
+            if (c.isVisible() || lv == "transparent") {
+                st.backgroundColor = c;
+            }
+            if (key == "background" && (lv == "none" || lv == "transparent")) {
+                st.backgroundImage.clear();
+            }
         }
     } else if (key == "color") {
         ColorRGBA c = parseCssColor(val);
@@ -872,6 +891,7 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         node->layout.contentH = 0.0f;
         node->hasFixedDescendant = false;
         node->hasImageDescendant = false;
+        node->minSubtreeZ = node->maxSubtreeZ = 0;
         node->visualMinX = node->visualMinY = node->visualMaxX = node->visualMaxY = 0.0f;
         node->lastLayoutW = w;
         node->lastLayoutH = h;
@@ -905,6 +925,7 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
             ch->layout = LayoutBox{};
             ch->hasFixedDescendant = false;
             ch->hasImageDescendant = false;
+            ch->minSubtreeZ = ch->maxSubtreeZ = 0;
             ch->visualMinX = ch->visualMinY = ch->visualMaxX = ch->visualMaxY = 0.0f;
             ch->subtreeLayoutDirty = false;
             continue;
@@ -913,11 +934,13 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
             ch->layout = LayoutBox{};
             ch->hasFixedDescendant = false;
             ch->hasImageDescendant = false;
+            ch->minSubtreeZ = ch->maxSubtreeZ = 0;
             ch->visualMinX = ch->visualMinY = ch->visualMaxX = ch->visualMaxY = 0.0f;
             ch->subtreeLayoutDirty = false;
             continue;
         }
-        if (ch->style.position == PositionType::Absolute || ch->style.position == PositionType::Fixed) {
+        if (ch->style.position == PositionType::Absolute || ch->style.position == PositionType::Fixed ||
+            ch->tag == "indicator") {
             absChildren.push_back(ch);
             continue;
         }
@@ -957,13 +980,15 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         }
 
         if (isRow) {
-            item.baseMain = !std::isnan(basis) ? basis : (!std::isnan(cw) ? cw : intrW);
+            float defMain = (node->isSliderCarousel() && innerW > 0.0f) ? innerW : intrW;
+            item.baseMain = !std::isnan(basis) ? basis : (!std::isnan(cw) ? cw : defMain);
             item.baseMain = clampDim(item.baseMain, cs.minWidth, cs.maxWidth, innerW, vw, vh);
             item.crossIsAuto = std::isnan(chH);
             item.autoCross = !std::isnan(chH) ? chH : intrH;
             item.autoCross = clampDim(item.autoCross, cs.minHeight, cs.maxHeight, innerH, vw, vh);
         } else {
-            item.baseMain = !std::isnan(basis) ? basis : (!std::isnan(chH) ? chH : intrH);
+            float defMain = (node->isSliderCarousel() && innerH > 0.0f) ? innerH : intrH;
+            item.baseMain = !std::isnan(basis) ? basis : (!std::isnan(chH) ? chH : defMain);
             item.baseMain = clampDim(item.baseMain, cs.minHeight, cs.maxHeight, innerH, vw, vh);
             item.crossIsAuto = std::isnan(cw);
             item.autoCross = !std::isnan(cw) ? cw : intrW;
@@ -1169,9 +1194,33 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
     node->layout.contentW = std::max(w, maxRight + padR);
     node->layout.contentH = std::max(h, maxBottom + padB);
 
+    if (node->isSliderCarousel()) {
+        if (node->isHorizontalScroller() && node->layout.w > 0.5f) {
+            float maxX = std::max(0.0f, node->layout.contentW - node->layout.w);
+            if (node->pendingSliderIndex >= 0) {
+                node->scrollX = std::clamp(node->pendingSliderIndex * node->layout.w, 0.0f, maxX);
+                node->pendingSliderIndex = -1;
+            } else {
+                node->scrollX = std::clamp(node->scrollX, 0.0f, maxX);
+            }
+            node->scrollY = 0.0f;
+        } else if (!node->isHorizontalScroller() && node->layout.h > 0.5f) {
+            float maxY = std::max(0.0f, node->layout.contentH - node->layout.h);
+            if (node->pendingSliderIndex >= 0) {
+                node->scrollY = std::clamp(node->pendingSliderIndex * node->layout.h, 0.0f, maxY);
+                node->pendingSliderIndex = -1;
+            } else {
+                node->scrollY = std::clamp(node->scrollY, 0.0f, maxY);
+            }
+            node->scrollX = 0.0f;
+        }
+    }
+
     // Compute subtree visual bounding box (in node-local coords) & descendant flags for O(1) culling
     node->hasFixedDescendant = (st.position == PositionType::Fixed);
-    node->hasImageDescendant = (node->tag == "image" || node->tag == "img");
+    node->hasImageDescendant = (node->tag == "image" || node->tag == "img" || !st.backgroundImage.empty());
+    node->minSubtreeZ = 0;
+    node->maxSubtreeZ = 0;
     float vMinX = -2.0f;
     float vMinY = -2.0f;
     float vMaxX = node->layout.w + 2.0f;
@@ -1182,6 +1231,13 @@ void layoutSubtree(DomNode *node, float x, float y, float w, float h,
         if (ch->style.displayNone || ch->tag == "#comment") continue;
         if (ch->hasFixedDescendant) node->hasFixedDescendant = true;
         if (ch->hasImageDescendant) node->hasImageDescendant = true;
+        if (ch->style.zIndex != 0) {
+            node->minSubtreeZ = std::min(node->minSubtreeZ, ch->style.zIndex);
+            node->maxSubtreeZ = std::max(node->maxSubtreeZ, ch->style.zIndex);
+        } else {
+            node->minSubtreeZ = std::min(node->minSubtreeZ, ch->minSubtreeZ);
+            node->maxSubtreeZ = std::max(node->maxSubtreeZ, ch->maxSubtreeZ);
+        }
         if (!clipsChildren && ch->style.position != PositionType::Fixed &&
             (ch->visualMaxX > ch->visualMinX) && (ch->visualMaxY > ch->visualMinY)) {
             vMinX = std::min(vMinX, ch->layout.x + ch->visualMinX);

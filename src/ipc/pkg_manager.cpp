@@ -117,14 +117,66 @@ bool evaluateDesktopVisibility(JSContext *ctx, JSValueConst propsObj) {
     if (JS_IsBool(addDesk)) {
         vis = JS_ToBool(ctx, addDesk) != 0;
     } else if (JS_IsObject(addDesk)) {
-        JSValue x3s = JS_GetPropertyStr(ctx, addDesk, "x3s_platform");
-        if (JS_IsBool(x3s)) {
-            vis = JS_ToBool(ctx, x3s) != 0;
+        std::string activePlat = "x3s_platform";
+        JQuick::getEnv(activePlat);
+        JSValue pv = JS_GetPropertyStr(ctx, addDesk, activePlat.c_str());
+        if (JS_IsBool(pv)) {
+            vis = JS_ToBool(ctx, pv) != 0;
+        } else {
+            JSValue x3s = JS_GetPropertyStr(ctx, addDesk, "x3s_platform");
+            if (JS_IsBool(x3s)) {
+                vis = JS_ToBool(ctx, x3s) != 0;
+            }
+            JS_FreeValue(ctx, x3s);
         }
-        JS_FreeValue(ctx, x3s);
+        JS_FreeValue(ctx, pv);
     }
     JS_FreeValue(ctx, addDesk);
     return vis;
+}
+
+void extractBootupAliases(JSContext *ctx, JSValueConst propsObj, std::vector<std::string> &out) {
+    if (!JS_IsObject(propsObj)) return;
+    JSValue bootup = JS_GetPropertyStr(ctx, propsObj, "Bootup");
+    if (JS_IsArray(ctx, bootup)) {
+        uint32_t blen = 0;
+        JSValue lv = JS_GetPropertyStr(ctx, bootup, "length");
+        JS_ToUint32(ctx, &blen, lv);
+        JS_FreeValue(ctx, lv);
+        for (uint32_t j = 0; j < blen; ++j) {
+            JSValue bv = JS_GetPropertyUint32(ctx, bootup, j);
+            if (JS_IsString(bv)) {
+                const char *s = JS_ToCString(ctx, bv);
+                if (s && s[0]) out.emplace_back(s);
+                if (s) JS_FreeCString(ctx, s);
+            }
+            JS_FreeValue(ctx, bv);
+        }
+    }
+    JS_FreeValue(ctx, bootup);
+}
+
+std::string stripTrailingSlashes(std::string p) {
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p;
+}
+
+std::string locateUnpackedPkgDir(const std::string &appId, const std::string &hintDir) {
+    struct stat st{};
+    auto hasAppEntry = [&](const std::string &d) -> bool {
+        if (d.empty()) return false;
+        return stat((d + "/app.js.bin").c_str(), &st) == 0 ||
+               stat((d + "/app.js").c_str(), &st) == 0;
+    };
+    std::string cleanHint = stripTrailingSlashes(hintDir);
+    if (hasAppEntry(cleanHint)) return cleanHint;
+    if (!appId.empty()) {
+        for (const char *sub : {"", "/b", "/a"}) {
+            std::string cand = std::string(kUserPkgRoot) + "/" + appId + sub;
+            if (hasAppEntry(cand)) return cand;
+        }
+    }
+    return {};
 }
 
 std::string resolvePreferredIcon(JSContext *ctx, JSValueConst propsObj,
@@ -132,7 +184,9 @@ std::string resolvePreferredIcon(JSContext *ctx, JSValueConst propsObj,
     if (JS_IsObject(propsObj)) {
         JSValue icons = JS_GetPropertyStr(ctx, propsObj, "Icons");
         if (JS_IsObject(icons)) {
-            for (const char *k : {"x3s_platform", "theme-coco", "default"}) {
+            std::string activePlat = "x3s_platform";
+            JQuick::getEnv(activePlat);
+            for (const char *k : {activePlat.c_str(), "x3s_platform", "theme-coco", "default"}) {
                 std::string cand = jsPropStr(ctx, icons, k);
                 if (!cand.empty()) {
                     std::string full = (cand[0] == '/') ? cand : (pkgDir + "/" + cand);
@@ -151,7 +205,7 @@ std::string resolvePreferredIcon(JSContext *ctx, JSValueConst propsObj,
         struct stat st{};
         if (stat(full.c_str(), &st) == 0) return full;
     }
-    for (const char *fb : {"icon.png", "assets/icons/pstore.png", "assets/icon.png"}) {
+    for (const char *fb : {"icon.png", "app_icon.png", "assets/icons/pstore.png", "assets/icon.png"}) {
         std::string full = pkgDir + "/" + fb;
         struct stat st{};
         if (stat(full.c_str(), &st) == 0) return full;
@@ -312,6 +366,7 @@ bool PackageManager::readManifestFile(JSContext *ctx, const std::string &pkgDir,
     JSValue props = JS_GetPropertyStr(ctx, m, "props");
     outInfo.showOnDesktop = evaluateDesktopVisibility(ctx, props);
     outInfo.iconPath = resolvePreferredIcon(ctx, props, pkgDir, rawIcon);
+    extractBootupAliases(ctx, props, outInfo.bootupAliases);
     if (JS_IsObject(props)) {
         JSValue su = JS_GetPropertyStr(ctx, props, "supportUnInstall");
         if (JS_IsBool(su)) outInfo.supportUninstall = JS_ToBool(ctx, su) != 0;
@@ -326,6 +381,10 @@ void PackageManager::ensureDirectoriesAndRegistry(JSContext *parseCtx) {
     std::lock_guard<std::recursive_mutex> lk(mMutex);
     mkdirp(kUserPkgRoot);
     mkdirp(kUserDataRoot);
+    if (mReadOnlyStockMode) {
+        // On Youdao Stock OS, never overwrite /etc/miniapp/* or stock packages.json!
+        return;
+    }
     mkdirp("/userdisk/pstore");
     mkdirp("/userdisk/loli/datas");
     mkdirp("/userdata/cfg");
@@ -442,8 +501,16 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
         std::string txt = readFileText(jsonPath);
         if (txt.empty()) return;
         JSValue root = JS_ParseJSON(parseCtx, txt.c_str(), txt.size(), jsonPath.c_str());
-        JSValue arr = JS_IsArray(parseCtx, root) ? JS_DupValue(parseCtx, root)
-                    : (JS_IsObject(root) ? JS_GetPropertyStr(parseCtx, root, "packages") : JS_UNDEFINED);
+        JSValue arr = JS_UNDEFINED;
+        if (JS_IsArray(parseCtx, root)) {
+            arr = JS_DupValue(parseCtx, root);
+        } else if (JS_IsObject(root)) {
+            arr = JS_GetPropertyStr(parseCtx, root, "packages");
+            if (!JS_IsArray(parseCtx, arr)) {
+                JS_FreeValue(parseCtx, arr);
+                arr = JS_GetPropertyStr(parseCtx, root, "PackageList");
+            }
+        }
         if (JS_IsArray(parseCtx, arr)) {
             uint32_t len = 0;
             JSValue lv = JS_GetPropertyStr(parseCtx, arr, "length");
@@ -454,13 +521,10 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                 JSValue item = JS_GetPropertyUint32(parseCtx, arr, i);
                 std::string id = jsPropStr(parseCtx, item, "appid");
                 if (id.empty()) id = jsPropStr(parseCtx, item, "id");
-                std::string pkgDir = jsPropStr(parseCtx, item, "path");
-                if (pkgDir.empty() && !id.empty()) {
-                    pkgDir = std::string(kUserPkgRoot) + "/" + id;
-                }
-                struct stat st{};
-                if (!id.empty() && stat((pkgDir + "/app.js.bin").c_str(), &st) != 0 &&
-                    stat((pkgDir + "/app.js").c_str(), &st) != 0) {
+                std::string rawPath = jsPropStr(parseCtx, item, "path");
+                if (rawPath.empty()) rawPath = jsPropStr(parseCtx, item, "installPath");
+                std::string pkgDir = locateUnpackedPkgDir(id, rawPath);
+                if (id.empty() || pkgDir.empty()) {
                     JS_FreeValue(parseCtx, item);
                     continue;
                 }
@@ -471,9 +535,14 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                     info.pkgDir = pkgDir;
                 }
                 std::string regName = jsPropStr(parseCtx, item, "appName");
+                if (regName.empty()) regName = jsPropStr(parseCtx, item, "name");
+                if (regName.empty()) regName = jsPropStr(parseCtx, item, "Name");
                 if (!regName.empty()) info.appName = regName;
                 std::string regVer = jsPropStr(parseCtx, item, "version");
                 if (!regVer.empty()) info.version = regVer;
+                std::string regCat = jsPropStr(parseCtx, item, "category");
+                if (regCat.empty()) regCat = jsPropStr(parseCtx, item, "Category");
+                if (!regCat.empty()) info.category = regCat;
 
                 // Registry props override manifest props (e.g. PStore desktop visibility & icon preferences!)
                 JSValue regProps = JS_GetPropertyStr(parseCtx, item, "props");
@@ -481,11 +550,16 @@ std::vector<MiniAppInfo> PackageManager::listInstalledApps(JSContext *parseCtx, 
                     info.showOnDesktop = evaluateDesktopVisibility(parseCtx, regProps);
                     std::string ovrIcon = resolvePreferredIcon(parseCtx, regProps, pkgDir, jsPropStr(parseCtx, item, "icon"));
                     if (!ovrIcon.empty()) info.iconPath = ovrIcon;
+                    extractBootupAliases(parseCtx, regProps, info.bootupAliases);
                 }
                 JS_FreeValue(parseCtx, regProps);
 
                 info.isSystem = isSys;
                 if (!info.appid.empty()) {
+                    auto prevIt = byId.find(info.appid);
+                    if (prevIt != byId.end() && info.category.empty() && !prevIt->second.category.empty()) {
+                        info.category = prevIt->second.category;
+                    }
                     byId[info.appid] = info;
                 }
                 JS_FreeValue(parseCtx, item);
@@ -515,12 +589,33 @@ bool PackageManager::findApp(JSContext *parseCtx, const std::string &appId, Mini
             return true;
         }
     }
-    // Direct fallback check in pkg root
-    std::string dir = std::string(kUserPkgRoot) + "/" + appId;
-    if (readManifestFile(parseCtx, dir, outInfo)) {
+    for (const auto &a : all) {
+        if (!a.category.empty() && a.category == appId) {
+            outInfo = a;
+            return true;
+        }
+        for (const auto &alias : a.bootupAliases) {
+            if (alias == appId) {
+                outInfo = a;
+                return true;
+            }
+        }
+    }
+    // Direct fallback check in pkg root (supports both <appid> and stock <appid>/{b,a})
+    std::string dir = locateUnpackedPkgDir(appId, "");
+    if (!dir.empty() && readManifestFile(parseCtx, dir, outInfo)) {
         return true;
     }
     return false;
+}
+
+std::string PackageManager::resolveAppIdAlias(JSContext *parseCtx, const std::string &idOrAlias) {
+    if (idOrAlias.empty()) return {};
+    MiniAppInfo info;
+    if (findApp(parseCtx, idOrAlias, info) && !info.appid.empty()) {
+        return info.appid;
+    }
+    return idOrAlias;
 }
 
 bool PackageManager::installAmr(JSContext *parseCtx, const std::string &amrPath,

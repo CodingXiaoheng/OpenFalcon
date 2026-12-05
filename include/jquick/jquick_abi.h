@@ -392,10 +392,16 @@ void closeAppForce(const std::string &appid, bool force);
 void closeApp(const std::string &appid);
 std::string getTopApp();
 void setTopApp(const std::string &appid);
+std::string getPreviousAppId(const std::string &appid);
+void setPreviousAppId(const std::string &appid, const std::string &prevAppid);
+std::string getCurrentPageName(const std::string &appid);
+void setCurrentPageName(const std::string &appid, const std::string &pageName);
+void setIsSecondaryStartUp(bool val);
+bool isSecondaryStartUp();
 
 enum KeyAction : int {
-    KeyDown = 0,
-    KeyUp = 1,
+    KeyDown = 1,
+    KeyUp = 2,
 };
 bool injectKeyEvent(KeyAction action, KeyCode code, int flags);
 void registerInjectKeyEventFunc(bool (*fn)(KeyAction, KeyCode, int));
@@ -436,7 +442,9 @@ int removeCustomEnvChangeListener(void (*cb)(const std::string &));
 
 JQuickCModuleLoaderFn findCModuleLoader(const char *module_name);
 std::map<std::string, JQuickCModuleLoaderFn> snapshotCModuleLoaders();
+void restoreCModuleLoaders(const std::map<std::string, JQuickCModuleLoaderFn> &loaders);
 bool loadNativeJsapiPlugin(const char *so_path);
+bool loadSystemJsapiPlugin(const char *so_path, void **out_handle = nullptr);
 void clearCModuleLoaders();
 
 } // namespace JQuick
@@ -467,3 +475,5 @@ bool jq_eval_binary_with_exc(JSContext *ctx, const uint8_t *buf, unsigned long l
 JSValue jq_call_return(JSContext *ctx, JSValue fn, const std::vector<JSValue> &args, JSValue thisObj);
 void jq_call_void(JSContext *ctx, JSValue fn, const std::vector<JSValue> &args, JSValue thisObj);
 JSValue jq_bind_obj_func(JSContext *ctx, JSValue obj, const std::string &name);
+
+#include "jquick/jq_object_tpl.h"

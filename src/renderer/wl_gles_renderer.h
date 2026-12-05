@@ -121,7 +121,8 @@ private:
                      int stripOffsetY,
                      int logicalW,
                      int logicalH,
-                     const ImageResolver &imgResolver);
+                     const ImageResolver &imgResolver,
+                     bool isStackingRoot = true);
 
     void applyClipState(const ClipState &cs);
     void pushClip(float x, float y, float w, float h, float radius);

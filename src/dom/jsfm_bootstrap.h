@@ -77,9 +77,11 @@ static const char *const kPreVueBootstrapJs = R"JS(
     }
     return true;
   };
-  g.innerWidth = 800;
-  g.innerHeight = 254;
-  g.screen = { width: 800, height: 254, availWidth: 800, availHeight: 254 };
+  var initScrW = g.__of_screenWidth || 800;
+  var initScrH = g.__of_screenHeight || 254;
+  g.innerWidth = initScrW;
+  g.innerHeight = initScrH;
+  g.screen = { width: initScrW, height: initScrH, availWidth: initScrW, availHeight: initScrH };
   g.devicePixelRatio = 1;
   g.HTMLElement = function() {};
   g.HTMLUnknownElement = function() {};
@@ -232,6 +234,12 @@ static const char *const kPreVueBootstrapJs = R"JS(
     __of_apply_style_Batch(el._nid, merged, cacheKey);
   }
 
+  function normStyleKey(k) {
+    return String(k).indexOf("-") >= 0
+      ? String(k).replace(/-([a-z])/g, function(_, ch) { return ch.toUpperCase(); })
+      : String(k);
+  }
+
   function createStyleProxy(selfEl) {
     return new Proxy(selfEl._inlineStyle, {
       has: function(_target, prop) {
@@ -239,14 +247,15 @@ static const char *const kPreVueBootstrapJs = R"JS(
       },
       set: function(target, prop, value) {
         if (typeof prop === "string") {
+          var nk = normStyleKey(prop);
           if (value === "" || value === null || value === undefined) {
-            if (!(prop in target)) return true;
-            delete target[prop];
+            if (!(nk in target)) return true;
+            delete target[nk];
             selfEl._hasInlineStyle = Object.keys(target).length > 0;
           } else {
             var sv = String(value);
-            if (target[prop] === sv) return true;
-            target[prop] = sv;
+            if (target[nk] === sv) return true;
+            target[nk] = sv;
             selfEl._hasInlineStyle = true;
           }
           recomputeElementStyle(selfEl);
@@ -256,14 +265,15 @@ static const char *const kPreVueBootstrapJs = R"JS(
       get: function(target, prop) {
         if (prop === "setProperty") {
           return function(k, v) {
+            var nk = normStyleKey(k);
             if (v === "" || v === null || v === undefined) {
-              if (!(k in target)) return;
-              delete target[k];
+              if (!(nk in target)) return;
+              delete target[nk];
               selfEl._hasInlineStyle = Object.keys(target).length > 0;
             } else {
               var sv = String(v);
-              if (target[k] === sv) return;
-              target[k] = sv;
+              if (target[nk] === sv) return;
+              target[nk] = sv;
               selfEl._hasInlineStyle = true;
             }
             recomputeElementStyle(selfEl);
@@ -271,13 +281,18 @@ static const char *const kPreVueBootstrapJs = R"JS(
         }
         if (prop === "removeProperty") {
           return function(k) {
-            if (!(k in target)) return;
-            delete target[k];
+            var nk = normStyleKey(k);
+            if (!(nk in target)) return;
+            delete target[nk];
             selfEl._hasInlineStyle = Object.keys(target).length > 0;
             recomputeElementStyle(selfEl);
           };
         }
-        return target[prop] || "";
+        if (typeof prop === "string") {
+          var nk = normStyleKey(prop);
+          return target[nk] || "";
+        }
+        return "";
       }
     });
   }
@@ -307,10 +322,16 @@ static const char *const kPreVueBootstrapJs = R"JS(
         var cur = stk[stk.length - 1];
         var sigParts = [];
         while (cur) {
-          var sm = cur.$options && cur.$options.style;
+          var thm = g.$falcon && g.$falcon.theme;
+          var copts = cur.$options;
+          var sm = copts && ((thm && copts.themes && copts.themes[thm]) || copts.style);
           if (sm) {
             this._styleMaps.push(sm);
             sigParts.push(getStyleMapId(sm));
+          }
+          if (copts && copts.style && copts.style !== sm) {
+            this._styleMaps.push(copts.style);
+            sigParts.push(getStyleMapId(copts.style));
           }
           cur = cur.$parent;
         }
@@ -437,7 +458,8 @@ static const char *const kPreVueBootstrapJs = R"JS(
       recomputeElementStyle(this);
       return;
     }
-    if (Object.prototype.hasOwnProperty.call(this._attrs, key) && this._attrs[key] === sv) return;
+    if (Object.prototype.hasOwnProperty.call(this._attrs, key) && this._attrs[key] === sv &&
+        !(this.localName === "slider" && key === "index")) return;
     this._attrs[key] = sv;
     __of_set_attr(this._nid, key, sv);
   };
@@ -575,6 +597,9 @@ static const char *const kPreVueBootstrapJs = R"JS(
     if (type === "input" || type === "change") {
       if (extra && typeof extra.value === "string") {
         target._attrs.value = extra.value;
+      }
+      if (extra && typeof extra.index === "number") {
+        target._attrs.index = String(extra.index);
       }
       evt.detail = Object.assign({ value: target._attrs.value || "" }, evt.detail || {});
     }
@@ -895,16 +920,18 @@ static const char *const kPostVueBootstrapJs = R"JS(
   FalconApp.prototype.useDefaultBasePageClass = function(cls) { if (typeof cls === "function") $falcon.Page = cls; };
   FalconApp.prototype.setViewPort = applyViewPort;
   FalconApp.prototype.finish = function() { $falcon.finish(); };
-  FalconApp.prototype.closeApp = function() { $falcon.closeApp(); };
+  FalconApp.prototype.closeApp = function(appid) { $falcon.closeApp(appid); };
 
   function FalconPage(compOrOpts, maybeOpts) {
     if (compOrOpts && (compOrOpts.render || compOrOpts._compiled || compOrOpts.methods || compOrOpts.template)) {
       this._comp = compOrOpts;
       this.options = maybeOpts || {};
     } else {
-      this._comp = this.vueOptions || null;
+      this._comp = this.vueOptions || this._component || null;
       this.options = compOrOpts || {};
     }
+    this._component = this._comp;
+    this.vueOptions = this._comp;
     this.loadOptions = this.options;
     this.$options = this.options;
     this.$pageId = nextPageId++;
@@ -939,13 +966,14 @@ static const char *const kPostVueBootstrapJs = R"JS(
   FalconPage.prototype.setRootComponent = function(comp) {
     if (!comp) return;
     this._comp = comp;
+    this._component = comp;
     this.vueOptions = comp;
-    if (typeof this._mountComp === "function" && !this.$vm) {
+    if (this._readyToMount && typeof this._mountComp === "function" && !this.$vm) {
       this._mountComp(comp);
     }
   };
   FalconPage.prototype.getRootComponent = function() {
-    return this._comp || this.vueOptions || null;
+    return this._component || this._comp || this.vueOptions || null;
   };
   FalconPage.prototype.beforeVueInstantiate = function(_Vue) {};
   FalconPage.prototype.onLoad = function(opts) {
@@ -983,8 +1011,10 @@ static const char *const kPostVueBootstrapJs = R"JS(
     getComponentRect: function(ref, cb) {
       var rect;
       if (ref === "viewport") {
-        var vw = g.__of_viewportWidth || 800;
-        var vh = Math.round(254 * vw / 800);
+        var natW = g.__of_screenWidth || 800;
+        var natH = g.__of_screenHeight || 254;
+        var vw = g.__of_viewportWidth || natW;
+        var vh = Math.round(natH * vw / natW);
         rect = { x: 0, y: 0, left: 0, top: 0, width: vw, height: vh, right: vw, bottom: vh };
       } else {
         var el = unwrapDomRef(ref);
@@ -1051,6 +1081,9 @@ static const char *const kPostVueBootstrapJs = R"JS(
       } else if (this.$parent) {
         this.$page = this.$parent.$page;
         this.$app = this.$parent.$app;
+      }
+      if (this.$page && this.$page.$npage && !this.$npage) {
+        this.$npage = this.$page.$npage;
       }
       this.$falcon = g.$falcon;
       if (opts) {
@@ -1142,11 +1175,18 @@ static const char *const kPostVueBootstrapJs = R"JS(
     var vueComp = null;
     if (typeof PageDef === "function") {
       pageInst = new PageDef(pageOpts);
-      vueComp = pageInst._comp || pageInst.vueOptions || PageDef.vueOptions || null;
+      vueComp = pageInst._component || pageInst._comp || pageInst.vueOptions || PageDef.vueOptions || null;
+      if (vueComp) {
+        pageInst._comp = vueComp;
+        pageInst._component = vueComp;
+        pageInst.vueOptions = vueComp;
+      }
     } else {
       var PageCtor = $falcon.Page || FalconPage;
       pageInst = new PageCtor(PageDef, pageOpts);
       pageInst._comp = PageDef;
+      pageInst._component = PageDef;
+      pageInst.vueOptions = PageDef;
       vueComp = PageDef;
     }
     pageInst.pageName = pageKey;
@@ -1199,12 +1239,17 @@ static const char *const kPostVueBootstrapJs = R"JS(
       }
     }
     pageInst._mountComp = mountVueComponent;
+    pageInst._readyToMount = false;
 
-    try { pageInst.beforeVueInstantiate(Vue); } catch (e) { g.console.error("beforeVueInstantiate err:", e); }
     try { pageInst.onLoad(pageOpts); } catch (e) { g.console.error("onLoad err:", e); }
+    if (!pageInst._component) {
+      pageInst._component = pageInst._comp || pageInst.vueOptions || (PageDef && PageDef.vueOptions) || vueComp || null;
+    }
+    try { pageInst.beforeVueInstantiate(Vue); } catch (e) { g.console.error("beforeVueInstantiate err:", e); }
 
+    pageInst._readyToMount = true;
     if (!pageInst.$vm) {
-      var fallbackComp = pageInst._comp || pageInst.vueOptions || (PageDef && PageDef.vueOptions) || vueComp;
+      var fallbackComp = pageInst._component || pageInst._comp || pageInst.vueOptions || (PageDef && PageDef.vueOptions) || vueComp;
       if (fallbackComp) mountVueComponent(fallbackComp);
     }
 
@@ -1284,10 +1329,65 @@ static const char *const kPostVueBootstrapJs = R"JS(
     return true;
   }
 
+  var platStr = g.__of_platform || "x3s_platform";
+  var defaultTheme = "theme-x3s";
+  if (platStr.indexOf("almond") === 0) defaultTheme = "theme-almond";
+  else if (platStr.indexOf("y02") === 0) defaultTheme = "theme-y02";
+  else if (platStr.indexOf("apollo") === 0) defaultTheme = "theme-apollo";
+  else if (platStr.indexOf("coco") === 0) defaultTheme = "theme-coco";
+  else if (platStr.indexOf("plum") === 0) defaultTheme = "theme-plum";
+  else if (platStr.indexOf("melon") === 0) defaultTheme = "theme-melon";
+
+  var baseCustomEnv = {
+    locale: "cn",
+    theme: defaultTheme,
+    closeScreenTime: 30,
+    ocrMultilineEnabled: false,
+    switchAppUpdate: false,
+    preset_app_installed: true,
+    isVerified: true
+  };
+  if (typeof g.__of_customEnvJson === "string" && g.__of_customEnvJson.length > 1) {
+    try {
+      var parsedEnv = JSON.parse(g.__of_customEnvJson);
+      if (parsedEnv && typeof parsedEnv === "object") {
+        Object.assign(baseCustomEnv, parsedEnv);
+      }
+    } catch (_) {}
+  }
+  if (!baseCustomEnv.theme) baseCustomEnv.theme = defaultTheme;
+  defaultTheme = baseCustomEnv.theme;
+
+  var customEnv = (typeof Vue.observable === "function")
+    ? Vue.observable(baseCustomEnv)
+    : baseCustomEnv;
+  Object.defineProperty(customEnv, "$set", {
+    value: function(k, v) {
+      if (typeof Vue.set === "function") Vue.set(customEnv, k, v);
+      else customEnv[k] = v;
+      if (k === "theme" && $falcon) $falcon.theme = v;
+      if ($falcon && typeof $falcon.trigger === "function") {
+        $falcon.trigger("system_env_custom_" + k, v);
+      }
+      return v;
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true
+  });
+  Object.defineProperty(customEnv, "$get", {
+    value: function(k) { return customEnv[k]; },
+    enumerable: false,
+    configurable: true,
+    writable: true
+  });
+
   var $falcon = {
     App: FalconApp,
     Page: FalconPage,
     ServiceProvider: ServiceProvider,
+    theme: defaultTheme,
+    $_appInfo: { id: g.$appid || "", appid: g.$appid || "" },
     get $app() { return appInstance; },
     setBasePage: function(cls) {
       if (typeof cls === "function") $falcon.Page = cls;
@@ -1306,16 +1406,18 @@ static const char *const kPostVueBootstrapJs = R"JS(
       appid: g.$appid || "",
       workspace: g.$workspace || "",
       dataDir: g.$dataDir || "",
-      platform: "x3s_platform",
-      deviceModel: "Youdao Dictionary Pen X3S",
+      platform: platStr,
+      deviceModel: g.__of_deviceModel || "Youdao Dictionary Pen X3S",
       osName: "OpenPenOS",
       version: "1.5.0",
       apiVersion: 5,
       jsframeworkVersion: "0.4.5",
-      screenWidth: 800,
-      screenHeight: 254,
-      deviceWidth: 800,
-      deviceHeight: 254
+      screenWidth: g.__of_screenWidth || 800,
+      screenHeight: g.__of_screenHeight || 254,
+      deviceWidth: g.__of_screenWidth || 800,
+      deviceHeight: g.__of_screenHeight || 254,
+      custom: customEnv,
+      options: {}
     },
     on: function(evt, fn) {
       if (!evt || typeof fn !== "function") return null;
@@ -1360,12 +1462,26 @@ static const char *const kPostVueBootstrapJs = R"JS(
         url = url.url || url.page || "index";
       }
       if (typeof url === "string" && url.indexOf("falcon://") === 0) {
-        // Cross-app launch URI: falcon://<appid>/<page>
+        // Cross-app / foreground-restore URI: falcon://<appid>/<page>
         var rest = url.slice(9).replace(/^\/+/, "");
         var slash = rest.indexOf("/");
         var targetApp = slash >= 0 ? rest.slice(0, slash) : rest;
         var targetPage = slash >= 0 ? rest.slice(slash + 1) : "index";
-        if (targetApp && targetApp !== g.$appid) {
+        if (opts && typeof opts === "object") {
+          var qParts = [];
+          for (var ok in opts) {
+            if (Object.prototype.hasOwnProperty.call(opts, ok) &&
+                opts[ok] !== undefined &&
+                typeof opts[ok] !== "object" &&
+                typeof opts[ok] !== "function") {
+              qParts.push(encodeURIComponent(ok) + "=" + encodeURIComponent(String(opts[ok])));
+            }
+          }
+          if (qParts.length > 0) {
+            targetPage = (targetPage || "index") + ((targetPage || "").indexOf("?") >= 0 ? "&" : "?") + qParts.join("&");
+          }
+        }
+        if (targetApp) {
           __of_launch_app(targetApp, targetPage || "index");
           return Promise.resolve();
         }
@@ -1399,11 +1515,11 @@ static const char *const kPostVueBootstrapJs = R"JS(
       }
       __of_exit_app();
     },
-    closeApp: function() {
-      __of_close_app();
+    closeApp: function(appid) {
+      __of_close_app(appid == null ? "" : String(appid));
     },
     exitApp: function() {
-      __of_close_app();
+      __of_close_app("");
     },
     getCurrentPages: function() {
       return pageStack.slice();
@@ -1430,6 +1546,7 @@ static const char *const kPostVueBootstrapJs = R"JS(
     }
   };
   g.$falcon = $falcon;
+  g.WXEnvironment = $falcon.env;
   g.$fs = {
     env: $falcon.env,
     storage: storageApi,

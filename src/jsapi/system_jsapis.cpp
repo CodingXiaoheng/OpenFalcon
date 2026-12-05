@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "openfalcon/system_jsapis.h"
 #include "jquick/jquick_abi.h"
-#include "openfalcon/aid_client.h"
-#include "openfalcon/audio_player.h"
+#include "jquick/jquick_pkg_bridge.h"
 #include "openfalcon/device_identity.h"
 #include "openfalcon/dom_bridge.h"
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#include "openfalcon/aid_client.h"
+#include "openfalcon/audio_player.h"
 #include "openfalcon/power_manager.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -175,7 +178,7 @@ std::string escapeJson(const std::string &s) {
 }
 
 void invokeSuccessIfPresent(JSContext *ctx, int argc, JSValueConst *argv, JSValue payload) {
-    if (argc > 0 && JS_IsObject(argv[0])) {
+    if (argc > 0 && JS_IsObject(argv[0]) && !JS_IsFunction(ctx, argv[0])) {
         JSValue suc = JS_GetPropertyStr(ctx, argv[0], "success");
         if (JS_IsFunction(ctx, suc)) {
             JSValue r = JS_Call(ctx, suc, argv[0], 1, &payload);
@@ -188,8 +191,15 @@ void invokeSuccessIfPresent(JSContext *ctx, int argc, JSValueConst *argv, JSValu
             JS_FreeValue(ctx, r);
         }
         JS_FreeValue(ctx, comp);
+        if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
+            JSValue r = JS_Call(ctx, argv[1], JS_UNDEFINED, 1, &payload);
+            JS_FreeValue(ctx, r);
+        }
     } else if (argc > 0 && JS_IsFunction(ctx, argv[0])) {
         JSValue r = JS_Call(ctx, argv[0], JS_UNDEFINED, 1, &payload);
+        JS_FreeValue(ctx, r);
+    } else if (argc > 1 && JS_IsFunction(ctx, argv[1])) {
+        JSValue r = JS_Call(ctx, argv[1], JS_UNDEFINED, 1, &payload);
         JS_FreeValue(ctx, r);
     }
 }
@@ -289,6 +299,7 @@ JSValue js_global_off(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
     return JS_UNDEFINED;
 }
 
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
 JSValue js_global_startTextEdit(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     if (!g_win) return JS_NewString(ctx, "");
 
@@ -1493,6 +1504,7 @@ JSValue js_wifi_disconnect(JSContext *ctx, JSValueConst, int argc, JSValueConst 
     invokeSuccessIfPresent(ctx, argc, argv, JS_TRUE);
     return JS_TRUE;
 }
+#endif // !OF_PLATFORM_YOUDAO_STOCK
 
 // ======================= "http" / "$http" / "fetch" module =======================
 struct HttpRequestSpec {
@@ -2075,8 +2087,44 @@ JSValue js_http_post(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv)
 }
 
 // ======================= "pm" & "$am" modules =======================
+JSValue serializeStockPkgToJs(JSContext *ctx, const JQuick::PackageInfo &p) {
+    JSValue item = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, p.appid.c_str()));
+    JS_SetPropertyStr(ctx, item, "name", JS_NewString(ctx, p.name.c_str()));
+    JS_SetPropertyStr(ctx, item, "appName", JS_NewString(ctx, p.name.c_str()));
+    if (!p.props.is_null()) {
+        std::string dumped = p.props.dump();
+        JSValue parsed = JS_ParseJSON(ctx, dumped.c_str(), dumped.size(), "<props>");
+        if (!JS_IsException(parsed)) {
+            JS_SetPropertyStr(ctx, item, "props", parsed);
+        } else {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+    }
+    if (!p.category.empty()) {
+        JS_SetPropertyStr(ctx, item, "category", JS_NewString(ctx, p.category.c_str()));
+    }
+    JS_SetPropertyStr(ctx, item, "invisible", JS_NewBool(ctx, (p.flag & 0x1000) != 0));
+    JS_SetPropertyStr(ctx, item, "version", JS_NewString(ctx, p.version.c_str()));
+    JS_SetPropertyStr(ctx, item, "icon", JS_NewString(ctx, p.icon.c_str()));
+    JS_SetPropertyStr(ctx, item, "installPath", JS_NewString(ctx, p.installPath.c_str()));
+    JS_SetPropertyStr(ctx, item, "path", JS_NewString(ctx, p.installPath.c_str()));
+    JS_SetPropertyStr(ctx, item, "dataDir", JS_NewString(ctx, p.dataDir.c_str()));
+    JS_SetPropertyStr(ctx, item, "flag", JS_NewInt32(ctx, p.flag));
+    bool canUninstall = p.props.is_object() && p.props["supportUnInstall"].bool_value();
+    JS_SetPropertyStr(ctx, item, "supportUninstall", JS_NewBool(ctx, canUninstall));
+    return item;
+}
+
 JSValue js_pm_list(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     JSValue arr = JS_NewArray(ctx);
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+    auto pkgs = JQuick::PackageManager::instance()->getInstalledPackages();
+    uint32_t idx = 0;
+    for (const auto &p : pkgs) {
+        JS_SetPropertyUint32(ctx, arr, idx++, serializeStockPkgToJs(ctx, p));
+    }
+#else
     if (g_pkg) {
         auto apps = g_pkg->listInstalledApps(ctx, false);
         uint32_t idx = 0;
@@ -2084,12 +2132,35 @@ JSValue js_pm_list(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
             if (a.appid == "openpen-home") continue;
             JSValue item = JS_NewObject(ctx);
             JS_SetPropertyStr(ctx, item, "appid", JS_NewString(ctx, a.appid.c_str()));
+            JS_SetPropertyStr(ctx, item, "name", JS_NewString(ctx, a.appName.c_str()));
             JS_SetPropertyStr(ctx, item, "appName", JS_NewString(ctx, a.appName.c_str()));
             JS_SetPropertyStr(ctx, item, "version", JS_NewString(ctx, a.version.c_str()));
             JS_SetPropertyStr(ctx, item, "icon", JS_NewString(ctx, a.iconPath.empty() ? "" : ("file://" + a.iconPath).c_str()));
+            JS_SetPropertyStr(ctx, item, "installPath", JS_NewString(ctx, a.pkgDir.c_str()));
             JS_SetPropertyStr(ctx, item, "path", JS_NewString(ctx, a.pkgDir.c_str()));
             JS_SetPropertyStr(ctx, item, "supportUninstall", JS_NewBool(ctx, a.supportUninstall));
             JS_SetPropertyUint32(ctx, arr, idx++, item);
+        }
+    }
+#endif
+    invokeSuccessIfPresent(ctx, argc, argv, arr);
+    return arr;
+}
+
+JSValue js_pm_getPackagesByCategory(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue arr = JS_NewArray(ctx);
+    std::string cat;
+    if (argc >= 1 && JS_IsString(argv[0])) {
+        const char *s = JS_ToCString(ctx, argv[0]);
+        if (s) { cat = s; JS_FreeCString(ctx, s); }
+    } else if (argc >= 1 && JS_IsObject(argv[0])) {
+        cat = extractOptStrProp(ctx, argv[0], "category", "");
+    }
+    if (!cat.empty()) {
+        auto pkgs = JQuick::PackageManager::instance()->getPackagesByCategory(cat);
+        uint32_t idx = 0;
+        for (const auto &p : pkgs) {
+            JS_SetPropertyUint32(ctx, arr, idx++, serializeStockPkgToJs(ctx, p));
         }
     }
     invokeSuccessIfPresent(ctx, argc, argv, arr);
@@ -2137,7 +2208,9 @@ JSValue js_pm_uninstall(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     std::string err;
     bool ok = false;
     if (id) {
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
         AudioPlayerEngine::instance().stopForApp(id);
+#endif
         if (g_hooks.stopApp) g_hooks.stopApp(id);
         ok = g_pkg->uninstallApp(ctx, id, err);
         JS_FreeCString(ctx, id);
@@ -2164,8 +2237,9 @@ JSValue js_pm_getRunningApps(JSContext *ctx, JSValueConst, int argc, JSValueCons
 }
 
 JSValue js_pm_getAudioStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
-    auto st = AudioPlayerEngine::instance().status();
     JSValue obj = JS_NewObject(ctx);
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+    auto st = AudioPlayerEngine::instance().status();
     JS_SetPropertyStr(ctx, obj, "active", JS_NewBool(ctx, st.active));
     JS_SetPropertyStr(ctx, obj, "playing", JS_NewBool(ctx, st.playing));
     JS_SetPropertyStr(ctx, obj, "paused", JS_NewBool(ctx, st.paused));
@@ -2181,6 +2255,16 @@ JSValue js_pm_getAudioStatus(JSContext *ctx, JSValueConst, int argc, JSValueCons
         }
     }
     JS_SetPropertyStr(ctx, obj, "appName", JS_NewString(ctx, appName.c_str()));
+#else
+    JS_SetPropertyStr(ctx, obj, "active", JS_FALSE);
+    JS_SetPropertyStr(ctx, obj, "playing", JS_FALSE);
+    JS_SetPropertyStr(ctx, obj, "paused", JS_FALSE);
+    JS_SetPropertyStr(ctx, obj, "appid", JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, obj, "uuid", JS_NewString(ctx, ""));
+    JS_SetPropertyStr(ctx, obj, "positionMs", JS_NewInt64(ctx, 0));
+    JS_SetPropertyStr(ctx, obj, "rate", JS_NewFloat64(ctx, 1.0));
+    JS_SetPropertyStr(ctx, obj, "appName", JS_NewString(ctx, ""));
+#endif
     invokeSuccessIfPresent(ctx, argc, argv, obj);
     return obj;
 }
@@ -2195,7 +2279,9 @@ JSValue js_pm_stopApp(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv
         appId = extractOptStrProp(ctx, argv[0], "appid", extractOptStrProp(ctx, argv[0], "appID", ""));
     }
     if (appId.empty()) return JS_FALSE;
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
     AudioPlayerEngine::instance().stopForApp(appId);
+#endif
     bool ok = g_hooks.stopApp ? g_hooks.stopApp(appId) : false;
     return JS_NewBool(ctx, ok);
 }
@@ -2264,6 +2350,14 @@ JSValue js_pm_getPackageInfo(JSContext *ctx, JSValueConst, int argc, JSValueCons
     if (appId.empty()) {
         appId = JQuick::getAppid(ctx);
     }
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+    JQuick::PackageInfo pInfo;
+    if (JQuick::PackageManager::instance()->getPackageInfo(appId, pInfo)) {
+        JSValue item = serializeStockPkgToJs(ctx, pInfo);
+        invokeSuccessIfPresent(ctx, argc, argv, item);
+        return item;
+    }
+#endif
     MiniAppInfo info;
     if (!g_pkg || appId.empty() || !g_pkg->findApp(ctx, appId, info)) {
         return JS_NULL;
@@ -2299,10 +2393,15 @@ JSValue js_brightness_setAutoSleepTime(JSContext *, JSValueConst, int, JSValueCo
 }
 
 JSValue js_screen_setAutoOff(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
     bool on = (argc > 0) ? (JS_ToBool(ctx, argv[0]) > 0) : true;
     if (!on && g_pwr) {
         g_pwr->notifyUserActivity();
     }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     return makeResolvedPromise(ctx, JS_TRUE);
 }
 
@@ -3666,6 +3765,12 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
     if (modNameStr == "pm") {
         JS_SetPropertyStr(c, defObj, "SUCCESS", JS_NewInt32(c, 0));
         JS_SetModuleExport(c, m, "SUCCESS", JS_NewInt32(c, 0));
+    } else if (modNameStr == "updater") {
+        JS_SetPropertyStr(c, defObj, "ST_UP_TO_DATE", JS_NewInt32(c, 0));
+        JS_SetPropertyStr(c, defObj, "ST_CHECK_PENDING", JS_NewInt32(c, 1));
+        JS_SetPropertyStr(c, defObj, "ST_HAS_NEW_VERSION", JS_NewInt32(c, 2));
+        JS_SetPropertyStr(c, defObj, "DL_SUCCESS", JS_NewInt32(c, 0));
+        JS_SetPropertyStr(c, defObj, "INS_SUCCESS", JS_NewInt32(c, 0));
     } else if (modNameStr == "sqlite3") {
         JS_SetPropertyStr(c, defObj, "OPEN_READONLY", JS_NewInt32(c, 1));
         JS_SetPropertyStr(c, defObj, "OPEN_READWRITE", JS_NewInt32(c, 2));
@@ -3682,6 +3787,10 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
             JSValue proto = JS_NewObject(c);
             JS_SetConstructor(c, ctor, proto);
             JS_FreeValue(c, proto);
+            JS_SetPropertyStr(c, defObj, spec.alias, JS_DupValue(c, ctor));
+            JS_SetModuleExport(c, m, spec.alias, ctor);
+            JS_SetModuleExport(c, m, "default", defObj);
+            return 0;
         } else {
             ctor = JS_NewCFunctionData(c, js_cmod_alias_ctor, 0, 0, 1, &defObj);
             JS_SetConstructorBit(c, ctor, 1);
@@ -3696,10 +3805,20 @@ int genericCModuleInit(JSContext *c, JSModuleDef *m) {
             }
             if (modNameStr == "pm") {
                 JS_SetPropertyStr(c, ctor, "SUCCESS", JS_NewInt32(c, 0));
+            } else if (modNameStr == "updater") {
+                JS_SetPropertyStr(c, ctor, "ST_UP_TO_DATE", JS_NewInt32(c, 0));
+                JS_SetPropertyStr(c, ctor, "ST_CHECK_PENDING", JS_NewInt32(c, 1));
+                JS_SetPropertyStr(c, ctor, "ST_HAS_NEW_VERSION", JS_NewInt32(c, 2));
+                JS_SetPropertyStr(c, ctor, "DL_SUCCESS", JS_NewInt32(c, 0));
+                JS_SetPropertyStr(c, ctor, "INS_SUCCESS", JS_NewInt32(c, 0));
             }
+            JS_SetPropertyStr(c, defObj, spec.alias, JS_DupValue(c, ctor));
+            JS_SetPropertyStr(c, ctor, spec.alias, JS_DupValue(c, ctor));
+            JS_SetModuleExport(c, m, spec.alias, JS_DupValue(c, ctor));
+            JS_SetModuleExport(c, m, "default", ctor);
+            JS_FreeValue(c, defObj);
+            return 0;
         }
-        JS_SetPropertyStr(c, defObj, spec.alias, JS_DupValue(c, ctor));
-        JS_SetModuleExport(c, m, spec.alias, ctor);
     }
     JS_SetModuleExport(c, m, "default", defObj);
     return 0;
@@ -3730,6 +3849,7 @@ JSModuleDef *buildSimpleCModule(JSContext *ctx, const char *modName,
     return m;
 }
 
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
 JSValue js_ai_getStatus(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv);
 JSValue js_ai_getModels(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv);
 JSValue js_ai_selectModel(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv);
@@ -3842,10 +3962,12 @@ JSModuleDef *loadWifiModule(JSContext *ctx, const char *name) {
     };
     return buildSimpleCModule(ctx, name, kEntries, "Wifi");
 }
+#endif // !OF_PLATFORM_YOUDAO_STOCK
 
 JSModuleDef *loadPmModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"getInstalledPackages", js_pm_list, 1},
+        {"getPackagesByCategory", js_pm_getPackagesByCategory, 1},
         {"listPackages", js_pm_list, 1},
         {"getPackageInfo", js_pm_getPackageInfo, 1},
         {"installPackage", js_pm_installPackage, 1},
@@ -3858,8 +3980,10 @@ JSModuleDef *loadPmModule(JSContext *ctx, const char *name) {
         {"stopApp", js_pm_stopApp, 1},
         {"killApp", js_pm_stopApp, 1},
         {"uninstall", js_pm_uninstall, 1},
-        {"on", js_noop_stub, 2},
-        {"off", js_noop_stub, 2},
+        {"on", js_global_on, 2},
+        {"off", js_global_off, 2},
+        {"subscribe", js_global_on, 2},
+        {"unsubscribe", js_global_off, 2},
     };
     return buildSimpleCModule(ctx, name, kEntries, "PM");
 }
@@ -3877,8 +4001,10 @@ JSModuleDef *loadAmModule(JSContext *ctx, const char *name) {
         {"closeApp", js_am_closeApp, 1},
         {"hasWindowFocus", js_am_hasWindowFocus, 0},
         {"isAttachedToWindow", js_am_isAttachedToWindow, 0},
-        {"on", js_noop_stub, 2},
-        {"off", js_noop_stub, 2},
+        {"on", js_global_on, 2},
+        {"off", js_global_off, 2},
+        {"subscribe", js_global_on, 2},
+        {"unsubscribe", js_global_off, 2},
     };
     return buildSimpleCModule(ctx, name, kEntries, "AM");
 }
@@ -3946,6 +4072,7 @@ JSModuleDef *loadSqlite3Module(JSContext *ctx, const char *name) {
     return buildSimpleCModule(ctx, name, kEntries, "Database", js_sqlite_db_ctor, 2);
 }
 
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
 JSModuleDef *loadBrightnessModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
         {"getBrightness", js_global_getBrightness, 0},
@@ -3957,6 +4084,7 @@ JSModuleDef *loadBrightnessModule(JSContext *ctx, const char *name) {
     };
     return buildSimpleCModule(ctx, name, kEntries, "Brightness");
 }
+#endif // !OF_PLATFORM_YOUDAO_STOCK
 
 JSModuleDef *loadHttpModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
@@ -3970,6 +4098,7 @@ JSModuleDef *loadHttpModule(JSContext *ctx, const char *name) {
     return buildSimpleCModule(ctx, name, kEntries, "Http");
 }
 
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
 // ======================= "ocr" / "scan" / "asr" / "voice" / "ai" modules (openpen-aid) =======================
 static uint64_t g_aidReqSeq = 1;
 
@@ -4199,6 +4328,7 @@ JSValue callAidAsync(JSContext *ctx, const std::string &method, const std::strin
         });
     return promise;
 }
+#endif // !OF_PLATFORM_YOUDAO_STOCK
 
 std::string resolveAppLocalPath(JSContext *ctx, const std::string &p) {
     if (p.empty()) return {};
@@ -4254,6 +4384,7 @@ std::string extractOptStrProp(JSContext *ctx, JSValueConst v, const char *prop, 
     return out;
 }
 
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
 JSValue js_ocr_on(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
     registerAidEventListener(ctx, "__of_ocr_evmap", argc, argv);
     return JS_UNDEFINED;
@@ -4400,6 +4531,84 @@ JSModuleDef *loadAiModule(JSContext *ctx, const char *name) {
     };
     return buildSimpleCModule(ctx, name, kEntries, "Ai");
 }
+#endif // !OF_PLATFORM_YOUDAO_STOCK
+
+JSValue js_updater_getUpdateInfo(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "status", JS_NewInt32(ctx, 0)); // ST_UP_TO_DATE
+    JS_SetPropertyStr(ctx, obj, "hasUpdate", JS_FALSE);
+    JS_SetPropertyStr(ctx, obj, "version", JS_NewString(ctx, "1.0.0"));
+    invokeSuccessIfPresent(ctx, argc, argv, obj);
+    return makeResolvedPromise(ctx, obj);
+}
+
+JSValue js_updater_failAsync(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    JSValue res = JS_NewInt32(ctx, 1);
+    invokeSuccessIfPresent(ctx, argc, argv, res);
+    return makeResolvedPromise(ctx, res);
+}
+
+JSValue js_service_proxy_connect(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    invokeSuccessIfPresent(ctx, argc, argv, JS_TRUE);
+    return makeResolvedPromise(ctx, JS_TRUE);
+}
+
+JSValue js_service_proxy_sendCommand(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+    if (argc >= 3 && JS_IsFunction(ctx, argv[2])) {
+        JSValue args[2] = {JS_NewInt32(ctx, 0), JS_NewString(ctx, "")};
+        JSValue r = JS_Call(ctx, argv[2], JS_UNDEFINED, 2, args);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, args[0]);
+        JS_FreeValue(ctx, args[1]);
+        return makeResolvedPromise(ctx, JS_NewString(ctx, ""));
+    }
+    JSValue empty = JS_NewObject(ctx);
+    invokeSuccessIfPresent(ctx, argc, argv, empty);
+    return makeResolvedPromise(ctx, empty);
+}
+
+JSModuleDef *loadUpdaterModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"isReady", js_stub_true, 0},
+        {"getUpdateInfo", js_updater_getUpdateInfo, 1},
+        {"startDownload", js_updater_failAsync, 1},
+        {"installUpdate", js_updater_failAsync, 1},
+        {"markCacheExpired", js_updater_failAsync, 1},
+        {"clearCache", js_noop_stub, 0},
+        {"on", js_global_on, 2},
+        {"off", js_global_off, 2},
+        {"subscribe", js_global_on, 2},
+        {"unsubscribe", js_global_off, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Updater");
+}
+
+JSModuleDef *loadServiceProxyModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"isConnected", js_stub_false, 0},
+        {"connect", js_service_proxy_connect, 2},
+        {"sendCommand", js_service_proxy_sendCommand, 2},
+        {"disconnect", js_stub_true, 0},
+        {"on", js_global_on, 2},
+        {"off", js_global_off, 2},
+        {"subscribe", js_global_on, 2},
+        {"unsubscribe", js_global_off, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "ServiceProxy");
+}
+
+JSModuleDef *loadServiceModule(JSContext *ctx, const char *name) {
+    static const ExportEntry kEntries[] = {
+        {"startService", js_service_proxy_connect, 2},
+        {"startServiceProvider", js_service_proxy_connect, 2},
+        {"tryFinishApp", js_stub_true, 0},
+        {"on", js_global_on, 2},
+        {"off", js_global_off, 2},
+        {"subscribe", js_global_on, 2},
+        {"unsubscribe", js_global_off, 2},
+    };
+    return buildSimpleCModule(ctx, name, kEntries, "Service");
+}
 
 JSModuleDef *loadStubModule(JSContext *ctx, const char *name) {
     static const ExportEntry kEntries[] = {
@@ -4413,8 +4622,10 @@ JSModuleDef *loadStubModule(JSContext *ctx, const char *name) {
         {"stop", js_noop_stub, 1},
         {"report", js_noop_stub, 1},
         {"log", js_noop_stub, 2},
-        {"on", js_noop_stub, 2},
-        {"off", js_noop_stub, 2},
+        {"on", js_global_on, 2},
+        {"off", js_global_off, 2},
+        {"subscribe", js_global_on, 2},
+        {"unsubscribe", js_global_off, 2},
     };
     const char *alias = nullptr;
     if (strcmp(name, "bluetooth") == 0) alias = "Bluetooth";
@@ -4428,16 +4639,44 @@ JSModuleDef *loadStubModule(JSContext *ctx, const char *name) {
 
 } // namespace
 
+void registerCoreSystemJsapis(WlCairoWindow *window,
+                              PackageManager *pkgMgr,
+                              const SystemSessionHooks &hooks) {
+    g_win = window;
+    g_pkg = pkgMgr;
+    g_hooks = hooks;
+
+    registerCModuleLoader("pm", loadPmModule);
+    registerCModuleLoader("$am", loadAmModule);
+    registerCModuleLoader("am", loadAmModule);
+    registerCModuleLoader("ams", loadAmModule);
+    registerCModuleLoader("fs", loadFsModule);
+    registerCModuleLoader("storage", loadStorageModule);
+    registerCModuleLoader("system_kv", loadStorageModule);
+    registerCModuleLoader("kv", loadStorageModule);
+    registerCModuleLoader("crypto", loadCryptoModule);
+    registerCModuleLoader("zip", loadZipModule);
+    registerCModuleLoader("sqlite3", loadSqlite3Module);
+    registerCModuleLoader("http", loadHttpModule);
+    registerCModuleLoader("$http", loadHttpModule);
+    registerCModuleLoader("fetch", loadHttpModule);
+    registerCModuleLoader("updater", loadUpdaterModule);
+    registerCModuleLoader("$service_proxy", loadServiceProxyModule);
+    registerCModuleLoader("$service", loadServiceModule);
+    registerCModuleLoader("service", loadServiceModule);
+    registerCModuleLoader("dlink", loadStubModule);
+}
+
 void registerAllSystemJsapis(WlCairoWindow *window,
                              PackageManager *pkgMgr,
                              PowerManager *powerMgr,
                              const SystemSessionHooks &hooks) {
-    g_win = window;
-    g_pkg = pkgMgr;
     g_pwr = powerMgr;
-    g_hooks = hooks;
     setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
 
+    registerCoreSystemJsapis(window, pkgMgr, hooks);
+
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
     registerCModuleLoader("global", loadGlobalModule);
     registerCModuleLoader("systemInfo", loadSystemInfoModule);
     registerCModuleLoader("batteryInfo", loadBatteryModule);
@@ -4447,21 +4686,8 @@ void registerAllSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("audioPlayer", loadSoundModule);
     registerCModuleLoader("mediaPlayer", loadSoundModule);
     registerCModuleLoader("wifi", loadWifiModule);
-    registerCModuleLoader("pm", loadPmModule);
-    registerCModuleLoader("$am", loadAmModule);
-    registerCModuleLoader("am", loadAmModule);
-    registerCModuleLoader("fs", loadFsModule);
-    registerCModuleLoader("storage", loadStorageModule);
-    registerCModuleLoader("system_kv", loadStorageModule);
-    registerCModuleLoader("kv", loadStorageModule);
-    registerCModuleLoader("crypto", loadCryptoModule);
-    registerCModuleLoader("zip", loadZipModule);
-    registerCModuleLoader("sqlite3", loadSqlite3Module);
     registerCModuleLoader("brightness", loadBrightnessModule);
     registerCModuleLoader("screen", loadBrightnessModule);
-    registerCModuleLoader("http", loadHttpModule);
-    registerCModuleLoader("$http", loadHttpModule);
-    registerCModuleLoader("fetch", loadHttpModule);
     registerCModuleLoader("ocr", loadOcrModule);
     registerCModuleLoader("scan", loadOcrModule);
     registerCModuleLoader("asr", loadAsrModule);
@@ -4472,12 +4698,18 @@ void registerAllSystemJsapis(WlCairoWindow *window,
     registerCModuleLoader("aiModel", loadAiModule);
 
     for (const char *stub : {"bluetooth", "headSetInfo", "buttonEvent", "gsensor",
-                             "logmanager", "ota", "updater", "uploadapplog",
-                             "dictpenHome", "$service_proxy"}) {
+                             "logmanager", "ota", "uploadapplog",
+                             "dictpenHome"}) {
         registerCModuleLoader(stub, loadStubModule);
     }
+#endif
 }
 
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+int dispatchAidEventToJs(JSContext *, const std::string &, const std::string &) {
+    return 0;
+}
+#else
 int dispatchAidEventToJs(JSContext *ctx, const std::string &eventType, const std::string &rawJson) {
     if (!ctx || rawJson.empty()) return 0;
 
@@ -4545,5 +4777,6 @@ int dispatchAidEventToJs(JSContext *ctx, const std::string &eventType, const std
     }
     return invoked;
 }
+#endif // OF_PLATFORM_YOUDAO_STOCK
 
 } // namespace openfalcon

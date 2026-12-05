@@ -970,6 +970,9 @@ void Gles2Renderer::prefetchSubtreeImages(DomNode *node,
         }
     }
 
+    if (!node->style.backgroundImage.empty()) {
+        (void)imgResolver(node->style.backgroundImage, nullptr);
+    }
     if (node->tag == "image" || node->tag == "img") {
         auto it = node->attrs.find("src");
         if (it != node->attrs.end() && !it->second.empty()) {
@@ -987,6 +990,82 @@ void Gles2Renderer::prefetchSubtreeImages(DomNode *node,
     }
 }
 
+namespace {
+
+struct GlStackingLayer {
+    DomNode *node;
+    float parentX;
+    float parentY;
+    float parentOpacity;
+    float clipX0, clipY0, clipX1, clipY1;
+    bool hasAncestorClip;
+    int order;
+};
+
+void collectGlStackingLayers(DomNode *container,
+                             float childX,
+                             float childY,
+                             float effOpacity,
+                             int stripOffsetY,
+                             float clipX0, float clipY0, float clipX1, float clipY1,
+                             bool hasAncestorClip,
+                             int &orderCounter,
+                             std::vector<GlStackingLayer> &negLayers,
+                             std::vector<GlStackingLayer> &posLayers) {
+    for (DomNode *ch : container->children) {
+        if (!ch || ch->style.displayNone || ch->tag == "#comment" || ch->style.opacity <= 0.002f) {
+            continue;
+        }
+        if (ch->style.zIndex != 0) {
+            GlStackingLayer item{
+                ch, childX, childY, effOpacity,
+                clipX0, clipY0, clipX1, clipY1, hasAncestorClip,
+                orderCounter++
+            };
+            if (ch->style.zIndex < 0) negLayers.push_back(item);
+            else posLayers.push_back(item);
+            continue;
+        }
+        if (ch->minSubtreeZ == 0 && ch->maxSubtreeZ == 0) {
+            continue;
+        }
+        const bool chFixed = (ch->style.position == PositionType::Fixed);
+        float cnx = chFixed ? ch->layout.x : (childX + ch->layout.x);
+        float cny = chFixed ? (static_cast<float>(stripOffsetY) + ch->layout.y) : (childY + ch->layout.y);
+        float nextCx0 = chFixed ? 0.0f : clipX0;
+        float nextCy0 = chFixed ? 0.0f : clipY0;
+        float nextCx1 = chFixed ? 0.0f : clipX1;
+        float nextCy1 = chFixed ? 0.0f : clipY1;
+        bool nextHasClip = chFixed ? false : hasAncestorClip;
+        bool chClips = ch->style.overflowHidden || ch->isScrollable() ||
+                       (ch->style.borderRadius > 0.5f && !ch->children.empty());
+        if (chClips) {
+            if (nextHasClip) {
+                nextCx0 = std::max(nextCx0, cnx);
+                nextCy0 = std::max(nextCy0, cny);
+                nextCx1 = std::min(nextCx1, cnx + ch->layout.w);
+                nextCy1 = std::min(nextCy1, cny + ch->layout.h);
+            } else {
+                nextCx0 = cnx;
+                nextCy0 = cny;
+                nextCx1 = cnx + ch->layout.w;
+                nextCy1 = cny + ch->layout.h;
+                nextHasClip = true;
+            }
+            if ((nextCx1 <= nextCx0 || nextCy1 <= nextCy0) && !ch->hasFixedDescendant) {
+                continue;
+            }
+        }
+        float subX = ch->isScrollable() ? (cnx - ch->scrollX) : cnx;
+        float subY = ch->isScrollable() ? (cny - ch->scrollY) : cny;
+        collectGlStackingLayers(ch, subX, subY, effOpacity * ch->style.opacity, stripOffsetY,
+                                nextCx0, nextCy0, nextCx1, nextCy1, nextHasClip,
+                                orderCounter, negLayers, posLayers);
+    }
+}
+
+} // namespace
+
 void Gles2Renderer::paintNodeGl(DomNode *node,
                                 float baseX,
                                 float baseY,
@@ -994,13 +1073,36 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
                                 int stripOffsetY,
                                 int logicalW,
                                 int logicalH,
-                                const ImageResolver &imgResolver) {
+                                const ImageResolver &imgResolver,
+                                bool isStackingRoot) {
     if (!node || node->style.displayNone || node->tag == "#comment") return;
     const LayoutBox &box = node->layout;
     const ComputedStyle &st = node->style;
 
-    float nx = (st.position == PositionType::Fixed) ? box.x : (baseX + box.x);
-    float ny = (st.position == PositionType::Fixed) ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
+    if (st.opacity <= 0.002f) {
+        return;
+    }
+
+    const bool selfIsFixed = (st.position == PositionType::Fixed);
+    float nx = selfIsFixed ? box.x : (baseX + box.x);
+    float ny = selfIsFixed ? (static_cast<float>(stripOffsetY) + box.y) : (baseY + box.y);
+
+    std::vector<ClipState> savedClips;
+    if (selfIsFixed && mClipStack.size() > 1) {
+        savedClips.assign(mClipStack.begin() + 1, mClipStack.end());
+        mClipStack.resize(1);
+        applyClipState(mClipStack.back());
+    }
+    struct FixedClipRestore {
+        Gles2Renderer *self;
+        std::vector<ClipState> &saved;
+        ~FixedClipRestore() {
+            if (!saved.empty()) {
+                self->mClipStack.insert(self->mClipStack.end(), saved.begin(), saved.end());
+                self->applyClipState(self->mClipStack.back());
+            }
+        }
+    } restoreFixedClips{this, savedClips};
 
     // O(1) subtree viewport/clip culling using precomputed visual bounds
     if (!node->hasFixedDescendant && !mClipStack.empty()) {
@@ -1020,33 +1122,53 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         }
     }
 
-    if (box.w <= 0.1f || box.h <= 0.1f || st.opacity <= 0.002f) {
+    const bool zeroBox = (box.w <= 0.1f || box.h <= 0.1f);
+    if (zeroBox) {
         if ((node->tag == "image" || node->tag == "img") && imgResolver) {
             auto it = node->attrs.find("src");
             if (it != node->attrs.end() && !it->second.empty()) {
                 (void)imgResolver(it->second, node);
             }
         }
-        return;
+        if (!st.backgroundImage.empty() && imgResolver) {
+            (void)imgResolver(st.backgroundImage, nullptr);
+        }
+        if (node->children.empty() || node->tag == "text" ||
+            ((st.overflowHidden || node->isScrollable()) && !node->hasFixedDescendant)) {
+            return;
+        }
     }
 
     float effOpacity = baseOpacity * st.opacity;
 
-    if (st.backgroundColor.isVisible()) {
-        emitSolidRoundedRect(nx, ny, box.w, box.h, st.borderRadius,
-                             st.backgroundColor.r, st.backgroundColor.g,
-                             st.backgroundColor.b, st.backgroundColor.a * effOpacity);
+    if (!zeroBox) {
+        if (st.backgroundColor.isVisible()) {
+            emitSolidRoundedRect(nx, ny, box.w, box.h, st.borderRadius,
+                                 st.backgroundColor.r, st.backgroundColor.g,
+                                 st.backgroundColor.b, st.backgroundColor.a * effOpacity);
+        }
+        if (!st.backgroundImage.empty()) {
+            const GlTexEntry *bgImg = resolveImageTex(st.backgroundImage, nullptr, imgResolver);
+            if (bgImg && bgImg->w > 0 && bgImg->h > 0) {
+                emitTexturedQuad(bgImg->tex,
+                                 nx, ny, box.w, box.h,
+                                 nx, ny, box.w, box.h,
+                                 st.borderRadius, effOpacity);
+            }
+        }
     }
 
     // Childless <image> nodes are already SDF-clipped analytically in emitTexturedQuad,
     // avoiding 2 redundant VBO flushes + glScissor state changes per visible icon!
     bool doClip = st.overflowHidden || node->isScrollable() ||
-                  (st.borderRadius > 0.5f && !node->children.empty());
+                  (!zeroBox && st.borderRadius > 0.5f && !node->children.empty());
     if (doClip) {
-        pushClip(nx, ny, box.w, box.h, st.borderRadius);
+        pushClip(nx, ny, std::max(0.0f, box.w), std::max(0.0f, box.h), zeroBox ? 0.0f : st.borderRadius);
     }
 
-    if (node->tag == "image" || node->tag == "img") {
+    if (zeroBox) {
+        // Skip self content rendering for 0-area wrapper containers while still traversing children below
+    } else if (node->tag == "image" || node->tag == "img") {
         auto itSrc = node->attrs.find("src");
         static const std::string kEmpty;
         const std::string &src = (itSrc != node->attrs.end()) ? itSrc->second : kEmpty;
@@ -1167,34 +1289,63 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
     if (node->tag != "text") {
         float childX = node->isScrollable() ? (nx - node->scrollX) : nx;
         float childY = node->isScrollable() ? (ny - node->scrollY) : ny;
-        bool hasNonZeroZ = false;
-        for (DomNode *ch : node->children) {
-            if (ch && ch->style.zIndex != 0) {
-                hasNonZeroZ = true;
-                break;
-            }
-        }
-        if (hasNonZeroZ) {
-            std::vector<DomNode *> ordered = node->children;
-            std::stable_sort(ordered.begin(), ordered.end(), [](const DomNode *a, const DomNode *b) {
-                return (a ? a->style.zIndex : 0) < (b ? b->style.zIndex : 0);
-            });
-            for (DomNode *ch : ordered) {
+
+        if (isStackingRoot && (node->minSubtreeZ < 0 || node->maxSubtreeZ > 0)) {
+            std::vector<GlStackingLayer> negLayers;
+            std::vector<GlStackingLayer> posLayers;
+            int orderCounter = 0;
+            collectGlStackingLayers(node, childX, childY, effOpacity, stripOffsetY,
+                                    0.0f, 0.0f, 0.0f, 0.0f, false,
+                                    orderCounter, negLayers, posLayers);
+
+            auto cmpLayer = [](const GlStackingLayer &a, const GlStackingLayer &b) {
+                if (a.node->style.zIndex != b.node->style.zIndex) {
+                    return a.node->style.zIndex < b.node->style.zIndex;
+                }
+                return a.order < b.order;
+            };
+
+            auto paintLayers = [&](std::vector<GlStackingLayer> &layers) {
+                if (layers.empty()) return;
+                std::sort(layers.begin(), layers.end(), cmpLayer);
+                for (const auto &ly : layers) {
+                    bool pushedExtraClip = false;
+                    if (ly.hasAncestorClip && ly.node->style.position != PositionType::Fixed) {
+                        pushClip(ly.clipX0, ly.clipY0,
+                                 std::max(0.0f, ly.clipX1 - ly.clipX0),
+                                 std::max(0.0f, ly.clipY1 - ly.clipY0), 0.0f);
+                        pushedExtraClip = true;
+                    }
+                    paintNodeGl(ly.node, ly.parentX, ly.parentY, ly.parentOpacity,
+                                stripOffsetY, logicalW, logicalH, imgResolver, /*isStackingRoot=*/true);
+                    if (pushedExtraClip) {
+                        popClip();
+                    }
+                }
+            };
+
+            paintLayers(negLayers);
+            for (DomNode *ch : node->children) {
+                if (!ch || ch->style.zIndex != 0) continue;
                 if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
                     continue;
                 }
-                paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH, imgResolver);
+                paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH,
+                            imgResolver, /*isStackingRoot=*/false);
             }
+            paintLayers(posLayers);
         } else {
             for (DomNode *ch : node->children) {
+                if (!ch || (!isStackingRoot && ch->style.zIndex != 0)) continue;
                 if (ch->tag == "#text" && node->children.size() > 1 && ch->isWhitespaceOnlyText()) {
                     continue;
                 }
-                paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH, imgResolver);
+                paintNodeGl(ch, childX, childY, effOpacity, stripOffsetY, logicalW, logicalH,
+                            imgResolver, /*isStackingRoot=*/false);
             }
         }
 
-        if (node->isScrollable()) {
+        if (!zeroBox && node->isScrollable() && !node->isSliderCarousel()) {
             auto itSb = node->attrs.find("show-scrollbar");
             if (itSb == node->attrs.end()) itSb = node->attrs.find("showScrollbar");
             bool showBar = (itSb == node->attrs.end() || itSb->second != "false");
@@ -1222,7 +1373,7 @@ void Gles2Renderer::paintNodeGl(DomNode *node,
         popClip();
     }
 
-    if (st.borderColor.isVisible()) {
+    if (!zeroBox && st.borderColor.isVisible()) {
         float bw = std::max({st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth});
         if (bw > 0.1f) {
             float ba = st.borderColor.a * effOpacity;

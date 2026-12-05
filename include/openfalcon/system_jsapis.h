@@ -25,6 +25,10 @@ struct SystemSessionHooks {
     std::function<bool(const std::string &appId)> stopApp;
 };
 
+void registerCoreSystemJsapis(WlCairoWindow *window,
+                              PackageManager *pkgMgr,
+                              const SystemSessionHooks &hooks = {});
+
 void registerAllSystemJsapis(WlCairoWindow *window,
                              PackageManager *pkgMgr,
                              PowerManager *powerMgr,

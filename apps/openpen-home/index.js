@@ -23,6 +23,7 @@ export default {
       wifiText: "Wi-Fi",
       apps: [],
       runningMap: {},
+      runningCount: 0,
       audioPlaying: false,
       audioPaused: false,
       audioAppId: "",
@@ -83,20 +84,24 @@ export default {
       try {
         const rlist = (pm.getRunningApps && pm.getRunningApps()) || [];
         const map = {};
+        let count = 0;
         if (Array.isArray(rlist)) {
           for (let i = 0; i < rlist.length; i++) {
             const item = rlist[i];
-            if (item && item.appid) {
+            if (item && item.appid && item.appid !== "openpen-home") {
               map[item.appid] = {
                 playingAudio: !!item.playingAudio,
                 foreground: !!item.foreground
               };
+              count++;
             }
           }
         }
         this.runningMap = map;
+        this.runningCount = count;
       } catch (_) {
         this.runningMap = {};
+        this.runningCount = 0;
       }
       try {
         const ast = pm.getAudioStatus ? pm.getAudioStatus() : null;
@@ -134,6 +139,17 @@ export default {
     resumeAudioApp() {
       if (!this.audioAppId) return;
       pm.startApp(this.audioAppId, "index");
+    },
+    closeBgApp(app) {
+      if (!app || !app.appid) return;
+      try {
+        if (pm.stopApp) pm.stopApp(app.appid);
+        $falcon.toast("已关闭 " + (app.appName || app.appid));
+      } catch (_) {}
+      this.refreshRunningState();
+    },
+    openTasks() {
+      $falcon.navTo("tasks");
     },
     openSettings() {
       $falcon.navTo("settings");
@@ -207,6 +223,37 @@ export default {
       justifyContent: "center",
       alignItems: "center",
       marginLeft: "8px"
+    },
+    pillWifi: {
+      height: "28px",
+      maxWidth: "155px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      backgroundColor: "#0d0d10",
+      borderWidth: "1px",
+      borderColor: "#242429",
+      borderRadius: "14px",
+      justifyContent: "center",
+      alignItems: "center",
+      marginLeft: "8px",
+      overflow: "hidden"
+    },
+    pillTasks: {
+      height: "28px",
+      paddingLeft: "10px",
+      paddingRight: "10px",
+      backgroundColor: "#0c1b2a",
+      borderWidth: "1px",
+      borderColor: "#254b73",
+      borderRadius: "14px",
+      justifyContent: "center",
+      alignItems: "center",
+      marginLeft: "8px"
+    },
+    pillTasksText: {
+      fontSize: "14px",
+      color: "#64d2ff",
+      maxLines: "1"
     },
     pillText: {
       fontSize: "14px",
@@ -323,6 +370,26 @@ export default {
       color: "#64d2ff",
       textAlign: "center",
       maxLines: "1"
+    },
+    cardCloseBtn: {
+      position: "absolute",
+      top: "8px",
+      right: "8px",
+      width: "30px",
+      height: "30px",
+      borderRadius: "15px",
+      backgroundColor: "#2a1215",
+      borderWidth: "1px",
+      borderColor: "#7a262c",
+      alignItems: "center",
+      justifyContent: "center",
+      zIndex: "5"
+    },
+    cardCloseTxt: {
+      fontSize: "18px",
+      fontWeight: "bold",
+      color: "#ff6961",
+      textAlign: "center"
     }
   },
   render(h) {
@@ -337,11 +404,7 @@ export default {
         ? "♪ 后台播放中"
         : (isResident ? ("● 后台常驻 · v" + (app.version || "1.0")) : ("v" + (app.version || "1.0")));
 
-      return h("div", {
-        key: app.appid,
-        staticClass: [cardCls],
-        on: { click: () => this.launchApp(app) }
-      }, [
+      const cardChildren = [
         h("div", { staticClass: ["iconWrap"] }, [
           app.icon
             ? h("image", { staticClass: ["iconImg"], attrs: { src: app.icon, resize: "contain" } })
@@ -349,7 +412,28 @@ export default {
         ]),
         h("text", { staticClass: ["appTitle"] }, [app.appName || app.appid]),
         h("text", { staticClass: [subCls] }, [subText])
-      ]);
+      ];
+      if (isResident || isPlaying) {
+        cardChildren.push(
+          h("div", {
+            staticClass: ["cardCloseBtn"],
+            on: {
+              click: (e) => {
+                if (e && e.stopPropagation) e.stopPropagation();
+                this.closeBgApp(app);
+              }
+            }
+          }, [
+            h("text", { staticClass: ["cardCloseTxt"] }, ["×"])
+          ])
+        );
+      }
+
+      return h("div", {
+        key: app.appid,
+        staticClass: [cardCls],
+        on: { click: () => this.launchApp(app) }
+      }, cardChildren);
     });
 
     // Built-in pure-black System Settings card
@@ -388,7 +472,12 @@ export default {
       h("div", { staticClass: ["topbar"] }, [
         h("div", { staticClass: ["brandRow"] }, brandChildren),
         h("div", { staticClass: ["statusRow"] }, [
-          h("div", { staticClass: ["pill"], on: { click: () => this.openSettings() } }, [
+          ...(this.runningCount > 0 ? [
+            h("div", { staticClass: ["pillTasks"], on: { click: () => this.openTasks() } }, [
+              h("text", { staticClass: ["pillTasksText"] }, ["后台 " + this.runningCount])
+            ])
+          ] : []),
+          h("div", { staticClass: ["pillWifi"], on: { click: () => this.openSettings() } }, [
             h("text", { staticClass: ["pillText"] }, ["Wi-Fi: " + this.wifiText])
           ]),
           h("div", { staticClass: ["pill"] }, [

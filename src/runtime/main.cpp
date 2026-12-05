@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "jquick/jquick_abi.h"
-#include "openfalcon/aid_client.h"
-#include "openfalcon/audio_player.h"
 #include "openfalcon/dom_bridge.h"
 #include "openfalcon/pkg_manager.h"
-#include "openfalcon/power_manager.h"
+#include "openfalcon/platform_config.h"
 #include "openfalcon/renderer.h"
 #include "openfalcon/system_jsapis.h"
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+#include "openfalcon/aid_client.h"
+#include "openfalcon/audio_player.h"
+#include "openfalcon/power_manager.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -145,6 +148,16 @@ std::string executableDir() {
     return (sl != std::string::npos) ? s.substr(0, sl) : ".";
 }
 
+std::string runtimeModuleDir() {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void *>(&onSignal), &info) && info.dli_fname) {
+        std::string s(info.dli_fname);
+        size_t sl = s.rfind('/');
+        if (sl != std::string::npos) return s.substr(0, sl);
+    }
+    return executableDir();
+}
+
 std::string findFirstExisting(const std::vector<std::string> &candidates) {
     struct stat st{};
     for (const auto &c : candidates) {
@@ -225,9 +238,16 @@ std::string urlEncodeComponent(const std::string &s) {
 class RuntimeHost {
 public:
     bool init(bool stripMode, const std::string &sockPath) {
+        mProfile = openfalcon::detectPlatformProfile(stripMode);
+        mHomeAppId = mProfile.defaultHomeAppId;
+        mPkgMgr.setReadOnlyStockMode(mProfile.readOnlyStockFs);
+
         std::string exe = executableDir();
+        std::string modDir = runtimeModuleDir();
         std::string vuePath = findFirstExisting({
+            modDir + "/vue.runtime.common.prod.js",
             "/usr/share/openfalcon/vue.runtime.common.prod.js",
+            "/etc/miniapp/resources/vue.runtime.common.prod.js",
             exe + "/../third_party/vue2/vue.runtime.common.prod.js",
             exe + "/../../third_party/vue2/vue.runtime.common.prod.js",
             "./third_party/vue2/vue.runtime.common.prod.js"
@@ -238,6 +258,7 @@ public:
         }
         mVueRuntimeJs = readTextFile(vuePath);
 
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
         mHomeAppDir = findFirstExisting({
             "/usr/share/openfalcon/apps/openpen-home",
             exe + "/../apps/openpen-home",
@@ -248,18 +269,21 @@ public:
             fprintf(stderr, "[OpenFalcon] Cannot find built-in apps/openpen-home\n");
             return false;
         }
+#endif
 
-        if (!mWindow.init(stripMode, 800, 254, 113)) {
+        if (!mWindow.init(mProfile.stripMode, mProfile.screenWidth, mProfile.screenHeight,
+                          mProfile.yOffset, !mProfile.readOnlyStockFs)) {
             return false;
         }
 
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
         mPowerMgr = std::make_unique<openfalcon::PowerManager>(&mWindow, nullptr);
         mPowerMgr->init();
 
         mPowerMgr->setGoHomeCallback([this]() {
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
-                mPendingLaunchApp = "openpen-home";
+                mPendingLaunchApp = mHomeAppId;
                 mPendingLaunchPage = "index";
                 mPendingForceCloseCurrent = false;
             }
@@ -302,14 +326,19 @@ public:
             wakeMainLooper();
         });
 
-        mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly) {
+        mWindow.setPreTouchCallback([this](openfalcon::TouchPhase phase) {
             if (mPowerMgr->isScreenOff()) {
                 if (phase == openfalcon::TouchPhase::Up) {
                     mPowerMgr->setScreenOff(false);
                 }
-                return;
+                return false;
             }
             mPowerMgr->notifyUserActivity();
+            return true;
+        });
+#endif
+
+        mWindow.setTouchCallback([this](openfalcon::TouchPhase phase, float lx, float ly) {
             if (auto *dom = activeDom()) {
                 dom->onTouch(phase, lx, ly);
             }
@@ -326,10 +355,19 @@ public:
             fprintf(stderr, "[OpenFalcon] Warning: could not bind debug socket %s\n", sockPath.c_str());
         }
 
+        // Ensure main thread has a valid Looper before any native JSAPI plugin initializes
+        JQuick::Looper::prepareMainLooper();
+
         // Bootstrap temporary parser runtime to initialize package registry
         JSRuntime *tmpRt = JS_NewRuntime();
         JSContext *tmpCtx = JS_NewContext(tmpRt);
         mPkgMgr.ensureDirectoriesAndRegistry(tmpCtx);
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        std::string resolvedHome = mPkgMgr.resolveAppIdAlias(tmpCtx, "HOME");
+        if (!resolvedHome.empty() && resolvedHome != "HOME") {
+            mHomeAppId = resolvedHome;
+        }
+#endif
         JS_FreeContext(tmpCtx);
         JS_FreeRuntime(tmpRt);
 
@@ -337,9 +375,14 @@ public:
         JQuick::registerGetAppDataDirFunc([](const std::string &appid) -> std::string {
             return appid.empty() ? std::string() : ("/userdisk/miniapp/data/mini_app/data/" + appid);
         });
+        JQuick::registerExchangeAppidFunc([](const std::string &appid) -> std::string {
+            if (!g_activeHost || appid.empty()) return appid;
+            return g_activeHost->resolveAppAlias(appid);
+        });
         auto onJQuickStartApp = [](const std::string &appid, const std::string &page,
                                    const std::map<std::string, std::string> &params) {
             if (!g_activeHost || appid.empty()) return;
+            std::string resolvedId = g_activeHost->resolveAppAlias(appid);
             std::string targetPage = page.empty() ? "index" : page;
             if (!params.empty()) {
                 bool first = (targetPage.find('?') == std::string::npos);
@@ -349,16 +392,41 @@ public:
                     targetPage += urlEncodeComponent(kv.first) + "=" + urlEncodeComponent(kv.second);
                 }
             }
-            g_activeHost->requestLaunchFromPlugin(appid, targetPage);
+            g_activeHost->requestLaunchFromPlugin(resolvedId, targetPage);
         };
         JQuick::registerStartAppFunc(onJQuickStartApp);
-        JQuick::registerStartAppServiceFunc(onJQuickStartApp);
+        JQuick::registerStartAppServiceFunc([](const std::string &appid, const std::string &page,
+                                               const std::map<std::string, std::string> & /*params*/) {
+            fprintf(stderr, "[OpenFalcon] Background service request (non-UI): appid=%s service=%s\n",
+                    appid.c_str(), page.c_str());
+        });
         JQuick::registerCloseAppFunc([](const std::string &appid, bool force) {
             if (!g_activeHost || appid.empty()) return;
             g_activeHost->requestCloseFromPlugin(appid, force);
         });
 
-        return launchApp("openpen-home", "index");
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        mStockAdapter.init(&mWindow, [this]() {
+            requestHardwareBackFromPlugin();
+        });
+#endif
+
+        return launchApp(mHomeAppId, "index");
+    }
+
+    std::string resolveAppAlias(const std::string &idOrAlias) {
+        if (idOrAlias.empty() || idOrAlias == mHomeAppId) return idOrAlias;
+        TempJsParser parser;
+        if (!parser.ctx) return idOrAlias;
+        return mPkgMgr.resolveAppIdAlias(parser.ctx, idOrAlias);
+    }
+
+    void requestHardwareBackFromPlugin() {
+        {
+            std::lock_guard<std::mutex> lk(mControlMutex);
+            mPendingBackKey = true;
+        }
+        wakeMainLooper();
     }
 
     void requestLaunchFromPlugin(const std::string &appid, const std::string &page) {
@@ -385,10 +453,15 @@ public:
         JQuick::registerStartAppFunc(nullptr);
         JQuick::registerStartAppServiceFunc(nullptr);
         JQuick::registerCloseAppFunc(nullptr);
+        JQuick::registerExchangeAppidFunc(nullptr);
         JQuick::setTopApp("");
         JQuick::Looper::setMainLooper(JQuick::sp<JQuick::Looper>());
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        mStockAdapter.shutdown();
+#else
         openfalcon::AudioPlayerEngine::instance().shutdown();
         mAidClient.stop();
+#endif
         mControlServer.stop();
         if (mSession) {
             destroySession(std::move(mSession));
@@ -401,22 +474,70 @@ public:
             destroySession(std::move(bg));
         }
         reapRetiredSessions(true);
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
         if (mPowerMgr) mPowerMgr->shutdown();
+#endif
         mWindow.shutdown();
     }
 
-    bool launchApp(const std::string &appId, const std::string &entryPage, bool forceCloseCurrent = false) {
+    void eraseFromBackStack(const std::string &appId) {
+        if (appId.empty()) return;
+        mAppBackStack.erase(std::remove(mAppBackStack.begin(), mAppBackStack.end(), appId),
+                            mAppBackStack.end());
+    }
+
+    std::string popPreviousAppOrHome() {
+        while (!mAppBackStack.empty()) {
+            std::string prev = std::move(mAppBackStack.back());
+            mAppBackStack.pop_back();
+            if (!prev.empty() && prev != mCurrentAppId &&
+                (prev == mHomeAppId || hasLiveSession(prev))) {
+                return prev;
+            }
+        }
+        return mHomeAppId;
+    }
+
+    bool launchApp(const std::string &rawAppId, const std::string &entryPage,
+                   bool forceCloseCurrent = false, bool recordBackStack = true) {
+        std::string appId = resolveAppAlias(rawAppId);
+        if (appId == mHomeAppId) {
+            mAppBackStack.clear();
+        } else if (recordBackStack && !mCurrentAppId.empty() &&
+                   mCurrentAppId != appId && mCurrentAppId != "8080222501178405") {
+            eraseFromBackStack(appId);
+            if (mAppBackStack.empty() || mAppBackStack.back() != mCurrentAppId) {
+                mAppBackStack.push_back(mCurrentAppId);
+            }
+        }
+        size_t qPos = entryPage.find('?');
+        std::string basePage = (qPos == std::string::npos) ? entryPage : entryPage.substr(0, qPos);
+        while (!basePage.empty() && basePage[0] == '/') basePage.erase(0, 1);
+        if (basePage.empty()) basePage = "index";
+        std::string bp = jsonEscapeStr(basePage);
+        std::string ep = jsonEscapeStr(entryPage.empty() ? "index" : entryPage);
+
         if (mCtx && appId == mCurrentAppId) {
             if (!entryPage.empty()) {
-                std::string ep = jsonEscapeStr(entryPage);
                 std::string navCall =
                     "(function(){ var ps = $falcon.getCurrentPages();"
-                    " var top = ps.length ? ps[ps.length-1].pageName : '';"
-                    " if (top === '" + ep + "') return;"
-                    " if ('" + ep + "' === 'index') {"
+                    " var topP = ps.length ? ps[ps.length-1] : null;"
+                    " var top = topP ? topP.pageName : '';"
+                    " if (top === '" + bp + "') {"
+                    "   if ('" + ep + "'.indexOf('?') >= 0 && topP) {"
+                    "     var q = {}; '" + ep + "'.split('?')[1].split('&').forEach(function(kv){"
+                    "       if (!kv) return; var eq = kv.indexOf('=');"
+                    "       if (eq >= 0) q[decodeURIComponent(kv.slice(0,eq))] = decodeURIComponent(kv.slice(eq+1));"
+                    "     });"
+                    "     try { if (typeof topP.onNewOptions === 'function') topP.onNewOptions(q); } catch(_){}"
+                    "     try { if (topP.$vm && typeof topP.$vm.onNewOptions === 'function') topP.$vm.onNewOptions(q); } catch(_){}"
+                    "   }"
+                    "   return;"
+                    " }"
+                    " if ('" + bp + "' === 'index') {"
                     "   while ($falcon.getCurrentPages().length > 1) $falcon.finish();"
                     "   var rem = $falcon.getCurrentPages();"
-                    "   if (!rem.length || rem[rem.length-1].pageName !== 'index') $falcon.redirectTo('index');"
+                    "   if (!rem.length || rem[rem.length-1].pageName !== 'index') $falcon.redirectTo('" + ep + "');"
                     " } else {"
                     "   $falcon.navTo('" + ep + "');"
                     " }"
@@ -458,7 +579,9 @@ public:
                 }
                 JQuick::setTopApp(mCurrentAppId);
                 JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
                 if (mPowerMgr) mPowerMgr->setDomBridge(mSession->domBridge.get());
+#endif
                 mSession->domBridge->setForeground(true);
                 if (mSession->hasNativeJsapi) {
                     mLastNativePluginAppId = mCurrentAppId;
@@ -468,23 +591,23 @@ public:
                 mSession->domBridge->dispatchLifecycleAppShow(true);
 
                 if (mCtx) {
-                    std::string ep = jsonEscapeStr(entryPage);
                     std::string navCall;
-                    if (appId == "openpen-home" && (entryPage.empty() || entryPage == "index")) {
+                    if (appId == mHomeAppId && basePage == "index") {
                         navCall =
                             "(function(){ while ($falcon.getCurrentPages().length > 1) $falcon.finish();"
                             " var rem = $falcon.getCurrentPages();"
-                            " if (!rem.length || rem[rem.length-1].pageName !== 'index') $falcon.redirectTo('index');"
+                            " if (!rem.length || rem[rem.length-1].pageName !== 'index') $falcon.redirectTo('" + ep + "');"
                             "})();";
-                    } else if (!entryPage.empty() && entryPage != "index") {
+                    } else if (basePage != "index") {
                         navCall =
                             "(function(){ var ps = $falcon.getCurrentPages();"
-                            " var top = ps.length ? ps[ps.length-1].pageName : '';"
-                            " if (top !== '" + ep + "') $falcon.navTo('" + ep + "');"
+                            " var topP = ps.length ? ps[ps.length-1] : null;"
+                            " var top = topP ? topP.pageName : '';"
+                            " if (top !== '" + bp + "') $falcon.navTo('" + ep + "');"
                             "})();";
                     } else {
                         navCall =
-                            "(function(){ if (!$falcon.getCurrentPages().length) $falcon.redirectTo('index'); })();";
+                            "(function(){ if (!$falcon.getCurrentPages().length) $falcon.redirectTo('" + ep + "'); })();";
                     }
                     JSValue nr = JS_Eval(mCtx, navCall.c_str(), navCall.size(), "<resume_nav>", JS_EVAL_TYPE_GLOBAL);
                     JS_FreeValue(mCtx, nr);
@@ -499,7 +622,7 @@ public:
         }
 
         std::string workspaceDir;
-        if (appId == "openpen-home") {
+        if (appId == "openpen-home" && !mHomeAppDir.empty()) {
             workspaceDir = mHomeAppDir;
         } else {
             JSRuntime *tmpRt = JS_NewRuntime();
@@ -513,6 +636,7 @@ public:
                 mWindow.showToast("未找到应用: " + appId);
                 return false;
             }
+            appId = info.appid;
             workspaceDir = info.pkgDir;
         }
 
@@ -562,12 +686,19 @@ public:
         }
         JQuick::setTopApp(appId);
         JQuick::Looper::setMainLooper(mSession->rtOpaque.mainLooper);
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
         if (mPowerMgr) mPowerMgr->setDomBridge(mSession->domBridge.get());
+#endif
 
-        // Register built-in OpenPenOS system JSAPIs + app's native libs/libjsapi_*.so plugins
+        // Register system JSAPIs + app's native libs/libjsapi_*.so plugins
         JQuick::clearCModuleLoaders();
         falcon::setJSModuleContext(appId);
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+        openfalcon::registerCoreSystemJsapis(&mWindow, &mPkgMgr, makeSessionHooks());
+        JQuick::restoreCModuleLoaders(mStockAdapter.systemModuleLoaders());
+#else
         openfalcon::registerAllSystemJsapis(&mWindow, &mPkgMgr, mPowerMgr.get(), makeSessionHooks());
+#endif
         mSession->hasNativeJsapi = loadAppNativeLibraries(workspaceDir + "/libs");
         if (mSession->hasNativeJsapi) {
             mLastNativePluginAppId = appId;
@@ -623,10 +754,16 @@ public:
             checkPendingNavigation();
 
             int64_t nextToastMs = mWindow.checkTimers(now);
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+            int64_t nextPowerMs = -1;
+            const bool screenOff = false;
+#else
             int64_t nextPowerMs = mPowerMgr->checkIdleAndHoldTimers(now);
+            const bool screenOff = mPowerMgr->isScreenOff();
+#endif
 
             openfalcon::DomBridge *fgDom = activeDom();
-            if (!mPowerMgr->isScreenOff() && fgDom &&
+            if (!screenOff && fgDom &&
                 (fgDom->hasPendingPreRenderEvents() || mWindow.isDirty())) {
                 if (fgDom->hasPendingPreRenderEvents()) {
                     fgDom->flushPreRenderEvents(false);
@@ -642,7 +779,7 @@ public:
                     fgDom = activeDom();
                 }
 
-                if (!mPowerMgr->isScreenOff() && mWindow.isDirty() && fgDom) {
+                if (!screenOff && mWindow.isDirty() && fgDom) {
                     fgDom->ensureLayout();
                     mWindow.renderAndPresent(fgDom->activeRoot());
                     fgDom->flushPostRenderEvents();
@@ -663,7 +800,7 @@ public:
             mergeTimeout(nextPowerMs);
             mergeTimeout(nextReapMs);
             fgDom = activeDom();
-            if (!mPowerMgr->isScreenOff() &&
+            if (!screenOff &&
                 (mWindow.isDirty() || (fgDom && fgDom->hasPendingPreRenderEvents()))) {
                 mergeTimeout(0);
             }
@@ -691,8 +828,10 @@ public:
             }
 
             if (g_quitWakeFd >= 0) pfds.push_back(pollfd{g_quitWakeFd, POLLIN, 0});
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
             size_t evStartIdx = pfds.size();
             mPowerMgr->appendPollFds(pfds);
+#endif
 
             int prc = poll(pfds.data(), pfds.size(), timeoutMs);
             if (prc < 0) continue;
@@ -712,7 +851,9 @@ public:
             if (g_quitWakeFd >= 0) {
                 ++idx;
             }
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
             mPowerMgr->processPollEvents(pfds, evStartIdx);
+#endif
         }
     }
 
@@ -770,11 +911,13 @@ private:
     }
 
     bool isAppPlayingAudio(const std::string &appId) const {
-        if (appId.empty() || appId == "openpen-home") return false;
+        if (appId.empty() || appId == mHomeAppId) return false;
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
         auto st = openfalcon::AudioPlayerEngine::instance().status();
         if (st.playing) {
             return st.appId == appId;
         }
+#endif
         if (appId == mLastNativePluginAppId && hasLiveSession(appId)) {
             return isProcessAlsaPlaybackRunning();
         }
@@ -806,8 +949,11 @@ private:
     }
 
     bool stopAppById(const std::string &targetAppId) {
-        if (targetAppId.empty() || targetAppId == "openpen-home") return false;
+        if (targetAppId.empty() || targetAppId == mHomeAppId) return false;
+        eraseFromBackStack(targetAppId);
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
         openfalcon::AudioPlayerEngine::instance().stopForApp(targetAppId);
+#endif
         for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
             if (mBackgroundSessions[i] && mBackgroundSessions[i]->appId == targetAppId) {
                 auto dead = std::move(mBackgroundSessions[i]);
@@ -820,7 +966,7 @@ private:
         if (mSession && mSession->appId == targetAppId) {
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
-                mPendingLaunchApp = "openpen-home";
+                mPendingLaunchApp = mHomeAppId;
                 mPendingLaunchPage = "index";
                 mPendingForceCloseCurrent = true;
             }
@@ -977,10 +1123,12 @@ private:
             }
 
             if (ev == "scan_start") {
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
                 if (mPowerMgr) {
                     if (mPowerMgr->isScreenOff()) mPowerMgr->setScreenOff(false);
                     mPowerMgr->notifyUserActivity();
                 }
+#endif
                 mWindow.setImeScanState(true);
                 if (!mWindow.isImeActive() && mCtx) {
                     openfalcon::dispatchAidEventToJs(mCtx, ev, raw);
@@ -1014,10 +1162,12 @@ private:
             }
 
             if (ev == "asr_start") {
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
                 if (mPowerMgr) {
                     if (mPowerMgr->isScreenOff()) mPowerMgr->setScreenOff(false);
                     mPowerMgr->notifyUserActivity();
                 }
+#endif
                 mWindow.setImeVoiceState(true, false);
                 if (!mWindow.isImeActive()) {
                     int n = mCtx ? openfalcon::dispatchAidEventToJs(mCtx, ev, raw) : 0;
@@ -1029,7 +1179,9 @@ private:
             }
 
             if (ev == "asr_level") {
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
                 if (mPowerMgr) mPowerMgr->notifyUserActivity();
+#endif
                 if (!mWindow.isImeActive() && mCtx) {
                     openfalcon::dispatchAidEventToJs(mCtx, ev, raw);
                 }
@@ -1087,13 +1239,64 @@ private:
         }
     }
 
+    static void consumeSessionNavFlags(JsSession *s,
+                                       std::string &outLaunchApp,
+                                       std::string &outLaunchPage,
+                                       bool &outWantClose,
+                                       bool &outWantExit) {
+        outLaunchApp.clear();
+        outLaunchPage.clear();
+        outWantClose = false;
+        outWantExit = false;
+        if (!s || !s->ctx) return;
+        JSContext *ctx = s->ctx;
+        JSValue global = JS_GetGlobalObject(ctx);
+
+        JSValue req = JS_GetPropertyStr(ctx, global, "__of_pending_launch");
+        if (JS_IsObject(req)) {
+            JS_SetPropertyStr(ctx, global, "__of_pending_launch", JS_UNDEFINED);
+            JSValue av = JS_GetPropertyStr(ctx, req, "appId");
+            JSValue pv = JS_GetPropertyStr(ctx, req, "page");
+            const char *as = JS_IsString(av) ? JS_ToCString(ctx, av) : nullptr;
+            const char *ps = JS_IsString(pv) ? JS_ToCString(ctx, pv) : nullptr;
+            if (as) {
+                outLaunchApp = as;
+                JS_FreeCString(ctx, as);
+            }
+            outLaunchPage = ps ? ps : "index";
+            if (ps) JS_FreeCString(ctx, ps);
+            JS_FreeValue(ctx, av);
+            JS_FreeValue(ctx, pv);
+        }
+        JS_FreeValue(ctx, req);
+
+        JSValue cl = JS_GetPropertyStr(ctx, global, "__of_pending_close");
+        outWantClose = JS_ToBool(ctx, cl) > 0;
+        if (outWantClose) {
+            JS_SetPropertyStr(ctx, global, "__of_pending_close", JS_FALSE);
+        }
+        JS_FreeValue(ctx, cl);
+
+        JSValue ex = JS_GetPropertyStr(ctx, global, "__of_pending_exit");
+        outWantExit = JS_ToBool(ctx, ex) > 0;
+        if (outWantExit) {
+            JS_SetPropertyStr(ctx, global, "__of_pending_exit", JS_FALSE);
+        }
+        JS_FreeValue(ctx, ex);
+        JS_FreeValue(ctx, global);
+    }
+
     void checkPendingNavigation() {
         std::string pendingApp, pendingPage;
         bool wakeScreen = false;
         bool forceClose = false;
+        bool recordBackStack = true;
+        bool pendingBack = false;
         std::vector<std::pair<std::string, bool>> pendingCloses;
         {
             std::lock_guard<std::mutex> lk(mControlMutex);
+            pendingBack = mPendingBackKey;
+            mPendingBackKey = false;
             if (!mPendingCloseApps.empty()) {
                 pendingCloses.swap(mPendingCloseApps);
             }
@@ -1108,83 +1311,107 @@ private:
                 mPendingForceCloseCurrent = false;
             }
         }
+        if (pendingBack) {
+            if (mWindow.isImeActive()) {
+                mWindow.closeIme("", true);
+                return;
+            }
+            if (auto *dom = activeDom()) {
+                if (dom->dispatchNavigateBack()) {
+                    drainJobs();
+                    mWindow.markDirty();
+                    return;
+                }
+            }
+            if (!mCurrentAppId.empty() && mCurrentAppId != mHomeAppId) {
+                launchApp(popPreviousAppOrHome(), "index", /*forceCloseCurrent=*/false, /*recordBackStack=*/false);
+                return;
+            }
+        }
+
+        // Harvest pending JS navigation flags from background sessions (e.g. resident HOME handling physical Home key)
+        for (const auto &bg : mBackgroundSessions) {
+            if (!bg || !bg->ctx) continue;
+            std::string bgLaunchApp, bgLaunchPage;
+            bool bgWantClose = false, bgWantExit = false;
+            consumeSessionNavFlags(bg.get(), bgLaunchApp, bgLaunchPage, bgWantClose, bgWantExit);
+            if (bgWantExit && bg->appId != mHomeAppId) {
+                eraseFromBackStack(bg->appId);
+            }
+            if (bgWantClose && bg->appId != mHomeAppId) {
+                eraseFromBackStack(bg->appId);
+                if (!isAppPlayingAudio(bg->appId)) {
+                    pendingCloses.emplace_back(bg->appId, true);
+                }
+            }
+            if (!bgLaunchApp.empty() && (pendingApp.empty() || bg->appId == mHomeAppId)) {
+                pendingApp = std::move(bgLaunchApp);
+                pendingPage = std::move(bgLaunchPage);
+            }
+        }
+
+        // Harvest pending JS navigation flags from foreground session
+        if (mSession && mSession->ctx) {
+            std::string fgLaunchApp, fgLaunchPage;
+            bool fgWantClose = false, fgWantExit = false;
+            consumeSessionNavFlags(mSession.get(), fgLaunchApp, fgLaunchPage, fgWantClose, fgWantExit);
+            if (!fgLaunchApp.empty()) {
+                if (pendingApp.empty()) {
+                    pendingApp = std::move(fgLaunchApp);
+                    pendingPage = std::move(fgLaunchPage);
+                    if (fgWantClose && mCurrentAppId != mHomeAppId && !isAppPlayingAudio(mCurrentAppId)) {
+                        forceClose = true;
+                    }
+                    if (fgWantClose || fgWantExit) {
+                        recordBackStack = false;
+                    }
+                }
+            } else if ((fgWantClose || fgWantExit) && mCurrentAppId != mHomeAppId) {
+                if (pendingApp.empty()) {
+                    pendingApp = popPreviousAppOrHome();
+                    pendingPage = "index";
+                    forceClose = fgWantClose && !isAppPlayingAudio(mCurrentAppId);
+                    recordBackStack = false;
+                }
+            }
+        }
+
         for (const auto &clItem : pendingCloses) {
             const std::string &cid = clItem.first;
             bool cforce = clItem.second;
-            if (!pendingApp.empty() && mSession && mSession->appId == cid) {
-                if (cforce) {
-                    destroySession(std::move(mSession));
-                } else {
-                    suspendCurrentSession();
-                }
-                mRt = nullptr;
-                mCtx = nullptr;
-                mCurrentAppId.clear();
-                JQuick::setTopApp("");
-            } else if (cforce || !mSession || mSession->appId != cid) {
-                stopAppById(cid);
-            } else {
+            if (cid.empty() || cid == mHomeAppId) continue;
+            eraseFromBackStack(cid);
+            if (mSession && mSession->appId == cid) {
                 if (pendingApp.empty()) {
-                    pendingApp = "openpen-home";
+                    pendingApp = popPreviousAppOrHome();
                     pendingPage = "index";
-                    forceClose = false;
+                    recordBackStack = false;
                 }
+                if (pendingApp != cid) {
+                    if (cforce) {
+                        destroySession(std::move(mSession));
+                    } else {
+                        suspendCurrentSession();
+                    }
+                    mRt = nullptr;
+                    mCtx = nullptr;
+                    mCurrentAppId.clear();
+                    JQuick::setTopApp("");
+                }
+            } else {
+                stopAppById(cid);
             }
         }
         if (!pendingApp.empty()) {
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
             if (wakeScreen && mPowerMgr) {
                 mPowerMgr->setScreenOff(false);
             }
-            launchApp(pendingApp, pendingPage, forceClose);
+#else
+            (void)wakeScreen;
+#endif
+            launchApp(pendingApp, pendingPage, forceClose, recordBackStack);
             return;
-        }
-        if (!mCtx) return;
-
-        JSValue global = JS_GetGlobalObject(mCtx);
-        JSValue req = JS_GetPropertyStr(mCtx, global, "__of_pending_launch");
-        if (JS_IsObject(req)) {
-            JS_SetPropertyStr(mCtx, global, "__of_pending_launch", JS_UNDEFINED);
-            JSValue av = JS_GetPropertyStr(mCtx, req, "appId");
-            JSValue pv = JS_GetPropertyStr(mCtx, req, "page");
-            const char *as = JS_IsString(av) ? JS_ToCString(mCtx, av) : nullptr;
-            const char *ps = JS_IsString(pv) ? JS_ToCString(mCtx, pv) : nullptr;
-            std::string aid = as ? as : "";
-            std::string pg = ps ? ps : "index";
-            if (as) JS_FreeCString(mCtx, as);
-            if (ps) JS_FreeCString(mCtx, ps);
-            JS_FreeValue(mCtx, av);
-            JS_FreeValue(mCtx, pv);
-            JS_FreeValue(mCtx, req);
-            JS_FreeValue(mCtx, global);
-            if (!aid.empty()) {
-                launchApp(aid, pg, false);
-            }
-            return;
-        }
-        JS_FreeValue(mCtx, req);
-
-        JSValue cl = JS_GetPropertyStr(mCtx, global, "__of_pending_close");
-        bool wantClose = JS_ToBool(mCtx, cl) > 0;
-        if (wantClose) {
-            JS_SetPropertyStr(mCtx, global, "__of_pending_close", JS_FALSE);
-        }
-        JS_FreeValue(mCtx, cl);
-
-        JSValue ex = JS_GetPropertyStr(mCtx, global, "__of_pending_exit");
-        bool wantExit = JS_ToBool(mCtx, ex) > 0;
-        if (wantExit) {
-            JS_SetPropertyStr(mCtx, global, "__of_pending_exit", JS_FALSE);
-        }
-        JS_FreeValue(mCtx, ex);
-        JS_FreeValue(mCtx, global);
-
-        if (wantClose) {
-            bool keepInBg = isAppPlayingAudio(mCurrentAppId);
-            launchApp("openpen-home", "index", /*forceCloseCurrent=*/!keepInBg);
-            return;
-        }
-        if (wantExit) {
-            launchApp("openpen-home", "index", /*forceCloseCurrent=*/false);
         }
     }
 
@@ -1199,9 +1426,11 @@ private:
             return;
         }
         if (mWindow.isImeActive()) mWindow.closeIme("", false);
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
         if (mPowerMgr && mPowerMgr->domBridge() == mSession->domBridge.get()) {
             mPowerMgr->setDomBridge(nullptr);
         }
+#endif
         if (mSession->domBridge) {
             mSession->domBridge->setForeground(false);
             mSession->domBridge->dispatchLifecycleAppShow(false);
@@ -1226,7 +1455,7 @@ private:
             for (size_t i = 0; i < mBackgroundSessions.size(); ++i) {
                 const auto &s = mBackgroundSessions[i];
                 if (!s) continue;
-                if (s->appId == "openpen-home") continue;
+                if (s->appId == mHomeAppId) continue;
                 if (isAppPlayingAudio(s->appId)) continue;
                 ++idleCount;
                 if (oldestIdleIdx == mBackgroundSessions.size()) {
@@ -1238,6 +1467,7 @@ private:
             }
             auto evicted = std::move(mBackgroundSessions[oldestIdleIdx]);
             mBackgroundSessions.erase(mBackgroundSessions.begin() + static_cast<std::ptrdiff_t>(oldestIdleIdx));
+            eraseFromBackStack(evicted->appId);
             fprintf(stderr, "[OpenFalcon] Evicting idle background session '%s'\n", evicted->appId.c_str());
             destroySession(std::move(evicted));
         }
@@ -1245,11 +1475,15 @@ private:
 
     void destroySession(std::unique_ptr<JsSession> s) {
         if (!s) return;
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
         if (mPowerMgr && mPowerMgr->domBridge() == s->domBridge.get()) {
             mPowerMgr->setDomBridge(nullptr);
         }
+#endif
         if (!s->appId.empty()) {
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
             openfalcon::AudioPlayerEngine::instance().stopForApp(s->appId);
+#endif
             if (mLastNativePluginAppId == s->appId) {
                 mLastNativePluginAppId.clear();
             }
@@ -1412,14 +1646,29 @@ private:
         }
 
         if (!failedPlugins.empty() && !helperLibs.empty()) {
+            // Load bundled helper SONAMEs with RTLD_LOCAL first so DT_NEEDED resolves via SONAME
+            // without exposing conflicting C++ template symbols (e.g. RapidJSON) into RTLD_GLOBAL.
             for (const auto &hl : helperLibs) {
-                if (!dlopen(hl.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+                if (!dlopen(hl.c_str(), RTLD_LAZY | RTLD_LOCAL)) {
                     fprintf(stderr, "[OpenFalcon] Helper lib note (%s): %s\n", hl.c_str(), dlerror());
                 }
             }
+            std::vector<std::string> stillFailed;
             for (const auto &pl : failedPlugins) {
                 if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
                     loadedAnyPlugin = true;
+                } else {
+                    stillFailed.push_back(pl);
+                }
+            }
+            if (!stillFailed.empty()) {
+                for (const auto &hl : helperLibs) {
+                    (void)dlopen(hl.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+                }
+                for (const auto &pl : stillFailed) {
+                    if (JQuick::loadNativeJsapiPlugin(pl.c_str())) {
+                        loadedAnyPlugin = true;
+                    }
                 }
             }
         }
@@ -1471,7 +1720,9 @@ private:
                 float x = static_cast<float>(parseNumField("x"));
                 float y = static_cast<float>(parseNumField("y"));
                 bool ran = runOnMainThreadTimed([&]() {
-                    mPowerMgr->notifyUserActivity();
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+                    if (mPowerMgr) mPowerMgr->notifyUserActivity();
+#endif
                     mWindow.injectLogicalTouch(openfalcon::TouchPhase::Down, x, y);
                     mWindow.injectLogicalTouch(openfalcon::TouchPhase::Up, x, y);
                     drainJobs();
@@ -1485,7 +1736,9 @@ private:
                 float x2 = static_cast<float>(parseNumField("x2"));
                 float y2 = static_cast<float>(parseNumField("y2"));
                 bool ran = runOnMainThreadTimed([&]() {
-                    mPowerMgr->notifyUserActivity();
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
+                    if (mPowerMgr) mPowerMgr->notifyUserActivity();
+#endif
                     mWindow.injectLogicalTouch(openfalcon::TouchPhase::Down, x1, y1);
                     const int kSteps = 8;
                     for (int s = 1; s <= kSteps; ++s) {
@@ -1519,7 +1772,9 @@ private:
             if (appId.empty()) {
                 return "{\"ret\":-1,\"code\":-1,\"success\":false,\"message\":\"missing appID\"}";
             }
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
             openfalcon::AudioPlayerEngine::instance().stopForApp(appId);
+#endif
             (void)runOnMainThreadTimed([&]() {
                 stopAppById(appId);
             });
@@ -1557,7 +1812,7 @@ private:
             }
             {
                 std::lock_guard<std::mutex> lk(mControlMutex);
-                mPendingLaunchApp = "openpen-home";
+                mPendingLaunchApp = mHomeAppId;
                 mPendingLaunchPage = "index";
                 mPendingForceCloseCurrent = killFlag;
             }
@@ -1577,6 +1832,58 @@ private:
             }
             out += "]}";
             return out;
+        }
+
+        if (uri == "/running") {
+            std::string resp;
+            bool ran = runOnMainThreadTimed([&]() {
+                struct Entry {
+                    std::string appid;
+                    std::string appName;
+                    bool foreground;
+                    bool playingAudio;
+                };
+                std::vector<Entry> items;
+                auto addApp = [&](const std::string &id, bool fg) {
+                    if (id.empty() || id == mHomeAppId) return;
+                    Entry e;
+                    e.appid = id;
+                    e.foreground = fg;
+                    e.playingAudio = isAppPlayingAudio(id);
+                    openfalcon::MiniAppInfo info;
+                    if (mPkgMgr.findApp(parser.ctx, id, info) && !info.appName.empty()) {
+                        e.appName = info.appName;
+                    } else {
+                        e.appName = id;
+                    }
+                    items.push_back(std::move(e));
+                };
+                if (mSession) {
+                    addApp(mSession->appId, true);
+                }
+                for (auto it = mBackgroundSessions.rbegin(); it != mBackgroundSessions.rend(); ++it) {
+                    if (*it) {
+                        addApp((*it)->appId, false);
+                    }
+                }
+                size_t bgCount = 0;
+                for (const auto &bg : mBackgroundSessions) {
+                    if (bg && bg->appId != mHomeAppId) ++bgCount;
+                }
+                std::string out = "{\"ret\":0,\"code\":0,\"activeApp\":\"" + jsonEscapeStr(mCurrentAppId) +
+                                  "\",\"backgroundCount\":" + std::to_string(bgCount) + ",\"apps\":[";
+                for (size_t i = 0; i < items.size(); ++i) {
+                    if (i > 0) out += ",";
+                    out += "{\"appid\":\"" + jsonEscapeStr(items[i].appid) +
+                           "\",\"appName\":\"" + jsonEscapeStr(items[i].appName) +
+                           "\",\"foreground\":" + (items[i].foreground ? "true" : "false") +
+                           ",\"playingAudio\":" + (items[i].playingAudio ? "true" : "false") + "}";
+                }
+                out += "]}";
+                resp = std::move(out);
+            });
+            if (!ran) return "{\"ret\":-1,\"code\":-1,\"message\":\"main thread busy\"}";
+            return resp;
         }
 
         if (uri == "/capture") {
@@ -1609,11 +1916,14 @@ private:
                 openfalcon::PenGripHand grip = mWindow.gripHand();
                 std::string audioApp;
                 bool audioPlaying = false;
+#if !defined(OF_PLATFORM_YOUDAO_STOCK)
                 auto audioSt = openfalcon::AudioPlayerEngine::instance().status();
                 if (audioSt.playing) {
                     audioPlaying = true;
                     audioApp = audioSt.appId;
-                } else if (!mLastNativePluginAppId.empty() && isAppPlayingAudio(mLastNativePluginAppId)) {
+                } else
+#endif
+                if (!mLastNativePluginAppId.empty() && isAppPlayingAudio(mLastNativePluginAppId)) {
                     audioPlaying = true;
                     audioApp = mLastNativePluginAppId;
                 }
@@ -1907,11 +2217,17 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
         return m;
     }
 
+    openfalcon::RuntimePlatformProfile mProfile;
+    std::string mHomeAppId = "openpen-home";
     openfalcon::WlCairoWindow mWindow;
     openfalcon::PackageManager mPkgMgr;
     openfalcon::ControlSocketServer mControlServer;
+#if defined(OF_PLATFORM_YOUDAO_STOCK)
+    openfalcon::StockPlatformAdapter mStockAdapter;
+#else
     std::unique_ptr<openfalcon::PowerManager> mPowerMgr;
     openfalcon::AidClient mAidClient;
+#endif
 
     std::string mVueRuntimeJs;
     std::string mHomeAppDir;
@@ -1925,6 +2241,7 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::string mCurrentAppId;
     std::string mCurrentWorkspace;
     std::string mLastNativePluginAppId;
+    std::vector<std::string> mAppBackStack;
 
     std::mutex mControlMutex;
     JQuick::sp<JQuick::Looper> mActiveLooper;
@@ -1933,13 +2250,15 @@ export default { inherits: inherits, format: format, inspect: inspect, promisify
     std::string mPendingLaunchPage;
     bool mWakeScreenOnLaunch = false;
     bool mPendingForceCloseCurrent = false;
+    bool mPendingBackKey = false;
     std::vector<std::pair<std::string, bool>> mPendingCloseApps;
     std::vector<std::pair<std::string, std::string>> mPendingAidEvents;
 };
 
 } // namespace
 
-int main(int argc, char **argv) {
+extern "C" __attribute__((visibility("default"))) int falcon_entry(int argc, char **argv) {
+    g_quitSignal = 0;
     g_quitWakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     struct sigaction sa{};
     sa.sa_handler = onSignal;
@@ -1966,6 +2285,7 @@ int main(int argc, char **argv) {
     std::string initialPage = "index";
 
     for (int i = 1; i < argc; ++i) {
+        if (!argv[i]) continue;
         std::string a = argv[i];
         if (a == "--windowed") stripMode = false;
         else if (a == "--x3s-strip") stripMode = true;
@@ -1978,6 +2298,9 @@ int main(int argc, char **argv) {
     }
     if (const char *envSock = getenv("OPENFALCON_SOCKET")) {
         if (envSock[0]) sockPath = envSock;
+    }
+    if (const char *envApp = getenv("OPENFALCON_BOOT_APP")) {
+        if (envApp[0] && initialApp.empty()) initialApp = envApp;
     }
 
     RuntimeHost host;
@@ -1997,3 +2320,9 @@ int main(int argc, char **argv) {
     fflush(stderr);
     _exit(0);
 }
+
+#if !defined(OF_TARGET_LIBFALCON_SO)
+int main(int argc, char **argv) {
+    return falcon_entry(argc, argv);
+}
+#endif

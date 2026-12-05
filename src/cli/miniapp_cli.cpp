@@ -72,7 +72,9 @@ void printUsage() {
         "  install <path.amr>        Install .amr package into /userdisk/miniapp\n"
         "  uninstall <appID>         Uninstall MiniApp by appID\n"
         "  start <appID> [page]      Launch MiniApp (optional entry page)\n"
-        "  stop                      Close active MiniApp and return to launcher\n"
+        "  stop [appID] [--kill]     Return to launcher or stop/kill a specific MiniApp\n"
+        "  kill <appID>              Force-close foreground or background MiniApp\n"
+        "  ps                        List foreground and background running MiniApps\n"
         "  list                      List installed MiniApps\n"
         "  capture [out.png]         Capture 800x254 viewport screenshot\n"
         "  tap <x> <y>               Inject logical viewport tap\n"
@@ -136,6 +138,30 @@ int main(int argc, char **argv) {
         body = "{\"appID\":\"" + jsonEsc(id) + "\",\"page\":\"" + jsonEsc(page) + "\"}";
     } else if (cmd == "stop" || cmd == "finish") {
         uri = "/stop";
+        std::string id = pickArg(2);
+        bool killFlag = false;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--kill") == 0 || strcmp(argv[i], "-k") == 0 || strcmp(argv[i], "--force") == 0) {
+                killFlag = true;
+            }
+        }
+        if (!id.empty()) {
+            body = "{\"appID\":\"" + jsonEsc(id) + "\",\"kill\":" + (killFlag ? "true" : "false") + "}";
+        } else if (killFlag) {
+            body = "{\"kill\":true}";
+        }
+    } else if (cmd == "kill") {
+        uri = "/stop";
+        std::string id = pickArg(2);
+        if (id.empty()) {
+            puts("{\"ret\":-1,\"code\":-1,\"message\":\"missing appID\"}");
+            return 1;
+        }
+        body = "{\"appID\":\"" + jsonEsc(id) + "\",\"kill\":true}";
+    } else if (cmd == "ps" || cmd == "running") {
+        method = "GET";
+        uri = "/running";
+        body.clear();
     } else if (cmd == "list") {
         method = "GET";
         uri = "/list";

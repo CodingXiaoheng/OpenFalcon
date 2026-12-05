@@ -223,6 +223,7 @@ void PowerManager::processPollEvents(const std::vector<struct pollfd> &pfds, siz
                     } else if (mScreenOff) {
                         setScreenOff(false);
                     } else if (heldMs >= kPowerHoldMs) {
+                        notifyUserActivity();
                         mWindow->openPowerMenu([this](PowerAction act) { executePowerAction(act); });
                     } else {
                         setScreenOff(true);
@@ -295,6 +296,7 @@ int64_t PowerManager::checkIdleAndHoldTimers(int64_t nowMs) {
             mPendingFuncClicks = 0;
             if (mHeldKeyCode == KEY_POWER) {
                 if (mScreenOff) setScreenOff(false);
+                notifyUserActivity();
                 if (mWindow) {
                     mWindow->openPowerMenu([this](PowerAction act) { executePowerAction(act); });
                 }

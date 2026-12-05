@@ -145,6 +145,7 @@ private:
     float mLastY = 0.0f;
     int mDownNodeId = 0;
     int mScrollNodeId = 0;
+    float mScrollStartOffset = 0.0f;
     int mPendingScrollNodeId = 0;
     float mPendingScrollLx = 0.0f;
     float mPendingScrollLy = 0.0f;

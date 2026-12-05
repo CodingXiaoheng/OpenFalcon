@@ -80,6 +80,7 @@ struct ComputedStyle {
     float borderRadius = 0.0f;
 
     ColorRGBA backgroundColor{0, 0, 0, 0};
+    std::string backgroundImage;
     ColorRGBA color{0.96f, 0.96f, 0.97f, 1.0f}; // high-contrast light text default on pure-black UI
     bool hasExplicitColor = false;
     float opacity = 1.0f;
@@ -135,6 +136,8 @@ struct DomNode {
     bool wsOnlyCached = true;
     bool hasFixedDescendant = false;
     bool hasImageDescendant = false;
+    int minSubtreeZ = 0;
+    int maxSubtreeZ = 0;
     IntrinsicCacheSlot intrinsicCache[2];
     float lastLayoutW = -1.0f;
     float lastLayoutH = -1.0f;
@@ -146,9 +149,10 @@ struct DomNode {
     float visualMaxY = 0.0f;
     mutable std::string cachedResolvedText;
 
-    // Scroll state for <scroller> / <list>
+    // Scroll state for <scroller> / <list> / <slider>
     float scrollX = 0.0f;
     float scrollY = 0.0f;
+    int pendingSliderIndex = -1;
     float lastEmittedScrollX = -99999.0f;
     float lastEmittedScrollY = -99999.0f;
     bool hasEventClick = false;
@@ -244,12 +248,23 @@ struct DomNode {
         return res;
     }
 
+    bool isSliderCarousel() const {
+        return tag == "slider";
+    }
+
     bool isScrollable() const {
-        return tag == "scroller" || tag == "list";
+        return tag == "scroller" || tag == "list" || isSliderCarousel();
     }
 
     bool isHorizontalScroller() const {
         if (!isScrollable()) return false;
+        if (isSliderCarousel()) {
+            auto itV = attrs.find("vertical");
+            if (itV != attrs.end() && (itV->second == "true" || itV->second == "1")) {
+                return false;
+            }
+            return true;
+        }
         auto it = attrs.find("scrollDirection");
         if (it != attrs.end() && it->second == "horizontal") return true;
         auto it2 = attrs.find("scroll-direction");

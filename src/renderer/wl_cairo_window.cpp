@@ -6,6 +6,54 @@
 #include <wayland-client.h>
 #include <jpeglib.h>
 
+#include <cstdarg>
+
+#if defined(OF_GLIBC_COMPAT_229)
+// Wayland < 1.20 (e.g. Youdao P5 Buildroot libwayland-client.so.0) lacks wl_proxy_marshal_flags.
+// Implement it in terms of wl_proxy_marshal_array_constructor[_versioned] + wl_proxy_destroy.
+extern "C" __attribute__((visibility("hidden"))) struct wl_proxy *wl_proxy_marshal_flags(
+    struct wl_proxy *proxy,
+    uint32_t opcode,
+    const struct wl_interface *interface,
+    uint32_t version,
+    uint32_t flags,
+    ...) {
+    if (!proxy) return nullptr;
+    union wl_argument args[20]{};
+    const struct wl_interface *proxyIface = *reinterpret_cast<const struct wl_interface *const *>(proxy);
+    const char *sig = (proxyIface && proxyIface->methods)
+        ? proxyIface->methods[opcode].signature
+        : "";
+
+    va_list ap;
+    va_start(ap, flags);
+    int idx = 0;
+    for (const char *p = sig ? sig : ""; *p && idx < 20; ++p) {
+        switch (*p) {
+            case 'i': args[idx++].i = va_arg(ap, int32_t); break;
+            case 'u': args[idx++].u = va_arg(ap, uint32_t); break;
+            case 'f': args[idx++].f = va_arg(ap, wl_fixed_t); break;
+            case 'h': args[idx++].h = va_arg(ap, int32_t); break;
+            case 's': args[idx++].s = va_arg(ap, const char *); break;
+            case 'o': args[idx++].o = va_arg(ap, struct wl_object *); break;
+            case 'n': args[idx++].o = va_arg(ap, struct wl_object *); break;
+            case 'a': args[idx++].a = va_arg(ap, struct wl_array *); break;
+            default: break; // skip leading version digits and '?' nullable markers
+        }
+    }
+    va_end(ap);
+
+    struct wl_proxy *ret = interface
+        ? wl_proxy_marshal_array_constructor_versioned(proxy, opcode, args, interface, version)
+        : wl_proxy_marshal_array_constructor(proxy, opcode, args, nullptr);
+
+    if (flags & 1u) { // WL_MARSHAL_FLAG_DESTROY
+        wl_proxy_destroy(proxy);
+    }
+    return ret;
+}
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -463,14 +511,14 @@ private:
             int origW = 0, origH = 0;
             struct stat st{};
             if (stat(job.cachePath.c_str(), &st) == 0 && st.st_size > 8) {
-                decoded = loadImageFileAuto(job.cachePath, &origW, &origH, 800, 360);
+                decoded = loadImageFileAuto(job.cachePath, &origW, &origH, 1280, 480);
                 if (!decoded) {
                     unlink(job.cachePath.c_str());
                 }
             }
             if (!decoded) {
                 if (downloadUrlToCache(curlHandle, job.url, job.cachePath)) {
-                    decoded = loadImageFileAuto(job.cachePath, &origW, &origH, 800, 360);
+                    decoded = loadImageFileAuto(job.cachePath, &origW, &origH, 1280, 480);
                     if (!decoded) {
                         unlink(job.cachePath.c_str());
                     }
@@ -687,6 +735,10 @@ void WlCairoWindow::injectLogicalTouch(TouchPhase phase, float lx, float ly) {
     lx = std::clamp(lx, 0.0f, static_cast<float>(mLogicalW - 1));
     ly = std::clamp(ly, 0.0f, static_cast<float>(mLogicalH - 1));
 
+    if (mPreTouchCb && !mPreTouchCb(phase)) {
+        return;
+    }
+
     if (mPowerMenu.active) {
         handlePowerMenuTouch(phase, lx, ly);
         return;
@@ -746,15 +798,17 @@ void WlCairoWindow::destroyShmBuffer(ShmBuffer &buf) {
     }
 }
 
-bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stripOffsetY) {
+bool WlCairoWindow::init(bool x3sStripMode, int logicalW, int logicalH, int stripOffsetY, bool manageSysConfig) {
     mStripMode = x3sStripMode;
     mLogicalW = logicalW;
     mLogicalH = logicalH;
     mOffsetY = x3sStripMode ? stripOffsetY : 0;
     mBufW = logicalW;
-    mBufH = x3sStripMode ? 480 : logicalH;
+    mBufH = x3sStripMode ? (stripOffsetY > 0 ? logicalH + stripOffsetY * 2 : 480) : logicalH;
 
-    ensureSysConfigFile();
+    if (manageSysConfig) {
+        ensureSysConfigFile();
+    }
     mGripHand = queryGripHand();
     mRotate180 = (mGripHand == PenGripHand::Right);
     fprintf(stderr, "[OpenFalcon] Grip hand: %s (screen rotation=%d deg, OCR stitch=%s)\n",
@@ -1133,37 +1187,65 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         }
     }
 
-    if (box.w <= 0.1f || box.h <= 0.1f || st.opacity <= 0.002f) {
+    if (st.opacity <= 0.002f) {
+        return;
+    }
+    const bool zeroBox = (box.w <= 0.1f || box.h <= 0.1f);
+    if (zeroBox) {
         if (node->tag == "image" || node->tag == "img") {
             auto it = node->attrs.find("src");
             if (it != node->attrs.end() && !it->second.empty()) {
                 (void)resolveImageSurface(it->second, node);
             }
         }
-        return;
+        if (!st.backgroundImage.empty()) {
+            (void)resolveImageSurface(st.backgroundImage, nullptr);
+        }
+        if (node->children.empty() || node->tag == "text" ||
+            ((st.overflowHidden || node->isScrollable()) && !node->hasFixedDescendant)) {
+            return;
+        }
     }
 
-    bool useGroup = st.opacity < 0.995f;
+    bool useGroup = !zeroBox && st.opacity < 0.995f;
     cairo_save(cr);
     if (st.position == PositionType::Fixed) {
-        // Reset transform to logical viewport origin for position: fixed
+        // Reset transform & clip to logical viewport origin for position: fixed
+        cairo_reset_clip(cr);
         cairo_identity_matrix(cr);
         cairo_translate(cr, 0.0, mStripMode ? mOffsetY : 0.0);
+        cairo_rectangle(cr, 0.0, 0.0, mLogicalW, mLogicalH);
+        cairo_clip(cr);
     }
     cairo_translate(cr, box.x, box.y);
     if (useGroup) cairo_push_group(cr);
 
     // Background
-    if (st.backgroundColor.isVisible()) {
+    if (!zeroBox && st.backgroundColor.isVisible()) {
         roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
         cairo_set_source_rgba(cr, st.backgroundColor.r, st.backgroundColor.g,
                               st.backgroundColor.b, st.backgroundColor.a);
         cairo_fill(cr);
     }
+    if (!zeroBox && !st.backgroundImage.empty()) {
+        if (cairo_surface_t *bgImg = resolveImageSurface(st.backgroundImage, nullptr)) {
+            int iw = cairo_image_surface_get_width(bgImg);
+            int ih = cairo_image_surface_get_height(bgImg);
+            if (iw > 0 && ih > 0) {
+                cairo_save(cr);
+                roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
+                cairo_clip(cr);
+                cairo_scale(cr, box.w / static_cast<double>(iw), box.h / static_cast<double>(ih));
+                cairo_set_source_surface(cr, bgImg, 0, 0);
+                cairo_paint(cr);
+                cairo_restore(cr);
+            }
+        }
+    }
 
     // Clip when overflow:hidden, scrollable, or rounded corners with children
-    bool doClip = st.overflowHidden || node->isScrollable() ||
-                  (st.borderRadius > 0.5f && (!node->children.empty() || node->tag == "image"));
+    bool doClip = !zeroBox && (st.overflowHidden || node->isScrollable() ||
+                  (st.borderRadius > 0.5f && (!node->children.empty() || node->tag == "image")));
     if (doClip) {
         cairo_save(cr);
         roundedRectPath(cr, 0, 0, box.w, box.h, st.borderRadius);
@@ -1171,7 +1253,9 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     }
 
     // Content rendering by tag
-    if (node->tag == "image" || node->tag == "img") {
+    if (zeroBox) {
+        // Skip self content rendering on 0-area wrappers while traversing children below
+    } else if (node->tag == "image" || node->tag == "img") {
         auto itSrc = node->attrs.find("src");
         static const std::string kEmpty;
         const std::string &src = (itSrc != node->attrs.end()) ? itSrc->second : kEmpty;
@@ -1431,7 +1515,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
         cairo_restore(cr);
 
         // Subtle dark-mode scrollbar thumb for vertical & horizontal scrollers
-        if (node->isScrollable()) {
+        if (!zeroBox && node->isScrollable() && !node->isSliderCarousel()) {
             auto itSb = node->attrs.find("show-scrollbar");
             if (itSb == node->attrs.end()) itSb = node->attrs.find("showScrollbar");
             bool showBar = (itSb == node->attrs.end() || itSb->second != "false");
@@ -1460,7 +1544,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
     }
 
     // Borders
-    if (st.borderColor.isVisible()) {
+    if (!zeroBox && st.borderColor.isVisible()) {
         float bw = std::max({st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth});
         if (bw > 0.1f) {
             cairo_set_source_rgba(cr, st.borderColor.r, st.borderColor.g,
@@ -1510,6 +1594,7 @@ void WlCairoWindow::paintNode(cairo_t *cr, DomNode *node) {
 void WlCairoWindow::openIme(const std::string &uuid, const std::string &initialText,
                             const std::string &placeholder, int maxLen, ImeFinishCallback cb) {
     mIme.active = true;
+    ++mIme.openSeq;
     mIme.scanning = false;
     mIme.voiceTranscribing = false;
     mIme.uuid = uuid;
@@ -1849,21 +1934,56 @@ bool WlCairoWindow::handleImeTouch(TouchPhase phase, float lx, float ly) {
     return true;
 }
 
+namespace {
+
+struct PowerCardDef {
+    const char *title;
+    const char *sub;
+    const char *act;
+    double r, g, b;
+};
+
+static const PowerCardDef kPowerCards[4] = {
+    {"息屏待机", "关闭背光省电", "SCREEN_OFF", 0.07, 0.07, 0.08},
+    {"原厂系统", "切换回有道固件", "STOCK", 0.05, 0.16, 0.30},
+    {"重启设备", "重新启动 OpenPenOS", "REBOOT", 0.07, 0.07, 0.08},
+    {"关机", "安全关闭电源", "POWEROFF", 0.24, 0.06, 0.06},
+};
+
+} // namespace
+
+void WlCairoWindow::rebuildPowerMenuButtons() {
+    mPowerMenu.buttons.clear();
+    mPowerMenu.buttons.push_back(KeyRect{696, 12, 84, 38, "取消", "CANCEL"});
+    float startX = 20.0f, gap = 14.0f;
+    float cw = (760.0f - 3 * gap) / 4.0f;
+    float cy = 66.0f, ch = 166.0f;
+    for (int i = 0; i < 4; ++i) {
+        float cx = startX + i * (cw + gap);
+        mPowerMenu.buttons.push_back(KeyRect{cx, cy, cw, ch, kPowerCards[i].title, kPowerCards[i].act});
+    }
+}
+
 void WlCairoWindow::openPowerMenu(PowerActionCallback cb) {
     mPowerMenu.active = true;
+    ++mPowerMenu.openSeq;
+    mPowerMenu.pressedAction.clear();
     mPowerMenu.cb = std::move(cb);
+    rebuildPowerMenuButtons();
     mDirty = true;
 }
 
 void WlCairoWindow::closePowerMenu() {
     mPowerMenu.active = false;
+    mPowerMenu.pressedAction.clear();
+    mPowerMenu.cb = nullptr;
     mPowerMenu.buttons.clear();
     mDirty = true;
 }
 
 void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
     if (!mPowerMenu.active) return;
-    mPowerMenu.buttons.clear();
+    rebuildPowerMenuButtons();
 
     // Pure-black #000000 backdrop
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
@@ -1877,11 +1997,11 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
     cairo_show_text(cr, "电源与系统切换");
 
     // Cancel pill
-    mPowerMenu.buttons.push_back(KeyRect{696, 12, 84, 38, "取消", "CANCEL"});
+    bool cancelPressed = (mPowerMenu.pressedAction == "CANCEL");
     roundedRectPath(cr, 696, 12, 84, 38, 10.0);
-    cairo_set_source_rgba(cr, 0.10, 0.10, 0.12, 1.0);
+    cairo_set_source_rgba(cr, cancelPressed ? 0.22 : 0.10, cancelPressed ? 0.23 : 0.10, cancelPressed ? 0.26 : 0.12, 1.0);
     cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, 0.22, 0.22, 0.25, 1.0);
+    cairo_set_source_rgba(cr, cancelPressed ? 0.45 : 0.22, cancelPressed ? 0.46 : 0.22, cancelPressed ? 0.52 : 0.25, 1.0);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
     cairo_set_font_size(cr, 18.0);
@@ -1889,64 +2009,76 @@ void WlCairoWindow::paintPowerMenuOverlay(cairo_t *cr) {
     cairo_move_to(cr, 720, 37);
     cairo_show_text(cr, "取消");
 
-    struct CardDef {
-        const char *title;
-        const char *sub;
-        const char *act;
-        double r, g, b;
-    };
-    static const CardDef cards[4] = {
-        {"息屏待机", "关闭背光省电", "SCREEN_OFF", 0.07, 0.07, 0.08},
-        {"原厂系统", "切换回有道固件", "STOCK", 0.05, 0.16, 0.30},
-        {"重启设备", "重新启动 OpenPenOS", "REBOOT", 0.07, 0.07, 0.08},
-        {"关机", "安全关闭电源", "POWEROFF", 0.24, 0.06, 0.06},
-    };
-
     float startX = 20.0f, gap = 14.0f;
     float cw = (760.0f - 3 * gap) / 4.0f;
     float cy = 66.0f, ch = 166.0f;
     for (int i = 0; i < 4; ++i) {
         float cx = startX + i * (cw + gap);
-        mPowerMenu.buttons.push_back(KeyRect{cx, cy, cw, ch, cards[i].title, cards[i].act});
+        bool pressed = (mPowerMenu.pressedAction == kPowerCards[i].act);
+        double boost = pressed ? 0.10 : 0.0;
         roundedRectPath(cr, cx, cy, cw, ch, 14.0);
-        cairo_set_source_rgba(cr, cards[i].r, cards[i].g, cards[i].b, 1.0);
+        cairo_set_source_rgba(cr, std::min(1.0, kPowerCards[i].r + boost),
+                              std::min(1.0, kPowerCards[i].g + boost),
+                              std::min(1.0, kPowerCards[i].b + boost), 1.0);
         cairo_fill_preserve(cr);
-        cairo_set_source_rgba(cr, 0.20, 0.21, 0.24, 1.0);
-        cairo_set_line_width(cr, 1.0);
+        cairo_set_source_rgba(cr, pressed ? 0.48 : 0.20, pressed ? 0.50 : 0.21, pressed ? 0.56 : 0.24, 1.0);
+        cairo_set_line_width(cr, pressed ? 1.5 : 1.0);
         cairo_stroke(cr);
 
         cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_set_font_size(cr, 22.0);
         cairo_text_extents_t ext{};
-        cairo_text_extents(cr, cards[i].title, &ext);
+        cairo_text_extents(cr, kPowerCards[i].title, &ext);
         cairo_set_source_rgba(cr, 0.97, 0.97, 0.99, 1.0);
         cairo_move_to(cr, cx + (cw - ext.width) * 0.5, cy + 78.0);
-        cairo_show_text(cr, cards[i].title);
+        cairo_show_text(cr, kPowerCards[i].title);
 
         cairo_select_font_face(cr, "WenQuanYi Micro Hei", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, 15.0);
-        cairo_text_extents(cr, cards[i].sub, &ext);
+        cairo_text_extents(cr, kPowerCards[i].sub, &ext);
         cairo_set_source_rgba(cr, 0.65, 0.66, 0.70, 1.0);
         cairo_move_to(cr, cx + (cw - ext.width) * 0.5, cy + 114.0);
-        cairo_show_text(cr, cards[i].sub);
+        cairo_show_text(cr, kPowerCards[i].sub);
     }
 }
 
 bool WlCairoWindow::handlePowerMenuTouch(TouchPhase phase, float lx, float ly) {
-    if (phase != TouchPhase::Up) return true;
-    for (const auto &b : mPowerMenu.buttons) {
-        if (lx >= b.x && lx <= b.x + b.w && ly >= b.y && ly <= b.y + b.h) {
+    if (mPowerMenu.buttons.empty()) {
+        rebuildPowerMenuButtons();
+    }
+
+    auto hitAction = [&]() -> std::string {
+        for (const auto &b : mPowerMenu.buttons) {
+            if (lx >= b.x && lx <= b.x + b.w && ly >= b.y && ly <= b.y + b.h) {
+                return b.action;
+            }
+        }
+        return {};
+    };
+
+    if (phase == TouchPhase::Down) {
+        mPowerMenu.pressedAction = hitAction();
+        mDirty = true;
+        return true;
+    }
+    if (phase == TouchPhase::Up) {
+        std::string action = hitAction();
+        bool matched = !action.empty() &&
+                       (mPowerMenu.pressedAction.empty() || mPowerMenu.pressedAction == action);
+        mPowerMenu.pressedAction.clear();
+        mDirty = true;
+        if (matched) {
             auto cb = mPowerMenu.cb;
             closePowerMenu();
             if (cb) {
-                if (b.action == "SCREEN_OFF") cb(PowerAction::ScreenOff);
-                else if (b.action == "STOCK") cb(PowerAction::SwitchStock);
-                else if (b.action == "REBOOT") cb(PowerAction::Reboot);
-                else if (b.action == "POWEROFF") cb(PowerAction::PowerOff);
+                if (action == "SCREEN_OFF") cb(PowerAction::ScreenOff);
+                else if (action == "STOCK") cb(PowerAction::SwitchStock);
+                else if (action == "REBOOT") cb(PowerAction::Reboot);
+                else if (action == "POWEROFF") cb(PowerAction::PowerOff);
                 else cb(PowerAction::Cancel);
             }
-            break;
         }
+        return true;
     }
     return true;
 }
@@ -2027,9 +2159,10 @@ void WlCairoWindow::renderAndPresent(DomNode *root) {
         bool hasModal = mPowerMenu.active || mIme.active;
         std::string modalSig;
         if (mPowerMenu.active) {
-            modalSig = "PWR";
+            modalSig = "PWR:" + std::to_string(mPowerMenu.openSeq) + ":" + mPowerMenu.pressedAction;
         } else if (mIme.active) {
-            modalSig = "IME:" + std::to_string(mIme.page) + ":" + mIme.pressedAction +
+            modalSig = "IME:" + std::to_string(mIme.openSeq) + ":" +
+                       std::to_string(mIme.page) + ":" + mIme.pressedAction +
                        ":" + std::to_string(mIme.scanning ? 1 : 0) +
                        ":" + std::to_string(mIme.voiceRecording ? 1 : 0) +
                        ":" + std::to_string(mIme.voiceTranscribing ? 1 : 0) +
@@ -2090,9 +2223,10 @@ bool WlCairoWindow::captureViewportPng(const std::string &outPath, DomNode *root
         bool hasModal = mPowerMenu.active || mIme.active;
         std::string modalSig;
         if (mPowerMenu.active) {
-            modalSig = "PWR";
+            modalSig = "PWR:" + std::to_string(mPowerMenu.openSeq) + ":" + mPowerMenu.pressedAction;
         } else if (mIme.active) {
-            modalSig = "IME:" + std::to_string(mIme.page) + ":" + mIme.pressedAction +
+            modalSig = "IME:" + std::to_string(mIme.openSeq) + ":" +
+                       std::to_string(mIme.page) + ":" + mIme.pressedAction +
                        ":" + std::to_string(mIme.scanning ? 1 : 0) +
                        ":" + std::to_string(mIme.voiceRecording ? 1 : 0) +
                        ":" + std::to_string(mIme.voiceTranscribing ? 1 : 0) +

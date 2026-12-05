@@ -688,59 +688,6 @@ bool Handler::postDelayed(Task *task, long long delayMillis, int what) {
     return true;
 }
 
-bool Handler::postAndWait(Task *task) {
-    return run(task);
-}
-
-void Handler::removeTask(Task *task) {
-    if (mLooper) mLooper->removeTasks(this, task, 0, true, false);
-}
-
-void Handler::removeMessages(int what) {
-    if (mLooper) mLooper->removeTasks(this, nullptr, what, false, true);
-}
-
-bool Handler::hasMessages(int what, void *obj) {
-    return mLooper && mLooper->hasTasksOrMessages(this, nullptr, what, obj, false, true);
-}
-
-bool Handler::hasTasks(Task *task, void *obj) {
-    return mLooper && mLooper->hasTasksOrMessages(this, task, 0, obj, true, false);
-}
-
-bool Handler::sendMessageAtTime(int what, int arg1, int arg2, void *obj, long long uptimeMillis, int flags) {
-    if (!mLooper) return false;
-    class MsgTask : public Task {
-    public:
-        sp<Handler> owner;
-        Message msg;
-        MsgTask(Handler *h, int w, int a1, int a2, void *o, long long when, int fl)
-            : owner(h) {
-            msg.what = w;
-            msg.arg1 = a1;
-            msg.arg2 = a2;
-            msg.obj = o;
-            msg.when = when;
-            msg.flags = fl;
-        }
-        void run() override {
-            if (owner.get()) owner->dispatchMessage(&msg);
-        }
-        void tryCleanup() override {
-            if (owner.get()) owner->handleRecycleMessage(&msg);
-            Task::tryCleanup();
-        }
-    };
-    auto *t = new MsgTask(this, what, arg1, arg2, obj, uptimeMillis, flags);
-    mLooper->enqueueAt(t, uptimeMillis > 0 ? uptimeMillis : 0, what, this, obj);
-    return true;
-}
-
-bool Handler::sendMessageDelayed(int what, int arg1, int arg2, void *obj, long long delayMillis, int flags) {
-    return sendMessageAtTime(what, arg1, arg2, obj,
-                             jquick_get_current_time() + (delayMillis > 0 ? delayMillis : 0), flags);
-}
-
 namespace {
 struct SyncBarrierState {
     std::mutex mtx;
@@ -796,7 +743,7 @@ public:
 };
 } // namespace
 
-bool Handler::run(Task *task) {
+bool Handler::postAndWait(Task *task) {
     if (!mLooper || !task) return false;
     if (jquick_thread_get_current() == mLooper->getThreadId()) {
         if (__atomic_load_n(&mLooper->mRunning, __ATOMIC_ACQUIRE) == 0) {
@@ -813,12 +760,77 @@ bool Handler::run(Task *task) {
         barrier->mInner = nullptr;
         barrier->mState.reset();
         delete barrier;
-        mLooper->enqueueAt(task, 0, 0);
+        task->tryCleanup();
         return false;
     }
     std::unique_lock<std::mutex> lk(state->mtx);
     state->cv.wait(lk, [&]() { return state->done; });
     return true;
+}
+
+void Handler::removeTask(Task *task) {
+    if (mLooper) mLooper->removeTasks(this, task, 0, true, false);
+}
+
+void Handler::removeMessages(int what) {
+    if (mLooper) mLooper->removeTasks(this, nullptr, what, false, true);
+}
+
+bool Handler::hasMessages(int what, void *obj) {
+    return mLooper && mLooper->hasTasksOrMessages(this, nullptr, what, obj, false, true);
+}
+
+bool Handler::hasTasks(Task *task, void *obj) {
+    return mLooper && mLooper->hasTasksOrMessages(this, task, 0, obj, true, false);
+}
+
+bool Handler::sendMessageAtTime(int what, int arg1, int arg2, void *obj, long long uptimeMillis, int flags) {
+    if (!mLooper) return false;
+    class MsgTask : public Task {
+    public:
+        sp<Handler> owner;
+        Message msg;
+        MsgTask(Handler *h, int w, int a1, int a2, void *o, long long when, int fl)
+            : owner(h) {
+            msg.what = w;
+            msg.arg1 = a1;
+            msg.arg2 = a2;
+            msg.obj = o;
+            msg.when = when;
+            msg.flags = fl;
+        }
+        void run() override {
+            if (owner.get()) owner->dispatchMessage(&msg);
+        }
+        void tryCleanup() override {
+            if (owner.get()) owner->handleRecycleMessage(&msg);
+            Task::tryCleanup();
+        }
+    };
+    auto *t = new MsgTask(this, what, arg1, arg2, obj, uptimeMillis, flags);
+    mLooper->enqueueAt(t, uptimeMillis > 0 ? uptimeMillis : 0, what, this, obj);
+    return true;
+}
+
+bool Handler::sendMessageDelayed(int what, int arg1, int arg2, void *obj, long long delayMillis, int flags) {
+    return sendMessageAtTime(what, arg1, arg2, obj,
+                             jquick_get_current_time() + (delayMillis > 0 ? delayMillis : 0), flags);
+}
+
+bool Handler::run(Task *task) {
+    if (!mLooper || !task) return false;
+    if (jquick_thread_get_current() == mLooper->getThreadId()) {
+        if (__atomic_load_n(&mLooper->mRunning, __ATOMIC_ACQUIRE) == 0) {
+            task->tryCleanup();
+            return false;
+        }
+        task->run();
+        task->tryCleanup();
+        return true;
+    }
+    // Stock libJQuickBase.so ABI: cross-thread Handler::run posts asynchronously via postDelayed(task, 0, -1),
+    // preventing AB-BA deadlocks when worker threads emit JQSignals while holding observer mutexes.
+    return postDelayed(task, 0, -1);
 }
 
 namespace {

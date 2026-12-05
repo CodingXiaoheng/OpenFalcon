@@ -11,7 +11,8 @@ HomeApp.meta = {
   isSingleJsBundle: false,
   pages: {
     index: "index",
-    settings: "settings"
+    settings: "settings",
+    tasks: "tasks"
   }
 };
 

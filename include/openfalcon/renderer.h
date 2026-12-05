@@ -68,6 +68,7 @@ public:
     };
 
     using TouchCallback = std::function<void(TouchPhase phase, float lx, float ly)>;
+    using PreTouchCallback = std::function<bool(TouchPhase phase)>;
     using ImeFinishCallback = std::function<void(const std::string &uuid, const std::string &text, bool confirmed)>;
     using ImeVoiceCallback = std::function<void(bool cancelOnly)>;
     using PowerActionCallback = std::function<void(PowerAction action)>;
@@ -76,7 +77,8 @@ public:
     WlCairoWindow();
     ~WlCairoWindow();
 
-    bool init(bool x3sStripMode, int logicalW = 800, int logicalH = 254, int stripOffsetY = 113);
+    bool init(bool x3sStripMode, int logicalW = 800, int logicalH = 254,
+              int stripOffsetY = 113, bool manageSysConfig = true);
     void shutdown();
 
     int getDisplayFd() const;
@@ -84,6 +86,7 @@ public:
     void flush();
 
     void setAppWorkspace(const std::string &workspaceDir);
+    void setPreTouchCallback(PreTouchCallback cb) { mPreTouchCb = std::move(cb); }
     void setTouchCallback(TouchCallback cb) { mTouchCb = std::move(cb); }
     void setAsyncWakeCallback(AsyncWakeCallback cb) { mAsyncWakeCb = std::move(cb); }
 
@@ -156,6 +159,7 @@ private:
     void paintImeOverlay(cairo_t *cr);
     void paintPowerMenuOverlay(cairo_t *cr);
     void paintToastOverlay(cairo_t *cr);
+    void rebuildPowerMenuButtons();
 
     bool handleImeTouch(TouchPhase phase, float lx, float ly);
     bool handlePowerMenuTouch(TouchPhase phase, float lx, float ly);
@@ -224,6 +228,7 @@ private:
     std::vector<CompletedImageDecode> mCompletedDecodes;
     std::vector<PendingImageEvent> mPendingImageEvents;
 
+    PreTouchCallback mPreTouchCb;
     TouchCallback mTouchCb;
     ImeVoiceCallback mImeVoiceCb;
     AsyncWakeCallback mAsyncWakeCb;
@@ -250,6 +255,7 @@ private:
         std::string placeholder;
         int maxLen = -1;
         int page = 0; // 0 = lower, 1 = upper, 2 = num/sym
+        uint64_t openSeq = 0;
         std::string pressedAction;
         ImeFinishCallback cb;
         std::vector<KeyRect> keys;
@@ -257,6 +263,8 @@ private:
 
     struct PowerMenuState {
         bool active = false;
+        uint64_t openSeq = 0;
+        std::string pressedAction;
         PowerActionCallback cb;
         std::vector<KeyRect> buttons;
     } mPowerMenu;
